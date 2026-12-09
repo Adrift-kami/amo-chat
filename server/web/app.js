@@ -22,6 +22,8 @@ const S = {
   filter: '',
   loaded: {},        // roomId -> true 表示历史消息已经拉过
   everConnected: false,
+  pinBottom: true,   // 是否"贴着底部"（软键盘弹出时要跟着顶上去）
+  autoScroll: false, // 正在由代码自己滚动：这段期间的 scroll 事件不算"用户翻走了"
   replyTo: 0,        // 正在引用的消息 id
   editing: 0,        // 正在编辑的消息 id
 };
@@ -362,7 +364,13 @@ function isAtBottom() {
 
 function scrollBottom() {
   const ml = $('#msgList');
-  requestAnimationFrame(() => { ml.scrollTop = ml.scrollHeight; });
+  // 代码自己滚动期间不算用户翻走：否则图片加载把列表撑高的一瞬间，
+  // scroll 事件会把 pinBottom 判成 false，后面所有"贴底"都会被跳过。
+  S.autoScroll = true;
+  requestAnimationFrame(() => {
+    ml.scrollTop = ml.scrollHeight;
+    setTimeout(() => { S.autoScroll = false; }, 120);
+  });
 }
 
 function markRead(room, id) {
@@ -492,7 +500,10 @@ async function openRoom(id) {
   if (S.cur !== id) return;
   rerenderMsgs();
   S.pending = 0;
+  S.pinBottom = true;
   scrollBottom();
+  setTimeout(() => { if (S.cur === id && S.pinBottom) scrollBottom(); }, 260);
+  setTimeout(() => { if (S.cur === id && S.pinBottom) scrollBottom(); }, 800);
   updateJump();
   const list = S.msgs[id];
   if (list && list.length) markRead(id, list[list.length - 1].id);
@@ -585,9 +596,12 @@ function msgNode(m, prev, animate) {
     // 图片消息：引用放气泡外面（图片气泡里塞引用会很怪）
     if (quote) w.appendChild(quote);
     const img = el('img');
-    img.src = m.body;
+    // onload 必须先于 src 赋值：缓存命中时图片可能在赋值时就已完成，事件会漏掉
+    img.onload = () => { if (S.pinBottom) scrollBottom(); };
     img.loading = 'lazy';
+    img.decoding = 'async';
     img.onclick = () => openLightbox(m.room, m.body);
+    img.src = m.body;
     b.appendChild(img);
   } else {
     // 文本消息：引用块放进气泡里，跟微信一样
@@ -906,7 +920,10 @@ function updateJump() {
   $('#jumpTxt').textContent = S.pending ? `${S.pending} 条新消息` : '回到最新';
 }
 $('#jump').onclick = () => { S.pending = 0; scrollBottom(); updateJump(); };
-$('#msgList').addEventListener('scroll', updateJump, { passive: true });
+$('#msgList').addEventListener('scroll', () => {
+  if (!S.autoScroll) S.pinBottom = isAtBottom();
+  updateJump();
+}, { passive: true });
 window.addEventListener('resize', updateJump);
 
 /* ---------------- @ 选人浮层 ---------------- */
@@ -1242,7 +1259,23 @@ $('#mmLogout').onclick = async () => {
 
 /* 返回键（App 外壳和浏览器都会调这个）：按"从最上层往下"的顺序关东西。
    返回 'root' 表示已经没东西可关，交给外壳决定（两次退出）。 */
+/* 软键盘是否弹出。
+   两条判据取或：① 输入框有焦点（安卓上 focus 一定意味着要弹键盘）；
+   ② 视觉视口比布局视口矮很多（键盘确实占走了空间）。
+   只靠 ② 不够：有的机型/输入法弹出时 visualViewport 不一定变，只靠 ① 也不够：
+   用户可能把键盘收起来了但输入框还聚焦着（按一次返回正好用来收键盘）。 */
+function softKeyboardOpen() {
+  if (document.activeElement && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) return true;
+  if (!window.visualViewport) return false;
+  return (window.innerHeight - window.visualViewport.height) > 150;
+}
+
 window.amoBack = function () {
+  // 最高优先级：键盘开着就先收键盘（不然按返回会把会话关掉，人还在打字）
+  if (softKeyboardOpen()) {
+    if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    return 'handled';
+  }
   if (!$('#msgMenu').classList.contains('hidden')) { closeMsgMenu(); return 'handled'; }
   if (!$('#lightbox').classList.contains('hidden')) { closeLightbox(); return 'handled'; }
   if (!$('#mentionPop').classList.contains('hidden')) { hideMention(); return 'handled'; }
@@ -1264,3 +1297,41 @@ window.amoBack = function () {
   }
   return 'root';
 };
+
+/* ---------------- 软键盘弹出时贴底 ---------------- */
+/* 手机点输入框，键盘一弹，可用高度就变小了。如果用户本来就在看最后几条，
+   这时必须把列表重新滚到底——否则视口缩了、scrollTop 没动，
+   最新那条就被顶到看不见的地方，得手动往上滑一下才行（微信/QQ 都会自动顶上去）。 */
+
+let vvLastH = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+
+function keepBottom() {
+  if (!S.cur) return;
+  requestAnimationFrame(() => {
+    scrollBottom();
+    // 键盘弹出有 200~300ms 动画，动画结束后再贴一次，避免停在半路
+    setTimeout(scrollBottom, 260);
+  });
+}
+
+function onViewportChange() {
+  const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  const shrunk = h < vvLastH - 40;      // 变小 = 键盘弹出
+  vvLastH = h;
+  if (shrunk && S.pinBottom) keepBottom();
+}
+
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', onViewportChange);
+} else {
+  window.addEventListener('resize', onViewportChange);
+}
+
+// 点输入框就开始贴底（不等键盘动画结束，体感更快）
+input.addEventListener('focus', () => {
+  S.pinBottom = true;
+  keepBottom();
+});
+input.addEventListener('click', () => {
+  if (S.pinBottom) keepBottom();
+});
