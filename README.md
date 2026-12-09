@@ -9,6 +9,9 @@
 - 图片发送（jpg/png/gif/webp，上限 12MB），点开是页内查看器（← → 翻图、Esc 关闭、查看原图）
 - 历史消息滚动加载、未读数、在线状态、正在输入
 - 群聊 @：输入 `@` 弹选人浮层（↑↓ 选、回车插入），消息里 `@昵称` 高亮，被 @ 的消息带一圈青色描边
+- **撤回 / 编辑**：右键或长按自己的消息（电脑右键、手机长按）；撤回后正文在服务端即被清空
+- **引用回复**：右键消息选「回复」，气泡上方显示被引用的人与内容，点引用块跳回原消息
+- **搜索消息**：左侧搜索框输入后按回车，跨所有会话搜索（只看得到自己所在房间，已撤回的搜不到），点结果直接跳过去
 - 往上翻时来新消息：右下「N 条新消息」悬浮按钮，点了回到最新
 - 桌面端消息内容列限宽 920px 居中（不再是横跨整个屏幕）
 - 手机「添加到主屏幕」当 App 用（PWA）
@@ -161,6 +164,7 @@ scp tests/smoke_test.py amo-node:/opt/amo-chat/ && ssh amo-node 'cd /opt/amo-cha
 | POST | `/api/rooms/dm` | `{user_id}` → 私聊房间 |
 | POST | `/api/rooms/group` | `{name, members[]}` |
 | GET | `/api/messages` | `?room=&before=&after=&limit=` |
+| GET | `/api/search` | `?q=&room=`（`room` 可选）→ `{hits:[...]}` |
 | POST | `/api/upload` | multipart `file` → `{url}` |
 | GET | `/ws?token=` | WebSocket |
 
@@ -168,21 +172,34 @@ WebSocket 帧：
 
 ```jsonc
 // 客户端 → 服务端
-{"t":"send","room":1,"kind":"text|image","body":"...","temp":"t1"}
-{"t":"read","room":1,"id":42}
+{"t":"send","room":1,"kind":"text|image","body":"...","temp":"t1","reply_to":41}  // reply_to 可省
+{"t":"edit","room":1,"id":42,"body":"改后的内容"}        // 只能改自己的文本消息
+{"t":"revoke","room":1,"id":42}                          // 只能撤自己的
+{"t":"read","room":1,"id":42}                            // id 必须 ≤ 该房间最新消息 id
 {"t":"typing","room":1}
 
 // 服务端 → 客户端
 {"t":"hello","user":{},"rooms":[],"online":[]}
-{"t":"msg","m":{"id":42,"room":1,"user":2,"kind":"text","body":"...","ts":0,"nick":"","avatar":"","temp":"t1"}}
+{"t":"msg","m":{"id":42,"room":1,"user":2,"kind":"text","body":"...","ts":0,"nick":"","avatar":"","temp":"t1",
+                "reply_to":41,"reply_nick":"卡密","reply_body":"被引用的内容","reply_kind":"text","reply_gone":0,
+                "edited_at":0,"revoked":0}}
+{"t":"patch","m":{...}}          // 编辑/撤回后广播的完整消息，前端按 id 替换
 {"t":"presence","user":2,"online":true}
 {"t":"typing","room":1,"user":2,"nick":"..."}
 {"t":"room_new","room_id":1,"kind":"dm|group"}
 ```
 
-## 已知限制
+撤回后服务端会把 `body` 清空（只留 `revoked=1, revoked_at`），所以"撤回"是真的删内容，不是前端藏起来。
+
+## 已知限制 / 安全取舍
 
 - **HTTP 明文**：没有域名备案，先用 `IP:8443`。要做 HTTPS 得上域名（+备案或证书）。
-- 没有消息撤回、编辑、@、表情包、语音、视频、端到端加密。
+- **图片是"知道 URL 就能看"**：`/uploads/` 不做鉴权（`<img>` 带不了 Bearer 头），只做了两件事——
+  文件名带随机串（猜不到）、目录列表关掉（不能枚举）。所以别把图片链接往外发。
+- **广播队列满会丢帧**：给每个连接的发送队列 64、全局广播队列 512，满了直接丢，优先保证不拖累别人。
+  正常聊天量够用，但极端刷屏时客户端可能缺消息（重连后会补拉）。
+- **同名昵称的 @ 分不清**：提及按昵称文本匹配，两个人都叫"小满"时无法区分给谁。要彻底解决得在提及里带用户 id。
+- 没有消息撤回、编辑、表情包、语音、视频、端到端加密。
 - 单机 SQLite，适合几十人。上百人要换 Postgres。
-- 无后台推送：PWA 关掉就没有通知（浏览器限制，不是 bug）。
+- 无后台推送：PWA 关掉就没有通知（浏览器限制，要推送得先上 HTTPS + Web Push）。
+- **备份必须整目录**：WAL 模式下数据可能还在 `amo.db-wal` 里，只拷 `amo.db` 会丢消息。

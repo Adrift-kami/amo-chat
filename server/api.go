@@ -131,6 +131,27 @@ func handleMessages(w http.ResponseWriter, r *http.Request, u *User) {
 	writeJSON(w, 200, map[string]any{"messages": ms})
 }
 
+// ---- 搜索 ----
+
+func handleSearch(w http.ResponseWriter, r *http.Request, u *User) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeErr(w, 400, "搜点什么")
+		return
+	}
+	if utf8.RuneCountInString(q) > 50 {
+		writeErr(w, 400, "关键词太长")
+		return
+	}
+	roomID, _ := strconv.ParseInt(r.URL.Query().Get("room"), 10, 64)
+	hits, err := searchMessages(u.ID, q, roomID, 100)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"hits": hits, "q": q})
+}
+
 // ---- 上传 ----
 
 var imageExt = map[string]string{

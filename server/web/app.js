@@ -22,6 +22,8 @@ const S = {
   filter: '',
   loaded: {},        // roomId -> true 表示历史消息已经拉过
   everConnected: false,
+  replyTo: 0,        // 正在引用的消息 id
+  editing: 0,        // 正在编辑的消息 id
 };
 
 /* ---------------- 工具 ---------------- */
@@ -254,6 +256,9 @@ function handleEvent(d) {
     case 'msg':
       onIncoming(d.m);
       break;
+    case 'patch':
+      onPatch(d.m);
+      break;
     case 'presence':
       if (d.online) S.online.add(d.user); else S.online.delete(d.user);
       renderRooms();
@@ -302,7 +307,7 @@ function onIncoming(m) {
 function bumpRoomPreview(m) {
   const r = S.rooms.find((x) => x.id === m.room);
   if (!r) return;
-  r.last_body = m.kind === 'image' ? '[图片]' : m.body;
+  r.last_body = m.revoked ? '消息已撤回' : (m.kind === 'image' ? '[图片]' : m.body);
   r.last_kind = m.kind;
   r.last_ts = m.ts;
   if (m.room !== S.cur && m.user !== S.me.id) r.unread = (r.unread || 0) + 1;
@@ -449,6 +454,7 @@ function updateChatHead() {
 async function openRoom(id) {
   S.cur = id;
   hideMention();
+  clearCompose();
   if (!$('#lightbox').classList.contains('hidden')) closeLightbox();
   document.body.classList.add('chat-open');
   $('#typing').textContent = '';
@@ -530,9 +536,18 @@ function fillBubble(b, text, room) {
   flush();
 }
 
+function makeQuote(m) {
+  const q = el('div', 'quote');
+  q.appendChild(el('div', 'q-nick', m.reply_nick || '?'));
+  const txt = m.reply_gone ? '原消息已撤回' : (m.reply_kind === 'image' ? '[图片]' : (m.reply_body || ''));
+  q.appendChild(el('div', 'q-body', txt));
+  q.onclick = (e) => { e.stopPropagation(); jumpToMessage(m.reply_to); };
+  return q;
+}
+
 function msgNode(m, prev, animate) {
   const mine = m.user === S.me.id;
-  const wrap = el('div', 'msg' + (mine ? ' me' : ''));
+  const wrap = el('div', 'msg' + (mine ? ' me' : '') + (m.revoked ? ' revoked' : ''));
   if (prev && prev.user === m.user && (m.ts - prev.ts) < 300) wrap.classList.add('same');
   if (animate) wrap.classList.add('animate');
   wrap.dataset.id = m.id || m.temp;
@@ -546,20 +561,48 @@ function msgNode(m, prev, animate) {
   meta.textContent = (mine || isDm) ? fmtTime(m.ts) : `${m.nick || '?'} · ${fmtTime(m.ts)}`;
   w.appendChild(meta);
 
+  const quote = (m.reply_to && !m.revoked) ? makeQuote(m) : null;
+
   const b = el('div', 'bubble' + (m.kind === 'image' ? ' img' : ''));
-  if (m.kind === 'image') {
+  if (m.revoked) {
+    b.textContent = mine ? '你撤回了一条消息' : `${m.nick || '?'} 撤回了一条消息`;
+  } else if (m.kind === 'image') {
+    // 图片消息：引用放气泡外面（图片气泡里塞引用会很怪）
+    if (quote) w.appendChild(quote);
     const img = el('img');
     img.src = m.body;
     img.loading = 'lazy';
     img.onclick = () => openLightbox(m.room, m.body);
     b.appendChild(img);
   } else {
+    // 文本消息：引用块放进气泡里，跟微信一样
+    if (quote) {
+      quote.classList.add('inside');
+      b.appendChild(quote);
+    }
     fillBubble(b, m.body, m.room);
     if (!mine && mentionsMe(m.body)) b.classList.add('has-me');
+    if (m.edited_at) b.appendChild(el('span', 'edited', '（已编辑）'));
   }
   w.appendChild(b);
   wrap.appendChild(w);
+  bindMsgActions(wrap, b, m);
   return wrap;
+}
+
+/* 右键 / 长按打开消息操作菜单 */
+function bindMsgActions(wrap, bubble, m) {
+  wrap.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    openMsgMenu(m, e.clientX, e.clientY);
+  });
+  let timer = 0;
+  bubble.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch') return;
+    timer = setTimeout(() => openMsgMenu(m, e.clientX, e.clientY), 480);
+  });
+  ['pointerup', 'pointercancel', 'pointermove'].forEach((ev) =>
+    bubble.addEventListener(ev, () => clearTimeout(timer)));
 }
 
 function rerenderMsgs() {
@@ -639,20 +682,41 @@ function doSend() {
     return; // 输入框内容保留，连上后再按发送
   }
   const room = S.cur;
+
+  // 编辑模式：等服务器 patch 回来再更新界面，不做本地乐观修改
+  if (S.editing) {
+    wsSend({ t: 'edit', room, id: S.editing, body: text });
+    input.value = '';
+    autosize();
+    clearCompose();
+    $('#btnSend').disabled = true;
+    return;
+  }
+
+  const replyTo = S.replyTo || 0;
   const temp = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   const m = {
     id: 0, room, user: S.me.id, kind: 'text', body: text,
     ts: Math.floor(Date.now() / 1000), nick: S.me.nickname, avatar: S.me.avatar, temp,
   };
+  if (replyTo) {
+    const src = (S.msgs[room] || []).find((x) => x.id === replyTo);
+    m.reply_to = replyTo;
+    if (src) {
+      m.reply_body = src.body; m.reply_kind = src.kind; m.reply_gone = src.revoked ? 1 : 0;
+      m.reply_nick = src.user === S.me.id ? S.me.nickname : (src.nick || '');
+    }
+  }
   (S.msgs[room] = S.msgs[room] || []).push(m);
   appendMsgDom(m);
   scrollBottom();
   bumpRoomPreview(m);
   renderRooms();
-  wsSend({ t: 'send', room, kind: 'text', body: text, temp });
+  wsSend({ t: 'send', room, kind: 'text', body: text, temp, reply_to: replyTo });
   input.value = '';
   autosize();
   hideMention();
+  clearCompose();
   $('#btnSend').disabled = true;
 }
 
@@ -681,6 +745,7 @@ $('#file').onchange = async (e) => {
     bumpRoomPreview(m);
     renderRooms();
     wsSend({ t: 'send', room, kind: 'image', body: d.url, temp });
+    clearCompose();
   } catch (err) {
     toast(err.message);
   }
@@ -806,6 +871,13 @@ $('#btnBack').onclick = () => {
 };
 
 $('#search').oninput = (e) => { S.filter = e.target.value; renderRooms(); };
+$('#search').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  const q = e.target.value.trim();
+  if (!q) return;
+  e.preventDefault();
+  openSearch(q);
+});
 
 $('#btnLogout').onclick = async () => {
   try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
@@ -931,4 +1003,180 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closeLightbox();
   else if (e.key === 'ArrowLeft') { lbIndex--; paintLightbox(); }
   else if (e.key === 'ArrowRight') { lbIndex++; paintLightbox(); }
+});
+
+/* ---------------- 撤回 / 编辑 / 引用 / 搜索 ---------------- */
+
+let menuOpenedAt = 0;
+
+function closeMsgMenu() { $('#msgMenu').classList.add('hidden'); }
+
+function openMsgMenu(m, x, y) {
+  const menu = $('#msgMenu');
+  menu.innerHTML = '';
+  const mine = m.user === S.me.id;
+  const add = (icon, label, danger, fn) => {
+    const btn = el('button', danger ? 'danger' : '');
+    btn.appendChild(el('span', 'mi', icon));
+    btn.appendChild(document.createTextNode(label));
+    btn.onclick = (e) => { e.stopPropagation(); closeMsgMenu(); fn(); };
+    menu.appendChild(btn);
+  };
+  if (!m.revoked) add('↩', '回复', false, () => setReply(m));
+  if (!m.revoked && m.kind === 'text') add('⧉', '复制', false, () => copyText(m.body));
+  if (!m.revoked && mine && m.kind === 'text') add('✎', '编辑', false, () => startEdit(m));
+  if (!m.revoked && mine) add('⌫', '撤回', true, () => doRevoke(m));
+  if (!menu.children.length) return;
+
+  menu.classList.remove('hidden');
+  const r = menu.getBoundingClientRect();
+  menu.style.left = Math.min(x, window.innerWidth - r.width - 12) + 'px';
+  menu.style.top = Math.min(y, window.innerHeight - r.height - 12) + 'px';
+  menuOpenedAt = Date.now();
+}
+
+document.addEventListener('click', (e) => {
+  if (Date.now() - menuOpenedAt < 350) return;
+  if (e.target.closest && e.target.closest('#msgMenu')) return;
+  closeMsgMenu();
+}, true);
+$('#msgList').addEventListener('scroll', closeMsgMenu, { passive: true });
+
+function setReply(m) {
+  S.editing = 0;
+  S.replyTo = m.id || 0;
+  const bar = $('#composeBar');
+  bar.classList.remove('hidden');
+  bar.classList.remove('editing');
+  $('#cbIcon').textContent = '↩';
+  const who = m.user === S.me.id ? '自己' : (m.nick || '');
+  const what = m.kind === 'image' ? '[图片]' : (m.revoked ? '已撤回' : m.body);
+  $('#cbText').textContent = `回复 ${who}：${what}`;
+  input.focus();
+}
+
+function startEdit(m) {
+  S.replyTo = 0;
+  S.editing = m.id;
+  const bar = $('#composeBar');
+  bar.classList.remove('hidden');
+  bar.classList.add('editing');
+  $('#cbIcon').textContent = '✎';
+  $('#cbText').textContent = '正在编辑，回车保存';
+  input.value = m.body;
+  autosize();
+  input.focus();
+  const n = input.value.length;
+  try { input.setSelectionRange(n, n); } catch (e) {}
+  $('#btnSend').disabled = !input.value.trim();
+}
+
+function clearCompose() {
+  const wasEdit = !!S.editing;
+  S.replyTo = 0;
+  S.editing = 0;
+  $('#composeBar').classList.add('hidden');
+  $('#cbText').textContent = '';
+  return wasEdit;
+}
+
+$('#cbCancel').onclick = () => {
+  if (clearCompose()) {
+    input.value = '';
+    autosize();
+    $('#btnSend').disabled = true;
+  }
+};
+
+function doRevoke(m) {
+  if (!window.confirm('撤回这条消息？对方就看不到了')) return;
+  wsSend({ t: 'revoke', room: m.room, id: m.id });
+}
+
+function copyText(t) {
+  const done = () => toast('已复制');
+  const fail = () => toast('复制失败');
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(t).then(done, fail);
+    return;
+  }
+  // HTTP 下没有 clipboard API，退回老办法
+  const ta = document.createElement('textarea');
+  ta.value = t;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy') ? done() : fail(); } catch (e) { fail(); }
+  ta.remove();
+}
+
+/* 服务端发来的消息变更（编辑 / 撤回） */
+function onPatch(m) {
+  const list = S.msgs[m.room];
+  if (!list) return;
+  const i = list.findIndex((x) => x.id === m.id);
+  if (i < 0) return;
+  list[i] = m;
+  if (m.room === S.cur) {
+    const st = $('#msgList').scrollTop;
+    rerenderMsgs();
+    $('#msgList').scrollTop = st;
+    if (S.editing === m.id) clearCompose();
+  }
+  bumpRoomPreview(m);
+  renderRooms();
+}
+
+function jumpToMessage(id) {
+  const node = $('#msgList').querySelector(`.msg[data-id="${id}"]`);
+  if (!node) { toast('这条消息不在这段历史里'); return; }
+  node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  node.classList.remove('flash');
+  void node.offsetWidth;
+  node.classList.add('flash');
+  setTimeout(() => node.classList.remove('flash'), 1400);
+}
+
+/* 搜索消息 */
+async function openSearch(q) {
+  const body = el('div');
+  body.appendChild(el('div', 'empty', '搜索中…'));
+  openSheet(`搜“${q}”`, body);
+  try {
+    const d = await api('/api/search?q=' + encodeURIComponent(q));
+    const hits = d.hits || [];
+    body.innerHTML = '';
+    if (!hits.length) { body.appendChild(el('div', 'empty', '没找到相关消息')); return; }
+    for (const h of hits) {
+      const row = el('div', 'hit');
+      const top = el('div', 'hit-top');
+      top.appendChild(el('span', 'hit-room', h.room_name + (h.room_kind === 'dm' ? '（私聊）' : '')));
+      if (h.room_kind !== 'dm') top.appendChild(el('span', '', h.nick));
+      top.appendChild(el('span', '', fmtTime(h.ts)));
+      row.appendChild(top);
+      row.appendChild(el('div', 'hit-body', h.kind === 'image' ? '[图片]' : h.body));
+      row.onclick = async () => {
+        $('#sheet').classList.add('hidden');
+        if (S.cur !== h.room) await openRoom(h.room);
+        setTimeout(() => jumpToMessage(h.id), 250);
+      };
+      body.appendChild(row);
+    }
+  } catch (e) {
+    body.innerHTML = '';
+    body.appendChild(el('div', 'empty', e.message));
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (!$('#msgMenu').classList.contains('hidden')) { closeMsgMenu(); return; }
+  if (!$('#composeBar').classList.contains('hidden')) {
+    if (clearCompose()) {
+      input.value = '';
+      autosize();
+      $('#btnSend').disabled = true;
+    }
+  }
 });

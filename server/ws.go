@@ -23,15 +23,17 @@ const (
 	pongWait   = 70 * time.Second
 	pingPeriod = 50 * time.Second
 	maxMsgSize = 128 << 10
+	maxBodyLen = 4000
 )
 
 type wsIn struct {
-	T    string `json:"t"`
-	Room int64  `json:"room"`
-	Kind string `json:"kind"`
-	Body string `json:"body"`
-	Temp string `json:"temp"`
-	ID   int64  `json:"id"`
+	T       string `json:"t"`
+	Room    int64  `json:"room"`
+	Kind    string `json:"kind"`
+	Body    string `json:"body"`
+	Temp    string `json:"temp"`
+	ID      int64  `json:"id"`
+	ReplyTo int64  `json:"reply_to"`
 }
 
 type Client struct {
@@ -278,6 +280,39 @@ func (c *Client) readPump() {
 					c.hub.push(bcastMsg{users: ids, data: ack, except: c})
 				}
 			}
+		case "edit":
+			// 只能改自己的文本消息，且必须在本房间里
+			if in.Room <= 0 || in.ID <= 0 || !isMember(in.Room, c.u.ID) {
+				continue
+			}
+			body := strings.TrimSpace(in.Body)
+			if body == "" || utf8.RuneCountInString(body) > maxBodyLen {
+				continue
+			}
+			owner, room, kind, revoked, err := messageOwner(in.ID)
+			if err != nil || owner != c.u.ID || room != in.Room || kind != "text" || revoked != 0 {
+				continue
+			}
+			m, err := editMessage(in.ID, c.u.ID, body)
+			if err != nil {
+				continue
+			}
+			b, _ := json.Marshal(map[string]any{"t": "patch", "m": m})
+			c.hub.broadcastRoom(in.Room, b)
+		case "revoke":
+			if in.Room <= 0 || in.ID <= 0 || !isMember(in.Room, c.u.ID) {
+				continue
+			}
+			owner, room, _, revoked, err := messageOwner(in.ID)
+			if err != nil || owner != c.u.ID || room != in.Room || revoked != 0 {
+				continue
+			}
+			m, err := revokeMessage(in.ID, c.u.ID)
+			if err != nil {
+				continue
+			}
+			b, _ := json.Marshal(map[string]any{"t": "patch", "m": m})
+			c.hub.broadcastRoom(in.Room, b)
 		case "typing":
 			if in.Room > 0 && isMember(in.Room, c.u.ID) {
 				b, _ := json.Marshal(map[string]any{"t": "typing", "room": in.Room, "user": c.u.ID, "nick": c.u.Nickname})
@@ -307,13 +342,20 @@ func (c *Client) onSend(in wsIn) {
 		return
 	}
 	body := strings.TrimSpace(in.Body)
-	if body == "" || utf8.RuneCountInString(body) > 4000 {
+	if body == "" || utf8.RuneCountInString(body) > maxBodyLen {
 		return
 	}
 	if kind == "image" && !strings.HasPrefix(body, "/uploads/") {
 		return
 	}
-	m, err := insertMessage(in.Room, c.u.ID, kind, body)
+	// 引用：只能引用同一个房间里真实存在的消息，否则当作没引用
+	replyTo := int64(0)
+	if in.ReplyTo > 0 {
+		if _, room, _, _, err := messageOwner(in.ReplyTo); err == nil && room == in.Room {
+			replyTo = in.ReplyTo
+		}
+	}
+	m, err := insertMessage(in.Room, c.u.ID, kind, body, replyTo)
 	if err != nil {
 		log.Printf("insert message: %v", err)
 		return

@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
 	"path/filepath"
 	"strings"
@@ -59,7 +60,11 @@ CREATE TABLE IF NOT EXISTS messages (
   user_id    INTEGER NOT NULL,
   kind       TEXT NOT NULL,
   body       TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  revoked    INTEGER NOT NULL DEFAULT 0,
+  revoked_at INTEGER NOT NULL DEFAULT 0,
+  edited_at  INTEGER NOT NULL DEFAULT 0,
+  reply_to   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
 `
@@ -89,18 +94,78 @@ type Room struct {
 }
 
 type Message struct {
-	ID     int64  `json:"id"`
-	Room   int64  `json:"room"`
-	User   int64  `json:"user"`
-	Kind   string `json:"kind"` // text | image | system
-	Body   string `json:"body"`
-	Ts     int64  `json:"ts"`
-	Nick   string `json:"nick,omitempty"`
-	Avatar string `json:"avatar,omitempty"`
-	Temp   string `json:"temp,omitempty"`
+	ID        int64  `json:"id"`
+	Room      int64  `json:"room"`
+	User      int64  `json:"user"`
+	Kind      string `json:"kind"` // text | image | system
+	Body      string `json:"body"`
+	Ts        int64  `json:"ts"`
+	Nick      string `json:"nick,omitempty"`
+	Avatar    string `json:"avatar,omitempty"`
+	Temp      string `json:"temp,omitempty"`
+	Revoked   int    `json:"revoked,omitempty"`
+	RevokedAt int64  `json:"revoked_at,omitempty"`
+	EditedAt  int64  `json:"edited_at,omitempty"`
+	ReplyTo   int64  `json:"reply_to,omitempty"`
+	// 被引用那条的摘要（服务端补好，前端不用再查）
+	ReplyBody string `json:"reply_body,omitempty"`
+	ReplyNick string `json:"reply_nick,omitempty"`
+	ReplyKind string `json:"reply_kind,omitempty"`
+	ReplyGone int    `json:"reply_gone,omitempty"`
+}
+
+// SearchHit 是搜索命中的一条消息（带房间信息，方便前端跳转）
+type SearchHit struct {
+	ID       int64  `json:"id"`
+	Room     int64  `json:"room"`
+	RoomName string `json:"room_name"`
+	RoomKind string `json:"room_kind"`
+	User     int64  `json:"user"`
+	Nick     string `json:"nick"`
+	Kind     string `json:"kind"`
+	Body     string `json:"body"`
+	Ts       int64  `json:"ts"`
 }
 
 func now() int64 { return time.Now().Unix() }
+
+// migrate 给老库补列。项目没有迁移框架，靠 PRAGMA 看现有列、缺什么补什么，
+// 重复执行无副作用（已有的列直接跳过）。
+func migrate() error {
+	have := map[string]bool{}
+	rows, err := db.Query(`PRAGMA table_info(messages)`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		have[name] = true
+	}
+	rows.Close()
+
+	alter := []struct{ col, ddl string }{
+		{"revoked", `ALTER TABLE messages ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0`},
+		{"revoked_at", `ALTER TABLE messages ADD COLUMN revoked_at INTEGER NOT NULL DEFAULT 0`},
+		{"edited_at", `ALTER TABLE messages ADD COLUMN edited_at INTEGER NOT NULL DEFAULT 0`},
+		{"reply_to", `ALTER TABLE messages ADD COLUMN reply_to INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, a := range alter {
+		if have[a.col] {
+			continue
+		}
+		if _, err := db.Exec(a.ddl); err != nil {
+			return fmt.Errorf("migrate messages.%s: %w", a.col, err)
+		}
+		log.Printf("migrate: messages.%s 已补上", a.col)
+	}
+	return nil
+}
 
 func openDB(path string) error {
 	var err error
@@ -120,6 +185,9 @@ func openDB(path string) error {
 	}
 	db.SetMaxOpenConns(1)
 	if _, err = db.Exec(schemaSQL); err != nil {
+		return err
+	}
+	if err = migrate(); err != nil {
 		return err
 	}
 	return db.Ping()
@@ -379,26 +447,124 @@ func markRead(roomID, userID, lastID int64) {
 
 // ---- 消息 ----
 
-func insertMessage(roomID, userID int64, kind, body string) (*Message, error) {
+func insertMessage(roomID, userID int64, kind, body string, replyTo int64) (*Message, error) {
 	ts := now()
-	res, err := db.Exec(`INSERT INTO messages(room_id,user_id,kind,body,created_at) VALUES(?,?,?,?,?)`,
-		roomID, userID, kind, body, ts)
+	res, err := db.Exec(`INSERT INTO messages(room_id,user_id,kind,body,created_at,reply_to) VALUES(?,?,?,?,?,?)`,
+		roomID, userID, kind, body, ts, replyTo)
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	return &Message{ID: id, Room: roomID, User: userID, Kind: kind, Body: body, Ts: ts}, nil
+	return messageByID(id)
 }
 
-const msgSelect = `SELECT m.id,m.room_id,m.user_id,m.kind,m.body,m.created_at,u.nickname,u.avatar
-	FROM messages m JOIN users u ON u.id=m.user_id `
+func messageByID(id int64) (*Message, error) {
+	rows, err := db.Query(msgSelect+`WHERE m.id=?`, id)
+	if err != nil {
+		return nil, err
+	}
+	ms, err := scanMessages(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(ms) == 0 {
+		return nil, errNotFound
+	}
+	return &ms[0], nil
+}
+
+// messageOwner 返回消息的作者和房间，用于校验"只能动自己的消息"
+func messageOwner(msgID int64) (owner, room int64, kind string, revoked int, err error) {
+	err = db.QueryRow(`SELECT user_id,room_id,kind,revoked FROM messages WHERE id=?`, msgID).
+		Scan(&owner, &room, &kind, &revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = errNotFound
+	}
+	return
+}
+
+// editMessage 只能改自己的、未被撤回的文本消息
+func editMessage(msgID, userID int64, body string) (*Message, error) {
+	res, err := db.Exec(`UPDATE messages SET body=?, edited_at=?
+		WHERE id=? AND user_id=? AND revoked=0 AND kind='text'`, body, now(), msgID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, errNotFound
+	}
+	return messageByID(msgID)
+}
+
+// revokeMessage 撤回：标记 + 清空正文（撤回后正文不该还能被读到）
+func revokeMessage(msgID, userID int64) (*Message, error) {
+	res, err := db.Exec(`UPDATE messages SET revoked=1, revoked_at=?, body=''
+		WHERE id=? AND user_id=? AND revoked=0`, now(), msgID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, errNotFound
+	}
+	return messageByID(msgID)
+}
+
+// likeEscape 把用户输入里的 % _ \ 转义，避免 LIKE 变成通配
+func likeEscape(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+// searchMessages 只搜自己所在房间、未被撤回的消息
+func searchMessages(userID int64, q string, roomID int64, limit int) ([]SearchHit, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	sqlStr := `SELECT m.id,m.room_id,COALESCE(r.name,''),r.kind,m.user_id,COALESCE(u.nickname,''),
+		m.body,m.created_at,m.kind
+		FROM messages m
+		JOIN rooms r ON r.id=m.room_id
+		JOIN members mem ON mem.room_id=m.room_id AND mem.user_id=?
+		JOIN users u ON u.id=m.user_id
+		WHERE m.revoked=0 AND m.body LIKE ? ESCAPE '\'`
+	args := []any{userID, "%" + likeEscape(q) + "%"}
+	if roomID > 0 {
+		sqlStr += ` AND m.room_id=?`
+		args = append(args, roomID)
+	}
+	sqlStr += ` ORDER BY m.id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := db.Query(sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []SearchHit{}
+	for rows.Next() {
+		var h SearchHit
+		if err := rows.Scan(&h.ID, &h.Room, &h.RoomName, &h.RoomKind, &h.User, &h.Nick, &h.Body, &h.Ts, &h.Kind); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+const msgSelect = `SELECT m.id,m.room_id,m.user_id,m.kind,m.body,m.created_at,
+	m.revoked,m.revoked_at,m.edited_at,m.reply_to,
+	u.nickname,u.avatar,
+	COALESCE(rq.body,''),COALESCE(rqu.nickname,''),COALESCE(rq.kind,''),COALESCE(rq.revoked,0)
+	FROM messages m JOIN users u ON u.id=m.user_id
+	LEFT JOIN messages rq ON rq.id=m.reply_to
+	LEFT JOIN users rqu ON rqu.id=rq.user_id `
 
 func scanMessages(rows *sql.Rows) ([]Message, error) {
 	defer rows.Close()
 	out := []Message{}
 	for rows.Next() {
 		var m Message
-		if err := rows.Scan(&m.ID, &m.Room, &m.User, &m.Kind, &m.Body, &m.Ts, &m.Nick, &m.Avatar); err != nil {
+		if err := rows.Scan(&m.ID, &m.Room, &m.User, &m.Kind, &m.Body, &m.Ts,
+			&m.Revoked, &m.RevokedAt, &m.EditedAt, &m.ReplyTo,
+			&m.Nick, &m.Avatar, &m.ReplyBody, &m.ReplyNick, &m.ReplyKind, &m.ReplyGone); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

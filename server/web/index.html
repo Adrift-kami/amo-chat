@@ -64,7 +64,7 @@
       <button id="btnNew" class="icon-btn" title="发起聊天">＋</button>
     </header>
 
-    <div class="search"><input id="search" placeholder="搜索会话"></div>
+    <div class="search"><input id="search" placeholder="搜索会话，回车搜消息"></div>
     <div id="roomList" class="room-list"></div>
 
     <footer class="side-foot">
@@ -91,6 +91,12 @@
     <button id="jump" class="jump hidden">
       <span id="jumpTxt">回到最新</span>
     </button>
+
+    <div id="composeBar" class="compose-bar hidden">
+      <span class="cb-icon" id="cbIcon">↩</span>
+      <span class="cb-text" id="cbText"></span>
+      <button id="cbCancel" class="icon-btn" title="取消">×</button>
+    </div>
 
     <footer class="composer">
       <button id="btnImg" class="icon-btn" title="发图片">＋</button>
@@ -125,6 +131,9 @@
     <a id="lbOrig" class="lb-orig" target="_blank" rel="noopener">查看原图</a>
   </div>
 </div>
+
+<!-- 消息操作菜单 -->
+<div id="msgMenu" class="msg-menu hidden"></div>
 
 <!-- @ 选人浮层 -->
 <div id="mentionPop" class="mention-pop hidden"></div>

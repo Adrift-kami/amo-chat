@@ -299,3 +299,69 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
   .lb-nav.prev{left:8px}.lb-nav.next{right:8px}
   .msg-meta{font-size:10px}
 }
+
+
+/* ---------- 撤回 / 编辑 / 引用 / 搜索 ---------- */
+.msg.revoked .bubble{
+  background:transparent;border:1px dashed var(--line);color:var(--muted);
+  font-size:12.5px;box-shadow:none;padding:6px 12px
+}
+.msg.revoked .avatar{opacity:.35}
+.edited{font-size:10.5px;color:var(--muted);opacity:.7;margin-left:6px;white-space:nowrap}
+
+/* 引用块 */
+.quote{
+  display:flex;flex-direction:column;gap:1px;max-width:100%;
+  border-left:3px solid rgba(45,212,191,.7);
+  background:rgba(0,0,0,.32);border-radius:0 8px 8px 0;
+  padding:5px 9px;margin-bottom:4px;cursor:pointer;font-size:12px;line-height:1.35
+}
+.quote .q-nick{color:var(--accent);font-weight:600}
+.quote .q-body{color:rgba(232,238,244,.72);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.quote:hover{background:rgba(45,212,191,.13)}
+.quote.inside{margin:-1px 0 7px;white-space:normal;border-radius:0 9px 9px 0}
+.msg.me .quote{border-left-color:rgba(255,255,255,.5);background:rgba(4,33,29,.3)}
+.msg.me .quote .q-nick{color:#eafffb}
+.msg.me .quote .q-body{color:rgba(255,255,255,.82)}
+
+/* 定位高亮 */
+@keyframes flash{0%,100%{background:transparent}25%,75%{background:rgba(45,212,191,.16)}}
+.msg.flash{animation:flash 1.2s ease-in-out 1;border-radius:12px}
+
+/* 操作菜单 */
+.msg-menu{
+  position:fixed;z-index:75;background:var(--panel);border:1px solid var(--line);
+  border-radius:12px;padding:5px;min-width:132px;box-shadow:0 16px 40px rgba(0,0,0,.55)
+}
+.msg-menu button{
+  display:flex;align-items:center;gap:9px;width:100%;padding:9px 11px;border-radius:8px;
+  font-size:13.5px;color:var(--text);text-align:left
+}
+.msg-menu button:hover{background:var(--panel-2)}
+.msg-menu button.danger{color:var(--danger)}
+.msg-menu .mi{width:15px;text-align:center;color:var(--muted)}
+
+/* 回复/编辑状态条 */
+.compose-bar{
+  display:flex;align-items:center;gap:9px;
+  padding:8px max(20px, calc((100% - 920px) / 2));
+  border-top:1px solid var(--line);background:rgba(17,24,33,.92);
+  font-size:12.5px;color:var(--muted)
+}
+.compose-bar .cb-icon{color:var(--accent);font-size:14px}
+.compose-bar .cb-text{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.compose-bar.editing .cb-icon{color:#f5c451}
+.compose-bar .icon-btn{width:26px;height:26px;font-size:15px}
+
+/* 搜索结果 */
+.hit{display:flex;flex-direction:column;gap:3px;padding:10px;border-radius:10px;cursor:pointer}
+.hit:hover{background:var(--panel-2)}
+.hit-top{display:flex;align-items:baseline;gap:8px;font-size:12px;color:var(--muted)}
+.hit-room{color:var(--accent);font-weight:600}
+.hit-body{font-size:13.5px;color:var(--text);line-height:1.45;word-break:break-word}
+.hit-body b{color:#8ff0e2;background:rgba(45,212,191,.15);border-radius:4px;padding:0 2px}
+
+@media (max-width:760px){
+  .compose-bar{padding:8px 12px}
+  .msg-menu{min-width:150px}
+}
