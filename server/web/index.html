@@ -54,13 +54,13 @@
 <div id="app" class="app hidden">
   <aside class="sidebar">
     <header class="side-head">
-      <div class="me">
+      <button class="me" id="meBtn" title="我的">
         <div class="avatar" id="myAvatar"></div>
         <div class="me-text">
           <div class="me-name" id="myName">—</div>
           <div class="sub" id="myStatus">连接中…</div>
         </div>
-      </div>
+      </button>
       <button id="btnNew" class="icon-btn" title="发起聊天">＋</button>
     </header>
 
@@ -70,7 +70,7 @@
     <footer class="side-foot">
       <span id="netDot" class="dot"></span>
       <span id="netStatus">连接中…</span>
-      <button id="btnLogout" class="link-btn">退出</button>
+      <span class="link-btn" style="cursor:default">v1.0</span>
     </footer>
   </aside>
 
@@ -131,6 +131,34 @@
     <a id="lbOrig" class="lb-orig" target="_blank" rel="noopener">查看原图</a>
   </div>
 </div>
+
+<!-- 个人侧边栏（点头像弹出） -->
+<div id="meScrim" class="me-scrim hidden"></div>
+<aside id="meMenu" class="me-menu hidden" aria-label="我的">
+  <div class="mm-head">
+    <div id="mmAvatar" class="avatar lg"></div>
+    <div class="mm-id">
+      <div class="mm-name" id="mmName">—</div>
+      <div class="sub" id="mmHandle"></div>
+    </div>
+  </div>
+  <div class="mm-list">
+    <button class="mm-item" id="mmServer">
+      <span class="mm-ico">⇄</span>
+      <span class="mm-label">服务器地址</span>
+      <span class="mm-value" id="mmServerVal">—</span>
+    </button>
+    <button class="mm-item" id="mmReload">
+      <span class="mm-ico">↻</span>
+      <span class="mm-label">重新加载</span>
+    </button>
+  </div>
+  <button class="mm-item danger" id="mmLogout">
+    <span class="mm-ico">⎋</span>
+    <span class="mm-label">退出登录</span>
+  </button>
+  <div class="mm-foot">墨聊 · 自己人的地方</div>
+</aside>
 
 <!-- 消息操作菜单 -->
 <div id="msgMenu" class="msg-menu hidden"></div>

@@ -183,13 +183,28 @@ async function afterLogin(d) {
 
 (async function boot() {
   if (!S.token) { showAuth(); return; }
-  try {
-    const d = await api('/api/me');
-    enter(d);
-  } catch (e) {
-    S.token = '';
-    localStorage.removeItem('amo_token');
-    showAuth();
+  // 只有服务端明确说"你没登录"(401) 才清 token；
+  // 网络断一下、超时、服务没起来都不该把人踢下线。
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const d = await api('/api/me');
+      enter(d);
+      return;
+    } catch (e) {
+      if (e.status === 401) {
+        S.token = '';
+        localStorage.removeItem('amo_token');
+        showAuth();
+        return;
+      }
+      if (attempt >= 4) {
+        // 注意：这里不能清 token。网络恢复后重新打开 App 就能自动回到会话。
+        $('#authErr').textContent = '连不上服务器：' + (e.message || '网络错误') + '　确认手机和电脑在同一网络，重新打开 App 再试';
+        showAuth();
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+    }
   }
 })();
 
@@ -879,13 +894,7 @@ $('#search').addEventListener('keydown', (e) => {
   openSearch(q);
 });
 
-$('#btnLogout').onclick = async () => {
-  try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
-  localStorage.removeItem('amo_token');
-  S.token = '';
-  if (S.ws) { S.ws.onclose = null; S.ws.close(); }
-  location.reload();
-};
+
 
 /* ---------------- 回到底部 / 新消息提示 ---------------- */
 
@@ -1170,14 +1179,88 @@ async function openSearch(q) {
   }
 }
 
+// Esc 走和返回键同一套优先级（关最上层那个）
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if (!$('#msgMenu').classList.contains('hidden')) { closeMsgMenu(); return; }
+  amoBack();
+});
+
+/* ---------------- 个人侧边栏（点头像） ---------------- */
+
+function openMeMenu() {
+  const m = $('#meMenu');
+  if (!S.me) return;
+  $('#mmName').textContent = S.me.nickname;
+  $('#mmHandle').textContent = '@' + (S.me.username || '');
+  const av = $('#mmAvatar');
+  av.innerHTML = '';
+  if (S.me.avatar) {
+    const img = el('img');
+    img.src = S.me.avatar;
+    av.appendChild(img);
+  } else {
+    av.textContent = initial(S.me.nickname);
+  }
+  av.style.background = hueOf(S.me.id);
+  $('#mmServerVal').textContent = location.host;
+  m.classList.remove('hidden');
+  $('#meScrim').classList.remove('hidden');
+  requestAnimationFrame(() => m.classList.add('open'));
+}
+
+function closeMeMenu() {
+  const m = $('#meMenu');
+  if (!m || m.classList.contains('hidden')) return false;
+  m.classList.remove('open');
+  $('#meScrim').classList.add('hidden');
+  setTimeout(() => m.classList.add('hidden'), 210);
+  return true;
+}
+
+$('#meBtn').onclick = openMeMenu;
+$('#meScrim').onclick = closeMeMenu;
+
+$('#mmReload').onclick = () => location.reload();
+
+$('#mmServer').onclick = () => {
+  if (window.Android && window.Android.server) {
+    const v = window.prompt('服务器地址（取消就不改）', window.Android.server() || location.origin);
+    if (v && v.trim()) window.Android.saveServer(v.trim());
+  } else {
+    toast('当前是浏览器访问：' + location.host);
+  }
+};
+
+$('#mmLogout').onclick = async () => {
+  if (!window.confirm('退出登录？下次要重新输账号密码')) return;
+  try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
+  localStorage.removeItem('amo_token');
+  S.token = '';
+  if (S.ws) { S.ws.onclose = null; S.ws.close(); }
+  location.reload();
+};
+
+/* 返回键（App 外壳和浏览器都会调这个）：按"从最上层往下"的顺序关东西。
+   返回 'root' 表示已经没东西可关，交给外壳决定（两次退出）。 */
+window.amoBack = function () {
+  if (!$('#msgMenu').classList.contains('hidden')) { closeMsgMenu(); return 'handled'; }
+  if (!$('#lightbox').classList.contains('hidden')) { closeLightbox(); return 'handled'; }
+  if (!$('#mentionPop').classList.contains('hidden')) { hideMention(); return 'handled'; }
+  if (!$('#sheet').classList.contains('hidden')) { $('#sheet').classList.add('hidden'); return 'handled'; }
+  if (closeMeMenu()) return 'handled';
   if (!$('#composeBar').classList.contains('hidden')) {
     if (clearCompose()) {
       input.value = '';
       autosize();
       $('#btnSend').disabled = true;
     }
+    return 'handled';
   }
-});
+  if (document.body.classList.contains('chat-open')) {
+    document.body.classList.remove('chat-open');
+    S.cur = 0;
+    renderRooms();
+    return 'handled';
+  }
+  return 'root';
+};
