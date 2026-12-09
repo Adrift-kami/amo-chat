@@ -253,6 +253,12 @@ func handleProfile(w http.ResponseWriter, r *http.Request, u *User) {
 		writeErr(w, 400, "昵称 1-20 个字")
 		return
 	}
+	// 头像只允许空或站内上传的图片：否则可以塞外部地址（别人客户端会去加载，泄露 IP）
+	req.Avatar = strings.TrimSpace(req.Avatar)
+	if req.Avatar != "" && !strings.HasPrefix(req.Avatar, "/uploads/") {
+		writeErr(w, 400, "头像只能用自己上传的图片")
+		return
+	}
 	if _, err := db.Exec(`UPDATE users SET nickname=?, avatar=? WHERE id=?`, req.Nickname, req.Avatar, u.ID); err != nil {
 		writeErr(w, 500, err.Error())
 		return

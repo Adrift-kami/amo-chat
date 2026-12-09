@@ -20,6 +20,8 @@ const S = {
   retry: 0,
   typingTimer: 0,
   filter: '',
+  loaded: {},        // roomId -> true 表示历史消息已经拉过
+  everConnected: false,
 };
 
 /* ---------------- 工具 ---------------- */
@@ -238,13 +240,17 @@ function wsSend(obj) {
 
 function handleEvent(d) {
   switch (d.t) {
-    case 'hello':
+    case 'hello': {
       S.me = d.user;
       S.rooms = d.rooms || [];
       S.online = new Set(d.online || []);
       renderRooms();
       updateChatHead();
+      const reconnected = S.everConnected;
+      S.everConnected = true;
+      if (reconnected) catchUp();
       break;
+    }
     case 'msg':
       onIncoming(d.m);
       break;
@@ -284,7 +290,7 @@ function onIncoming(m) {
   list.push(m);
   bumpRoomPreview(m);
   if (m.room === S.cur) {
-    if (m.user !== S.me.id) markRead(m.id);
+    if (m.user !== S.me.id && atBottom) markRead(m.room, m.id);
     appendMsgDom(m);
     if (atBottom || m.user === S.me.id) scrollBottom();
     else if (m.user !== S.me.id) S.pending = (S.pending || 0) + 1;
@@ -300,6 +306,25 @@ function bumpRoomPreview(m) {
   r.last_kind = m.kind;
   r.last_ts = m.ts;
   if (m.room !== S.cur && m.user !== S.me.id) r.unread = (r.unread || 0) + 1;
+}
+
+/* 断线重连后，把每个已加载会话在断线期间漏掉的消息补回来 */
+async function catchUp() {
+  for (const key of Object.keys(S.loaded)) {
+    const room = Number(key);
+    const list = S.msgs[room] || [];
+    let last = 0;
+    for (const m of list) if (m.id > last) last = m.id;
+    if (!last) continue;
+    try {
+      const d = await api(`/api/messages?room=${room}&after=${last}`);
+      const got = d.messages || [];
+      if (!got.length) continue;
+      S.msgs[room] = mergeMsgs(list, got);
+      if (room === S.cur) { rerenderMsgs(); scrollBottom(); }
+      renderRooms();
+    } catch (e) { /* 单房间失败不影响其他房间 */ }
+  }
 }
 
 async function refreshRooms() {
@@ -320,11 +345,24 @@ function scrollBottom() {
   requestAnimationFrame(() => { ml.scrollTop = ml.scrollHeight; });
 }
 
-function markRead(id) {
-  if (!id) return;
-  wsSend({ t: 'read', room: S.cur, id });
-  const r = S.rooms.find((x) => x.id === S.cur);
+function markRead(room, id) {
+  if (!room || !id) return;
+  wsSend({ t: 'read', room, id });
+  const r = S.rooms.find((x) => x.id === room);
   if (r) { r.unread = 0; renderRooms(); }
+}
+
+/* 合并历史消息与已收到的消息：按 id（临时消息按 temp）去重，服务端版本优先 */
+function mergeMsgs(a, b) {
+  const m = new Map();
+  for (const x of a) m.set(x.id || x.temp, x);
+  for (const x of b) {
+    const k = x.id || x.temp;
+    const old = m.get(k);
+    if (!old || (!old.id && x.id)) m.set(k, x);
+  }
+  return [...m.values()].sort(
+    (x, y) => (x.id || Number.MAX_SAFE_INTEGER) - (y.id || Number.MAX_SAFE_INTEGER));
 }
 
 /* ---------------- 渲染 ---------------- */
@@ -419,21 +457,24 @@ async function openRoom(id) {
   const r = S.rooms.find((x) => x.id === id);
   if (r) { r.unread = 0; renderRooms(); }
   $('#msgList').innerHTML = '';
-  if (!S.msgs[id]) {
+  if (!S.loaded[id]) {
     try {
       const d = await api(`/api/messages?room=${id}&limit=50`);
-      S.msgs[id] = d.messages || [];
+      if (S.cur !== id) return; // 等请求期间用户已经切到别的会话
+      S.msgs[id] = mergeMsgs(S.msgs[id] || [], d.messages || []);
+      S.loaded[id] = true;
     } catch (e) {
-      toast(e.message);
+      if (S.cur === id) toast(e.message);
       return;
     }
   }
+  if (S.cur !== id) return;
   rerenderMsgs();
   S.pending = 0;
   scrollBottom();
   updateJump();
   const list = S.msgs[id];
-  if (list && list.length) markRead(list[list.length - 1].id);
+  if (list && list.length) markRead(id, list[list.length - 1].id);
 }
 
 function roomMembers(room) {
@@ -446,24 +487,47 @@ function nickSet(room) {
   return new Set(roomMembers(room).map((u) => u.nickname).filter(Boolean));
 }
 
-function mentionsMe(text) {
-  return !!S.me && typeof text === 'string' && text.indexOf('@' + S.me.nickname) >= 0;
+const RE_WORD = /[\p{L}\p{N}_@]/u;
+
+function escapeRe(x) {
+  return String(x).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/* 把 @昵称 渲染成高亮块，其余走纯文本，不拼 HTML */
+function mentionsMe(text) {
+  if (!S.me || typeof text !== 'string' || !S.me.nickname) return false;
+  const re = new RegExp('(^|[^\\p{L}\\p{N}_@])@' + escapeRe(S.me.nickname) + '(?![\\p{L}\\p{N}_@])', 'u');
+  return re.test(text);
+}
+
+/* 把 @昵称 渲染成高亮块，其余走纯文本，不拼 HTML。
+   用最长昵称匹配（昵称里可能有空格），并要求 @ 前面是词边界、
+   昵称后面不是字母数字——这样 @张三 不会吃掉 @张三丰。 */
 function fillBubble(b, text, room) {
-  const names = nickSet(room);
-  const parts = String(text).split(/(@[^\s@]{1,20})/g);
-  for (const p of parts) {
-    if (!p) continue;
-    if (p.charCodeAt(0) === 64 && names.has(p.slice(1))) {
-      const s = el('span', 'mention', p);
-      if (S.me && p.slice(1) === S.me.nickname) s.classList.add('self');
-      b.appendChild(s);
-    } else {
-      b.appendChild(document.createTextNode(p));
+  const names = [...nickSet(room)].sort((a, c) => c.length - a.length);
+  const str = String(text);
+  let buf = '';
+  const flush = () => {
+    if (buf) { b.appendChild(document.createTextNode(buf)); buf = ''; }
+  };
+  let i = 0;
+  while (i < str.length) {
+    if (str[i] === '@') {
+      const prev = i > 0 ? str[i - 1] : '';
+      if (!prev || !RE_WORD.test(prev)) {
+        const hit = names.find((n) => str.startsWith(n, i + 1) && !RE_WORD.test(str[i + 1 + n.length] || ''));
+        if (hit) {
+          flush();
+          const sp = el('span', 'mention', '@' + hit);
+          if (S.me && hit === S.me.nickname) sp.classList.add('self');
+          b.appendChild(sp);
+          i += 1 + hit.length;
+          continue;
+        }
+      }
     }
+    buf += str[i++];
   }
+  flush();
 }
 
 function msgNode(m, prev, animate) {
@@ -570,6 +634,10 @@ $('#btnSend').onclick = doSend;
 function doSend() {
   const text = input.value.trim();
   if (!text || !S.cur) return;
+  if (!S.ws || S.ws.readyState !== 1) {
+    toast('还没连上服务器，这条没发出去');
+    return; // 输入框内容保留，连上后再按发送
+  }
   const room = S.cur;
   const temp = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   const m = {
@@ -595,12 +663,13 @@ $('#file').onchange = async (e) => {
   e.target.value = '';
   if (!f || !S.cur) return;
   if (f.size > 12 * 1024 * 1024) { toast('图片超过 12MB'); return; }
+  const roomAtPick = S.cur; // 上传要时间，别传到用户后来切换的会话
   const fd = new FormData();
   fd.append('file', f);
   toast('上传中…');
   try {
     const d = await api('/api/upload', { method: 'POST', body: fd });
-    const room = S.cur;
+    const room = roomAtPick;
     const temp = 't' + Date.now().toString(36);
     const m = {
       id: 0, room, user: S.me.id, kind: 'image', body: d.url,
@@ -805,9 +874,13 @@ function checkMention() {
 
 function insertMention(i) {
   const u = mpList[i === undefined ? mpIdx : i];
-  if (!u || mpAt < 0) { hideMention(); return; }
+  if (!u) { hideMention(); return; }
   const pos = input.selectionStart;
-  const before = input.value.slice(0, mpAt);
+  // 重新定位这句话里最后一个 @，别用可能已经过期的 mpAt（方向键会移动光标）
+  const mm = input.value.slice(0, pos).match(/(^|[\s，。、；：！？,.;:!?~()（）\[\]【】])@([^\s@]{0,12})$/);
+  if (!mm) { hideMention(); return; }
+  const at = pos - mm[2].length - 1;
+  const before = input.value.slice(0, at);
   const after = input.value.slice(pos);
   const ins = '@' + u.nickname + ' ';
   input.value = before + ins + after;
