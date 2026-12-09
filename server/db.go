@@ -3,9 +3,10 @@ package main
 import (
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"time"
 
-	_ "github.com/mattn/go-sqlite3"
+	_ "modernc.org/sqlite"
 )
 
 var db *sql.DB
@@ -98,7 +99,14 @@ func now() int64 { return time.Now().Unix() }
 
 func openDB(path string) error {
 	var err error
-	db, err = sql.Open("sqlite3", path+"?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_foreign_keys=on")
+	// 纯 Go 驱动（modernc.org/sqlite）：不需要 cgo，任意平台一条命令交叉编译。
+	// 参数从 mattn 的 _busy_timeout/_journal_mode 改成 modernc 的 _pragma=xxx(yyy)。
+	dsn := "file:" + filepath.ToSlash(path) +
+		"?_pragma=journal_mode(WAL)" +
+		"&_pragma=busy_timeout(5000)" +
+		"&_pragma=synchronous(NORMAL)" +
+		"&_pragma=foreign_keys(on)"
+	db, err = sql.Open("sqlite", dsn)
 	if err != nil {
 		return err
 	}

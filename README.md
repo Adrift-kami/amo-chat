@@ -38,15 +38,17 @@ cd /d/amo-chat/dist
 | Windows | 双击 `start.bat` |
 | Linux / macOS | `chmod +x start.sh && ./start.sh`（端口可用 `PORT=9000 ./start.sh` 改） |
 
-两个二进制都在 `dist/`：`amo-chat.exe`（Windows）、`amo-chat-linux`（Linux amd64）。
+两个二进制都在 `dist/`：`amo-chat.exe`（Windows）、`amo-chat-linux`（Linux amd64）、`amo-chat-linux-arm64`（ARM64，树莓派/ARM 小机器）。
+
+三个都是**静态链接、零依赖**：数据库用的是纯 Go 的 `modernc.org/sqlite`，不需要 cgo / gcc，也不用装 libc。
 
 ### 只改界面 → 不用编译
 
 启动时带了 `-web ./server/web`，前端是从磁盘读的。改 `server/web/style.css`、`app.js`、`index.html`，**保存后刷新浏览器就生效**。
 
-### 改后端 → 需要 Go
+### 改后端 → 需要 Go（不需要 gcc）
 
-要 Go 1.22+ 和 gcc（sqlite3 驱动要 cgo）：
+只要 Go 1.23+，`CGO_ENABLED=0`：
 
 ```bash
 # Windows 装 Go：winget install GoLang.Go
@@ -54,24 +56,28 @@ cd /d/amo-chat/dist
 
 cd server
 export GOPROXY=https://goproxy.cn,direct     # 国内加这一句
-go build -o ../dist/amo-chat .               # Linux
-# Windows: CGO_CFLAGS="-D_WIN32_WINNT=0x0A00" go build -o ..\dist\amo-chat.exe .
+export CGO_ENABLED=0
+
+go build -o ../dist/amo-chat .                          # 本机平台
+
+# 任意平台交叉编译（cgo 关掉后才有这么干净）：
+GOOS=windows GOARCH=amd64 go build -ldflags "-s -w" -o ../dist/amo-chat.exe .
+GOOS=linux   GOARCH=amd64 go build -ldflags "-s -w" -o ../dist/amo-chat-linux .
+GOOS=linux   GOARCH=arm64 go build -ldflags "-s -w" -o ../dist/amo-chat-linux-arm64 .
 
 # 可选：跑测试
 cd ../tests && CODE_A=<邀请码> CODE_B=<另一个邀请码> python smoke_test.py
 ```
 
-**Windows 上编译有两个坑（实测）：**
+依赖已钉在 `go.mod`（gorilla/websocket、x/crypto v0.31.0、modernc.org/sqlite v1.38.2 / SQLite 3.50.3）。
 
-1. `CGO_CFLAGS="-D_WIN32_WINNT=0x0A00"` **不能省**，否则编译 sqlite3 报 `GetTickCount64 undeclared`。
-2. 如果 gcc 是 MinGW-w64 8.1 / binutils 2.30 这种老版本，Go 1.23+ 用 cgo 外链接出来的 exe 会**加载不了**
-   （`cannot execute binary file` / 不是有效应用程序）。换新一点的 MinGW-w64（GCC 13+、binutils 2.4x）
-   或改用纯 Go 的 sqlite 驱动（`modernc.org/sqlite`，这时 `CGO_ENABLED=0`，任意平台一条命令交叉编译）。
-   本地开发不受影响：`start.bat` 走 `-web` 直读源码前端，不需要重新编译。
+**注意两件事：**
 
-依赖版本已钉在 `go.mod`（gorilla/websocket、mattn/go-sqlite3、x/crypto v0.31.0）。
-注意 `go mod tidy` 会把 `go` 指令顶到当前工具链版本（例如 1.26），服务器上是 1.23 就会编不过，
-需要 `go mod tidy -go=1.23` 把版本压回去。
+1. `go mod tidy` 会把 `go` 指令顶到当前工具链的版本（比如 1.26），服务器上是 1.23 就编不过。
+   要 `go mod tidy -go=1.23.0` 把它压回来；`modernc.org/sqlite` 选 v1.38.2 也是因为它要求的正好是 go 1.23。
+2. 数据库 DSN 用的是 modernc 的写法（和 mattn 不一样）：
+   `file:路径?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&…`。
+   换成 mattn/go-sqlite3 的话这些参数要改回 `_journal_mode=…&_busy_timeout=…`。
 
 ## 目录
 
@@ -83,7 +89,8 @@ server/            源码
   ws.go            WebSocket Hub
   api.go           房间、消息、上传
   web/             前端（go:embed 打进二进制；-web 可改为磁盘直读）
-dist/amo-chat.exe  交叉编译出的 Windows 版（在服务器上编的）
+dist/amo-chat.exe   Windows 版（前端已内嵌；纯 Go，无需 cgo）
+dist/amo-chat-linux Linux amd64 / arm64
 tests/
   smoke_test.py    接口 + WebSocket 端到端（20 项）
   ui_test.py       两个浏览器真人对聊（9 项）
@@ -93,17 +100,18 @@ start.bat          本地一键启动
 deploy/amo-chat.service  systemd unit
 ```
 
-## 交叉编译（本机没装 Go）
+## 交叉编译
+
+以前要在服务器上用 mingw 交叉编译 Windows 版（因为 sqlite 驱动要 cgo）。换成纯 Go 驱动之后
+这件事没了：**任何一台装了 Go 的机器，一条命令就能编出任意平台的二进制**，不需要 mingw、不需要目标机器。
 
 ```bash
-# 在服务器上编出 Windows exe
-ssh amo-node "export PATH=\$PATH:/usr/local/go/bin; cd /opt/amo-chat/server && \
-  CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc \
-  CGO_CFLAGS='-D_WIN32_WINNT=0x0A00' go build -o /tmp/amo-chat.exe ."
-scp amo-node:/tmp/amo-chat.exe /d/amo-chat/dist/
+cd server && export CGO_ENABLED=0
+GOOS=windows GOARCH=amd64 go build -ldflags "-s -w" -o ../dist/amo-chat.exe .
+GOOS=linux   GOARCH=arm64 go build -ldflags "-s -w" -o ../dist/amo-chat-linux-arm64 .
 ```
 
-`-D_WIN32_WINNT=0x0A00` 不能省，否则 sqlite3 编译报 `GetTickCount64 undeclared`。
+编出来的都是静态链接，丢到目标机器上直接跑。
 
 ## 服务器上的布局
 
