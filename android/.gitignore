@@ -1,0 +1,7 @@
+# 构建产物与机器相关配置
+build/
+.gradle/
+local.properties
+*.iml
+.idea/
+app/build/
