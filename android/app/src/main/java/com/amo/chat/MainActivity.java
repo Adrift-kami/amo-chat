@@ -32,6 +32,7 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         sp = getSharedPreferences("amo", MODE_PRIVATE);
 
+        WebView.setWebContentsDebuggingEnabled(true); // 调试用：可 adb forward 后用 DevTools 驱动
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -135,13 +136,42 @@ public class MainActivity extends Activity {
         super.onActivityResult(req, res, data);
     }
 
+    private long backDownAt = 0;
+
+    // 返回键：按下只记时间，松手时按时长区分短按/长按。
+    // 用时长判断而不是 KeyEvent 的 repeatCount——adb 的 --longpress 之类的实现不一定产生重复事件。
     @Override
     public boolean onKeyDown(int code, KeyEvent e) {
-        if (code == KeyEvent.KEYCODE_BACK && web != null && web.canGoBack()) {
+        if (code != KeyEvent.KEYCODE_BACK) return super.onKeyDown(code, e);
+        if (e.getRepeatCount() == 0) backDownAt = System.currentTimeMillis();
+        return true;
+    }
+
+    @Override
+    public boolean onKeyUp(int code, KeyEvent e) {
+        if (code != KeyEvent.KEYCODE_BACK) return super.onKeyUp(code, e);
+        long held = backDownAt > 0 ? System.currentTimeMillis() - backDownAt : 0;
+        backDownAt = 0;
+        if (web == null) return true;
+
+        if (held > 900) {
+            // 长按：清掉服务器地址，回到设置页
+            sp.edit().remove("server").apply();
+            web.loadUrl("file:///android_asset/setup.html");
+            return true;
+        }
+        if (web.canGoBack()) {
             web.goBack();
             return true;
         }
-        return super.onKeyDown(code, e);
+        // 网页没有浏览历史：先让网页判断是不是正开着会话；已经在列表才退到后台
+        web.evaluateJavascript(
+            "(function(){if(document.body.classList.contains('chat-open')){"
+                + "document.getElementById('btnBack').click();return 'closed';}return 'root';})()",
+            value -> {
+                if (value != null && value.contains("root")) moveTaskToBack(true);
+            });
+        return true;
     }
 
     @Override
