@@ -71,7 +71,7 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
   display:flex;flex-direction:column;
 }
 .side-head{display:flex;align-items:center;justify-content:space-between;padding:18px 18px 14px}
-.me{display:flex;align-items:center;gap:11px;min-width:0}
+.me-bar{display:flex;align-items:center;gap:11px;min-width:0}
 .me-text{min-width:0}
 .me-name{font-size:14.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .avatar{
@@ -368,9 +368,11 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 
 
 /* ---------- 个人侧边栏（点头像弹出，参考 QQ） ---------- */
-.me{display:flex;align-items:center;gap:11px;min-width:0;flex:1;text-align:left;
+/* 注意：侧边栏这块的类名是 .me-bar，别再叫 .me —— .msg.me 是"我发的消息"，
+   两者撞车会让自己的每条消息都吃上 flex:1 + 负 margin（消息重叠、间距随容器变）。 */
+.me-bar{display:flex;align-items:center;gap:11px;min-width:0;flex:1;text-align:left;
   border-radius:12px;padding:4px 6px;margin:-4px -6px;transition:background .13s}
-.me:hover,.me:active{background:var(--panel-2)}
+.me-bar:hover,.me-bar:active{background:var(--panel-2)}
 .me-text{min-width:0}
 
 .me-scrim{position:fixed;inset:0;background:rgba(4,7,10,.58);z-index:60;animation:fadein .12s ease-out}
