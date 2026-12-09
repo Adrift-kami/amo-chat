@@ -1,0 +1,17 @@
+[Unit]
+Description=amo-chat (墨聊)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/amo-chat
+ExecStart=/opt/amo-chat/amo-chat -addr :8443 -data /opt/amo-chat/data
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+StandardOutput=append:/var/log/amo-chat.log
+StandardError=append:/var/log/amo-chat.log
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+# 二进制与构建产物
+dist/
+*.exe
+*.log
+
+# 运行时数据（数据库、上传的图片）
+data/
+data/**/amo.db*
+*.db
+*.db-shm
+*.db-wal
+uploads/
+
+# 临时
+__pycache__/
+*.pyc
+.DS_Store

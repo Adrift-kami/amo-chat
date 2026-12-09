@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
+<meta name="theme-color" content="#0b0f14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="墨聊">
+<title>墨聊</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- 登录 / 注册 -->
+<div id="auth" class="auth-screen">
+  <div class="auth-card">
+    <div class="brand">
+      <div class="brand-mark">墨</div>
+      <div>
+        <h1>墨聊</h1>
+        <p class="sub">自己人的地方</p>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="login">登录</button>
+      <button class="tab" data-tab="register">注册</button>
+    </div>
+
+    <form id="formLogin" class="form">
+      <label>账号<input id="liUser" autocomplete="username" placeholder="username"></label>
+      <label>密码<input id="liPass" type="password" autocomplete="current-password" placeholder="••••••••"></label>
+      <button class="primary" type="submit">进去</button>
+    </form>
+
+    <form id="formRegister" class="form hidden">
+      <label>邀请码<input id="rgCode" placeholder="找卡密要"></label>
+      <label>账号<input id="rgUser" autocomplete="username" placeholder="3-20 位字母/数字/下划线"></label>
+      <label>昵称<input id="rgNick" placeholder="别人看到的名字"></label>
+      <label>密码<input id="rgPass" type="password" autocomplete="new-password" placeholder="至少 8 位"></label>
+      <button class="primary" type="submit">注册并进入</button>
+    </form>
+
+    <p id="authErr" class="err"></p>
+  </div>
+</div>
+
+<!-- 主界面 -->
+<div id="app" class="app hidden">
+  <aside class="sidebar">
+    <header class="side-head">
+      <div class="me">
+        <div class="avatar" id="myAvatar"></div>
+        <div class="me-text">
+          <div class="me-name" id="myName">—</div>
+          <div class="sub" id="myStatus">连接中…</div>
+        </div>
+      </div>
+      <button id="btnNew" class="icon-btn" title="发起聊天">＋</button>
+    </header>
+
+    <div class="search"><input id="search" placeholder="搜索会话"></div>
+    <div id="roomList" class="room-list"></div>
+
+    <footer class="side-foot">
+      <span id="netDot" class="dot"></span>
+      <span id="netStatus">连接中…</span>
+      <button id="btnLogout" class="link-btn">退出</button>
+    </footer>
+  </aside>
+
+  <main class="chat" id="chat">
+    <header class="chat-head">
+      <button id="btnBack" class="icon-btn only-mobile">←</button>
+      <div id="chatAvatar" class="avatar head-av"></div>
+      <div class="chat-title">
+        <div id="chatName">墨聊</div>
+        <div class="sub" id="chatSub">选一个会话开始</div>
+      </div>
+      <button id="btnMembers" class="icon-btn" title="成员">⋯</button>
+    </header>
+
+    <div id="msgList" class="msgs"></div>
+    <div id="typing" class="typing"></div>
+
+    <button id="jump" class="jump hidden">
+      <span id="jumpTxt">回到最新</span>
+    </button>
+
+    <footer class="composer">
+      <button id="btnImg" class="icon-btn" title="发图片">＋</button>
+      <textarea id="input" rows="1" placeholder="说点什么…"></textarea>
+      <button id="btnSend" class="send-btn">发送</button>
+      <input type="file" id="file" accept="image/*" hidden>
+    </footer>
+  </main>
+</div>
+
+<!-- 新建会话 / 成员 面板 -->
+<div id="sheet" class="sheet hidden">
+  <div class="sheet-card">
+    <div class="sheet-head">
+      <span id="sheetTitle">发起聊天</span>
+      <button id="sheetClose" class="icon-btn">×</button>
+    </div>
+    <div id="sheetBody" class="sheet-body"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<!-- 图片查看器 -->
+<div id="lightbox" class="lightbox hidden">
+  <button id="lbClose" class="lb-close" title="关闭">×</button>
+  <img id="lbImg" alt="">
+  <button id="lbPrev" class="lb-nav prev" title="上一张">‹</button>
+  <button id="lbNext" class="lb-nav next" title="下一张">›</button>
+  <div class="lb-bar">
+    <span id="lbCount" class="lb-count"></span>
+    <a id="lbOrig" class="lb-orig" target="_blank" rel="noopener">查看原图</a>
+  </div>
+</div>
+
+<!-- @ 选人浮层 -->
+<div id="mentionPop" class="mention-pop hidden"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

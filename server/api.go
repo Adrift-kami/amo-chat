@@ -1,0 +1,210 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// ---- 用户列表（带在线状态） ----
+
+func handleUsers(w http.ResponseWriter, r *http.Request, u *User) {
+	users, err := allUsers()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"users": users, "online": hub.onlineUsers()})
+}
+
+// ---- 房间 ----
+
+func handleRooms(w http.ResponseWriter, r *http.Request, u *User) {
+	rooms, err := userRooms(u.ID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"rooms": rooms})
+}
+
+func handleDMRoom(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		UserID int64 `json:"user_id"`
+	}
+	if err := readJSON(r, &req); err != nil || req.UserID == 0 || req.UserID == u.ID {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	peer, err := userByID(req.UserID)
+	if err != nil {
+		writeErr(w, 404, "用户不存在")
+		return
+	}
+	key := dmRoomKey(u.ID, peer.ID)
+	if id, err := findRoomByDMKey(key); err == nil {
+		// 已存在：确保我在成员里
+		if !isMember(id, u.ID) {
+			_, _ = db.Exec(`INSERT OR IGNORE INTO members(room_id,user_id,last_read) VALUES(?,?,0)`, id, u.ID)
+		}
+		writeJSON(w, 200, map[string]any{"room_id": id, "existing": true})
+		return
+	}
+	rm, err := createRoom(peer.Nickname, "dm", key, u.ID, []int64{u.ID, peer.ID})
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	b, _ := json.Marshal(map[string]any{"t": "room_new", "room_id": rm.ID, "name": u.Nickname, "kind": "dm", "peer_id": u.ID})
+	hub.pushTo([]int64{peer.ID}, b)
+	writeJSON(w, 200, map[string]any{"room_id": rm.ID, "existing": false})
+}
+
+func handleGroupRoom(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		Name    string  `json:"name"`
+		Members []int64 `json:"members"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, 400, "格式错误")
+		return
+	}
+	req.Name = strings.TrimSpace(req.Name)
+	if n := utf8.RuneCountInString(req.Name); n < 1 || n > 30 {
+		writeErr(w, 400, "群名 1-30 个字")
+		return
+	}
+	ids := []int64{u.ID}
+	for _, id := range req.Members {
+		if id != 0 && id != u.ID {
+			ids = append(ids, id)
+		}
+	}
+	rm, err := createRoom(req.Name, "group", "", u.ID, ids)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	b, _ := json.Marshal(map[string]any{"t": "room_new", "room_id": rm.ID, "name": rm.Name, "kind": "group"})
+	hub.pushTo(ids, b)
+	writeJSON(w, 200, map[string]any{"room_id": rm.ID})
+}
+
+func handleJoinRoom(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		RoomID int64 `json:"room_id"`
+	}
+	if err := readJSON(r, &req); err != nil || req.RoomID == 0 {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	var kind string
+	if err := db.QueryRow(`SELECT kind FROM rooms WHERE id=?`, req.RoomID).Scan(&kind); err != nil {
+		writeErr(w, 404, "房间不存在")
+		return
+	}
+	if kind != "group" {
+		writeErr(w, 403, "私聊不能直接加入")
+		return
+	}
+	_, _ = db.Exec(`INSERT OR IGNORE INTO members(room_id,user_id,last_read) VALUES(?,?,0)`, req.RoomID, u.ID)
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// ---- 消息 ----
+
+func handleMessages(w http.ResponseWriter, r *http.Request, u *User) {
+	q := r.URL.Query()
+	roomID, _ := strconv.ParseInt(q.Get("room"), 10, 64)
+	if roomID == 0 || !isMember(roomID, u.ID) {
+		writeErr(w, 403, "无权访问")
+		return
+	}
+	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
+	limit := 50
+	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 && n <= 200 {
+		limit = n
+	}
+	if after > 0 {
+		ms, err := messagesAfter(roomID, after)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"messages": ms})
+		return
+	}
+	ms, err := latestMessages(roomID, before, limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"messages": ms})
+}
+
+// ---- 上传 ----
+
+var imageExt = map[string]string{
+	"image/jpeg": ".jpg",
+	"image/png":  ".png",
+	"image/gif":  ".gif",
+	"image/webp": ".webp",
+}
+
+func handleUpload(w http.ResponseWriter, r *http.Request, u *User) {
+	r.Body = http.MaxBytesReader(w, r.Body, 12<<20)
+	if err := r.ParseMultipartForm(12 << 20); err != nil {
+		writeErr(w, 400, "文件太大（上限 12MB）")
+		return
+	}
+	f, _, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, 400, "没有收到文件")
+		return
+	}
+	defer f.Close()
+
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(f, head)
+	ct := http.DetectContentType(head[:n])
+	ext, ok := imageExt[ct]
+	if !ok {
+		writeErr(w, 415, "只能发图片（jpg/png/gif/webp）")
+		return
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		writeErr(w, 500, "读取失败")
+		return
+	}
+
+	buf := make([]byte, 6)
+	_, _ = rand.Read(buf)
+	month := time.Now().Format("200601")
+	dir := filepath.Join(*dataDir, "uploads", month)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		writeErr(w, 500, "存储失败")
+		return
+	}
+	name := fmt.Sprintf("%d_%s%s", time.Now().UnixNano(), hex.EncodeToString(buf), ext)
+	dst, err := os.Create(filepath.Join(dir, name))
+	if err != nil {
+		writeErr(w, 500, "存储失败")
+		return
+	}
+	defer dst.Close()
+	if _, err := io.Copy(dst, io.LimitReader(f, 12<<20)); err != nil {
+		writeErr(w, 500, "写入失败")
+		return
+	}
+	writeJSON(w, 200, map[string]string{"url": "/uploads/" + month + "/" + name, "type": ct})
+}

@@ -1,0 +1,149 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"flag"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+//go:embed web
+var webFS embed.FS
+
+var (
+	listenAddr = flag.String("addr", ":8443", "listen address")
+	dataDir    = flag.String("data", "data", "data directory")
+	inviteOnly = flag.Bool("invite", true, "require an invite code to register")
+	genInvite  = flag.String("gen-invite", "", "create an invite code then exit")
+	webDir     = flag.String("web", "", "serve frontend from this dir instead of the embedded copy")
+)
+
+var hub *Hub
+
+func itoa(i int64) string { return strconv.FormatInt(i, 10) }
+
+func main() {
+	flag.Parse()
+	must(os.MkdirAll(*dataDir, 0o755))
+	must(os.MkdirAll(filepath.Join(*dataDir, "uploads"), 0o755))
+	if err := openDB(filepath.Join(*dataDir, "amo.db")); err != nil {
+		log.Fatalf("open db: %v", err)
+	}
+
+	if *genInvite != "" {
+		if err := newInvite(*genInvite); err != nil {
+			log.Fatalf("create invite: %v", err)
+		}
+		log.Printf("invite created: %s", *genInvite)
+		return
+	}
+
+	hub = newHub()
+	go hub.run()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/register", handleRegister)
+	mux.HandleFunc("POST /api/login", handleLogin)
+	mux.HandleFunc("POST /api/logout", auth(handleLogout))
+	mux.HandleFunc("GET /api/me", auth(handleMe))
+	mux.HandleFunc("GET /api/users", auth(handleUsers))
+	mux.HandleFunc("GET /api/rooms", auth(handleRooms))
+	mux.HandleFunc("POST /api/rooms/dm", auth(handleDMRoom))
+	mux.HandleFunc("POST /api/rooms/group", auth(handleGroupRoom))
+	mux.HandleFunc("POST /api/rooms/join", auth(handleJoinRoom))
+	mux.HandleFunc("GET /api/messages", auth(handleMessages))
+	mux.HandleFunc("POST /api/upload", auth(handleUpload))
+	mux.HandleFunc("POST /api/profile", auth(handleProfile))
+	mux.HandleFunc("GET /ws", handleWS)
+
+	up := filepath.Join(*dataDir, "uploads")
+	mux.Handle("/uploads/", http.StripPrefix("/uploads/", cacheable(http.FileServer(http.Dir(up)))))
+
+	if *webDir != "" {
+		log.Printf("serving frontend from disk: %s", *webDir)
+		mux.Handle("/", noCache(http.FileServer(http.Dir(*webDir))))
+	} else {
+		sub, err := fs.Sub(webFS, "web")
+		must(err)
+		mux.Handle("/", noCache(http.FileServer(http.FS(sub))))
+	}
+
+	srv := &http.Server{
+		Addr:              *listenAddr,
+		Handler:           withLog(mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	log.Printf("amo-chat listening on %s, data=%s", *listenAddr, *dataDir)
+	log.Fatal(srv.ListenAndServe())
+}
+
+func must(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func withLog(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/uploads/") || r.URL.Path == "/ws" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+	})
+}
+
+func noCache(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func cacheable(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		next.ServeHTTP(w, r)
+	})
+}
+
+type ctxKey int
+
+const userKey ctxKey = 1
+
+func tokenOf(r *http.Request) string {
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	}
+	if c, err := r.Cookie("amo_token"); err == nil && c.Value != "" {
+		return c.Value
+	}
+	return r.URL.Query().Get("token")
+}
+
+func auth(next func(http.ResponseWriter, *http.Request, *User)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		u, err := userByToken(tokenOf(r))
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, "请先登录")
+			return
+		}
+		ctx := context.WithValue(r.Context(), userKey, u)
+		next(w, r.WithContext(ctx), u)
+	}
+}
+
+func currentUser(r *http.Request) *User {
+	u, _ := r.Context().Value(userKey).(*User)
+	return u
+}
