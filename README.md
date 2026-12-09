@@ -6,8 +6,11 @@
 
 - 邀请码注册、登录（bcrypt 存密码，登录失败 5 次锁 5 分钟）
 - 单聊 / 群聊，WebSocket 实时收发
-- 图片发送（jpg/png/gif/webp，上限 12MB）
+- 图片发送（jpg/png/gif/webp，上限 12MB），点开是页内查看器（← → 翻图、Esc 关闭、查看原图）
 - 历史消息滚动加载、未读数、在线状态、正在输入
+- 群聊 @：输入 `@` 弹选人浮层（↑↓ 选、回车插入），消息里 `@昵称` 高亮，被 @ 的消息带一圈青色描边
+- 往上翻时来新消息：右下「N 条新消息」悬浮按钮，点了回到最新
+- 桌面端消息内容列限宽 920px 居中（不再是横跨整个屏幕）
 - 手机「添加到主屏幕」当 App 用（PWA）
 
 ## 本地怎么跑（现在默认这样）
@@ -52,13 +55,23 @@ cd /d/amo-chat/dist
 cd server
 export GOPROXY=https://goproxy.cn,direct     # 国内加这一句
 go build -o ../dist/amo-chat .               # Linux
-# Windows: go build -o ..\dist\amo-chat.exe .
+# Windows: CGO_CFLAGS="-D_WIN32_WINNT=0x0A00" go build -o ..\dist\amo-chat.exe .
 
 # 可选：跑测试
 cd ../tests && CODE_A=<邀请码> CODE_B=<另一个邀请码> python smoke_test.py
 ```
 
-注意：`amo-chat.exe` 是我在服务器上用 mingw 交叉编译的，你自己在 Windows 上编译用原生 `go build` 更稳（不用 `-D_WIN32_WINNT`）。
+**Windows 上编译有两个坑（实测）：**
+
+1. `CGO_CFLAGS="-D_WIN32_WINNT=0x0A00"` **不能省**，否则编译 sqlite3 报 `GetTickCount64 undeclared`。
+2. 如果 gcc 是 MinGW-w64 8.1 / binutils 2.30 这种老版本，Go 1.23+ 用 cgo 外链接出来的 exe 会**加载不了**
+   （`cannot execute binary file` / 不是有效应用程序）。换新一点的 MinGW-w64（GCC 13+、binutils 2.4x）
+   或改用纯 Go 的 sqlite 驱动（`modernc.org/sqlite`，这时 `CGO_ENABLED=0`，任意平台一条命令交叉编译）。
+   本地开发不受影响：`start.bat` 走 `-web` 直读源码前端，不需要重新编译。
+
+依赖版本已钉在 `go.mod`（gorilla/websocket、mattn/go-sqlite3、x/crypto v0.31.0）。
+注意 `go mod tidy` 会把 `go` 指令顶到当前工具链版本（例如 1.26），服务器上是 1.23 就会编不过，
+需要 `go mod tidy -go=1.23` 把版本压回去。
 
 ## 目录
 

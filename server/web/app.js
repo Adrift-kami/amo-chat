@@ -383,7 +383,11 @@ function setChatSub(text, online) {
 
 function updateChatHead() {
   const r = S.rooms.find((x) => x.id === S.cur);
-  if (!r) return;
+  const hole = $('#chatAvatar');
+  if (!r) {
+    if (hole) hole.classList.add('hidden');
+    return;
+  }
   const name = r.kind === 'dm' ? (r.peer_nick || r.name) : r.name;
   $('#chatName').textContent = name;
   const av = makeAvatar({
@@ -392,7 +396,7 @@ function updateChatHead() {
     avatar: r.kind === 'dm' ? r.peer_avatar : '',
   }, 'head-av');
   const old = $('#chatAvatar');
-  if (old) { av.id = 'chatAvatar'; old.replaceWith(av); }
+  if (old) { av.id = 'chatAvatar'; av.classList.remove('hidden'); old.replaceWith(av); }
   if (r.kind === 'dm') {
     const on = S.online.has(r.peer_id);
     setChatSub(on ? '在线' : '离线', on);
@@ -406,6 +410,8 @@ function updateChatHead() {
 
 async function openRoom(id) {
   S.cur = id;
+  hideMention();
+  if (!$('#lightbox').classList.contains('hidden')) closeLightbox();
   document.body.classList.add('chat-open');
   $('#typing').textContent = '';
   renderRooms();
@@ -546,7 +552,7 @@ input.addEventListener('keydown', (e) => {
     showMention();
     return;
   }
-  if (popOpen && (e.key === 'Enter' || e.key === 'Tab')) {
+  if (popOpen && !e.isComposing && (e.key === 'Enter' || e.key === 'Tab')) {
     e.preventDefault();
     insertMention();
     return;
@@ -784,7 +790,7 @@ function checkMention() {
   const room = S.rooms.find((x) => x.id === S.cur);
   if (!room || room.kind !== 'group') { hideMention(); return; }
   const pos = input.selectionStart;
-  const m = input.value.slice(0, pos).match(/(^|\s)@([^\s@]{0,12})$/);
+  const m = input.value.slice(0, pos).match(/(^|[\s，。、；：！？,.;:!?~()（）\[\]【】])@([^\s@]{0,12})$/);
   if (!m) { hideMention(); return; }
   const q = m[2].toLowerCase();
   const list = roomMembers(S.cur).filter((u) => u.id !== S.me.id && (!q || u.nickname.toLowerCase().includes(q)));
