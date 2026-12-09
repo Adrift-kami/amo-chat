@@ -221,6 +221,10 @@ func handleLogout(w http.ResponseWriter, r *http.Request, u *User) {
 	if tk := tokenOf(r); tk != "" {
 		_, _ = db.Exec(`DELETE FROM sessions WHERE token=?`, tk)
 	}
+	// 会话没了，已建立的 WebSocket 也要断：否则登出后那个页面还能继续收发
+	if hub != nil {
+		hub.kickUser(u.ID)
+	}
 	http.SetCookie(w, &http.Cookie{Name: "amo_token", Value: "", Path: "/", MaxAge: -1})
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }

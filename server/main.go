@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -47,6 +48,13 @@ func main() {
 
 	hub = newHub()
 	go hub.run()
+	pruneSessions()
+	go func() {
+		for {
+			time.Sleep(6 * time.Hour)
+			pruneSessions()
+		}
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/register", handleRegister)
@@ -57,14 +65,13 @@ func main() {
 	mux.HandleFunc("GET /api/rooms", auth(handleRooms))
 	mux.HandleFunc("POST /api/rooms/dm", auth(handleDMRoom))
 	mux.HandleFunc("POST /api/rooms/group", auth(handleGroupRoom))
-	mux.HandleFunc("POST /api/rooms/join", auth(handleJoinRoom))
 	mux.HandleFunc("GET /api/messages", auth(handleMessages))
 	mux.HandleFunc("POST /api/upload", auth(handleUpload))
 	mux.HandleFunc("POST /api/profile", auth(handleProfile))
 	mux.HandleFunc("GET /ws", handleWS)
 
 	up := filepath.Join(*dataDir, "uploads")
-	mux.Handle("/uploads/", http.StripPrefix("/uploads/", cacheable(http.FileServer(http.Dir(up)))))
+	mux.Handle("/uploads/", cacheable(http.StripPrefix("/uploads/", filesOnly(up))))
 
 	if *webDir != "" {
 		log.Printf("serving frontend from disk: %s", *webDir)
@@ -107,6 +114,25 @@ func noCache(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		next.ServeHTTP(w, r)
+	})
+}
+
+// filesOnly 只发真实存在的文件：目录请求一律 404，避免 /uploads/202612/ 被列出全部图片。
+// 文件名带随机串，知道完整 URL 才能取到。
+func filesOnly(root string) http.Handler {
+	fs := http.FileServer(http.Dir(root))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" || strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		full := filepath.Join(root, filepath.FromSlash(path.Clean("/"+r.URL.Path)))
+		if fi, err := os.Stat(full); err != nil || fi.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		fs.ServeHTTP(w, r)
 	})
 }
 

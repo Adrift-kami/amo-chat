@@ -37,6 +37,7 @@ type wsIn struct {
 type Client struct {
 	hub  *Hub
 	u    *User
+	tok  string
 	conn *websocket.Conn
 	send chan []byte
 }
@@ -44,62 +45,83 @@ type Client struct {
 type Hub struct {
 	mu      sync.RWMutex
 	clients map[*Client]bool
-	reg     chan *Client
-	unreg   chan *Client
 	bcast   chan bcastMsg
 }
 
-// bcastMsg.users 为空表示广播给所有人
+// bcastMsg：all=true 才是全员广播。users 为空只代表"没有接收者"，
+// 绝不能理解成全员——否则成员查询失败时会把消息泄给所有人。
 type bcastMsg struct {
 	users  []int64
 	data   []byte
 	except *Client
+	all    bool
 }
 
 func newHub() *Hub {
 	return &Hub{
 		clients: map[*Client]bool{},
-		reg:     make(chan *Client, 64),
-		unreg:   make(chan *Client, 64),
 		bcast:   make(chan bcastMsg, 512),
 	}
 }
 
 func (h *Hub) run() {
-	for {
-		select {
-		case c := <-h.reg:
-			h.mu.Lock()
-			h.clients[c] = true
-			h.mu.Unlock()
-			h.sendPresence(c.u.ID, true)
-		case c := <-h.unreg:
-			h.mu.Lock()
-			if h.clients[c] {
-				delete(h.clients, c)
-				close(c.send)
+	for m := range h.bcast {
+		h.mu.RLock()
+		for c := range h.clients {
+			if m.except != nil && c == m.except {
+				continue
 			}
-			stillOnline := h.userOnlineLocked(c.u.ID)
-			h.mu.Unlock()
-			if !stillOnline {
-				h.sendPresence(c.u.ID, false)
-			}
-		case m := <-h.bcast:
-			h.mu.RLock()
-			for c := range h.clients {
-				if m.except != nil && c == m.except {
+			if !m.all {
+				// 定向广播：接收者为空就没人收，绝不能退化成全员
+				if len(m.users) == 0 || !containsID(m.users, c.u.ID) {
 					continue
 				}
-				if len(m.users) > 0 && !containsID(m.users, c.u.ID) {
-					continue
-				}
-				select {
-				case c.send <- m.data:
-				default: // 慢客户端直接丢帧，别拖累别人
-				}
 			}
-			h.mu.RUnlock()
+			select {
+			case c.send <- m.data:
+			default: // 慢客户端直接丢帧，别拖累别人
+			}
 		}
+		h.mu.RUnlock()
+	}
+}
+
+// register 同步注册：先登记再启动读写协程，避免 reg/unreg 两个通道被乱序处理，
+// 导致已断开的连接永久留在 clients 里（用户永远显示在线）。
+func (h *Hub) register(c *Client) {
+	h.mu.Lock()
+	h.clients[c] = true
+	h.mu.Unlock()
+	h.sendPresence(c.u.ID, true)
+}
+
+func (h *Hub) unregister(c *Client) {
+	h.mu.Lock()
+	if !h.clients[c] {
+		h.mu.Unlock()
+		return
+	}
+	delete(h.clients, c)
+	close(c.send)
+	stillOnline := h.userOnlineLocked(c.u.ID)
+	h.mu.Unlock()
+	if !stillOnline {
+		h.sendPresence(c.u.ID, false)
+	}
+}
+
+// kickUser 登出时把这个用户的连接断开（其他设备的连接会带着自己的 token 重连）
+func (h *Hub) kickUser(uid int64) {
+	h.mu.RLock()
+	victims := make([]*Client, 0, 2)
+	for c := range h.clients {
+		if c.u.ID == uid {
+			victims = append(victims, c)
+		}
+	}
+	h.mu.RUnlock()
+	for _, c := range victims {
+		_ = c.conn.Close()
 	}
 }
 
@@ -137,7 +159,7 @@ func (h *Hub) onlineUsers() []int64 {
 
 func (h *Hub) sendPresence(uid int64, online bool) {
 	data, _ := json.Marshal(map[string]any{"t": "presence", "user": uid, "online": online})
-	h.push(bcastMsg{data: data})
+	h.push(bcastMsg{data: data, all: true})
 }
 
 func (h *Hub) push(m bcastMsg) {
@@ -147,9 +169,14 @@ func (h *Hub) push(m bcastMsg) {
 	}
 }
 
-// broadcastRoom 发给该房间所有在线成员
+// broadcastRoom 发给该房间所有在线成员；成员查不到就不发（宁可不发，不可发错人）
 func (h *Hub) broadcastRoom(room int64, data []byte) {
-	h.push(bcastMsg{users: roomMemberIDs(room), data: data})
+	ids, err := roomMemberIDs(room)
+	if err != nil {
+		log.Printf("roomMemberIDs(%d): %v", room, err)
+		return
+	}
+	h.push(bcastMsg{users: ids, data: data})
 }
 
 func (h *Hub) pushTo(ids []int64, data []byte) {
@@ -168,8 +195,8 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	c := &Client{hub: hub, u: u, conn: conn, send: make(chan []byte, 64)}
-	hub.reg <- c
+	c := &Client{hub: hub, u: u, tok: tokenOf(r), conn: conn, send: make(chan []byte, 64)}
+	hub.register(c)
 
 	rooms, _ := userRooms(u.ID)
 
@@ -221,7 +248,7 @@ func (c *Client) writePump() {
 
 func (c *Client) readPump() {
 	defer func() {
-		c.hub.unreg <- c
+		c.hub.unregister(c)
 		_ = c.conn.Close()
 	}()
 	c.conn.SetReadLimit(maxMsgSize)
@@ -242,15 +269,21 @@ func (c *Client) readPump() {
 		case "send":
 			c.onSend(in)
 		case "read":
-			if in.Room > 0 && isMember(in.Room, c.u.ID) {
+			// 只接受本房间里真实存在、且不超过最新一条的消息 id，
+			// 否则成员可以把 last_read 顶到未来，未读数永远归零。
+			if in.Room > 0 && in.ID > 0 && isMember(in.Room, c.u.ID) && in.ID <= latestMessageID(in.Room) {
 				markRead(in.Room, c.u.ID, in.ID)
 				ack, _ := json.Marshal(map[string]any{"t": "read", "room": in.Room, "user": c.u.ID, "id": in.ID})
-				c.hub.push(bcastMsg{users: roomMemberIDs(in.Room), data: ack, except: c})
+				if ids, err := roomMemberIDs(in.Room); err == nil {
+					c.hub.push(bcastMsg{users: ids, data: ack, except: c})
+				}
 			}
 		case "typing":
 			if in.Room > 0 && isMember(in.Room, c.u.ID) {
 				b, _ := json.Marshal(map[string]any{"t": "typing", "room": in.Room, "user": c.u.ID, "nick": c.u.Nickname})
-				c.hub.push(bcastMsg{users: roomMemberIDs(in.Room), data: b, except: c})
+				if ids, err := roomMemberIDs(in.Room); err == nil {
+					c.hub.push(bcastMsg{users: ids, data: b, except: c})
+				}
 			}
 		case "ping":
 			b, _ := json.Marshal(map[string]any{"t": "pong"})

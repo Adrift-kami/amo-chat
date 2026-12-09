@@ -3,7 +3,9 @@ package main
 import (
 	"database/sql"
 	"errors"
+	"log"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -12,6 +14,9 @@ import (
 var db *sql.DB
 
 var errNotFound = errors.New("not found")
+
+// 会话 30 天不用就作废（滑动过期：每次带 token 的请求都会刷新 last_seen）
+const sessionTTL = int64(30 * 24 * 3600)
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS users (
@@ -101,12 +106,15 @@ func openDB(path string) error {
 	var err error
 	// 纯 Go 驱动（modernc.org/sqlite）：不需要 cgo，任意平台一条命令交叉编译。
 	// 参数从 mattn 的 _busy_timeout/_journal_mode 改成 modernc 的 _pragma=xxx(yyy)。
-	dsn := "file:" + filepath.ToSlash(path) +
-		"?_pragma=journal_mode(WAL)" +
-		"&_pragma=busy_timeout(5000)" +
-		"&_pragma=synchronous(NORMAL)" +
-		"&_pragma=foreign_keys(on)"
-	db, err = sql.Open("sqlite", dsn)
+	// 路径里的 # ? % 必须转义，否则 SQLite 会把 # 之后当片段、? 之后当查询参数，
+	// 可能打开到错误的位置。（注意别用 url.URL.String()，它会拼成 file://C:/...，
+	// 冒号会被当成 host，modernc 直接报 out of memory。）
+	esc := strings.NewReplacer("%", "%25", "#", "%23", "?", "%3f").Replace(filepath.ToSlash(path))
+	db, err = sql.Open("sqlite", "file:"+esc+
+		"?_pragma=journal_mode(WAL)"+
+		"&_pragma=busy_timeout(5000)"+
+		"&_pragma=synchronous(NORMAL)"+
+		"&_pragma=foreign_keys(on)")
 	if err != nil {
 		return err
 	}
@@ -183,7 +191,7 @@ func userByToken(token string) (*User, error) {
 	}
 	u := &User{}
 	err := db.QueryRow(`SELECT u.id,u.username,u.nickname,u.avatar FROM sessions s
-		JOIN users u ON u.id=s.user_id WHERE s.token=?`, token).
+		JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.last_seen >= ?`, token, now()-sessionTTL).
 		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNotFound
@@ -244,20 +252,37 @@ func roomMembers(roomID int64) ([]User, error) {
 	return out, rows.Err()
 }
 
-func roomMemberIDs(roomID int64) []int64 {
+// roomMemberIDs 返回房间成员；查询失败必须把错误传出去，
+// 调用方不能把"查不到"当成"发给所有人"。
+func roomMemberIDs(roomID int64) ([]int64, error) {
 	rows, err := db.Query(`SELECT user_id FROM members WHERE room_id=?`, roomID)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	out := []int64{}
 	for rows.Next() {
 		var id int64
-		if rows.Scan(&id) == nil {
-			out = append(out, id)
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
 		}
+		out = append(out, id)
 	}
-	return out
+	return out, rows.Err()
+}
+
+// latestMessageID 房间最后一条消息的 id（没有就是 0）
+func latestMessageID(roomID int64) int64 {
+	var id int64
+	_ = db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM messages WHERE room_id=?`, roomID).Scan(&id)
+	return id
+}
+
+// pruneSessions 清掉过期的会话，避免 sessions 表无限长
+func pruneSessions() {
+	if _, err := db.Exec(`DELETE FROM sessions WHERE last_seen < ?`, now()-sessionTTL); err != nil {
+		log.Printf("pruneSessions: %v", err)
+	}
 }
 
 func createRoom(name, kind, dmKey string, owner int64, memberIDs []int64) (*Room, error) {

@@ -99,27 +99,6 @@ func handleGroupRoom(w http.ResponseWriter, r *http.Request, u *User) {
 	writeJSON(w, 200, map[string]any{"room_id": rm.ID})
 }
 
-func handleJoinRoom(w http.ResponseWriter, r *http.Request, u *User) {
-	var req struct {
-		RoomID int64 `json:"room_id"`
-	}
-	if err := readJSON(r, &req); err != nil || req.RoomID == 0 {
-		writeErr(w, 400, "参数错误")
-		return
-	}
-	var kind string
-	if err := db.QueryRow(`SELECT kind FROM rooms WHERE id=?`, req.RoomID).Scan(&kind); err != nil {
-		writeErr(w, 404, "房间不存在")
-		return
-	}
-	if kind != "group" {
-		writeErr(w, 403, "私聊不能直接加入")
-		return
-	}
-	_, _ = db.Exec(`INSERT OR IGNORE INTO members(room_id,user_id,last_read) VALUES(?,?,0)`, req.RoomID, u.ID)
-	writeJSON(w, 200, map[string]bool{"ok": true})
-}
-
 // ---- 消息 ----
 
 func handleMessages(w http.ResponseWriter, r *http.Request, u *User) {
