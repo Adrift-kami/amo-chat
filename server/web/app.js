@@ -1030,8 +1030,9 @@ function openMsgMenu(m, x, y) {
 
   menu.classList.remove('hidden');
   const r = menu.getBoundingClientRect();
-  menu.style.left = Math.min(x, window.innerWidth - r.width - 12) + 'px';
-  menu.style.top = Math.min(y, window.innerHeight - r.height - 12) + 'px';
+  const clamp = (v, min, max) => Math.max(min, Math.min(v, max));
+  menu.style.left = clamp(x, 8, window.innerWidth - r.width - 8) + 'px';
+  menu.style.top = clamp(y, 8, window.innerHeight - r.height - 8) + 'px';
   menuOpenedAt = Date.now();
 }
 
