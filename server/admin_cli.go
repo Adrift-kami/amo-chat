@@ -67,6 +67,34 @@ func createUserByAdmin(spec string) (*User, error) {
 	return u, nil
 }
 
+// resetPassword 改密码（管理员用）。格式 用户名:新密码
+//
+// 密码是 bcrypt 哈希，读不出来；忘了只能这样重置。
+// 不踢掉现有会话：他正用着的设备不该被登出，新设备用新密码登录即可。
+func resetPassword(spec string) error {
+	parts := strings.SplitN(spec, ":", 2)
+	if len(parts) != 2 {
+		return fmt.Errorf("格式应为 用户名:新密码，收到 %q", spec)
+	}
+	username := strings.TrimSpace(parts[0])
+	password := parts[1]
+	if len(password) < 8 || len(password) > 64 {
+		return fmt.Errorf("密码至少 8 位")
+	}
+	var id int64
+	if err := db.QueryRow(`SELECT id FROM users WHERE username=?`, username).Scan(&id); err != nil {
+		return fmt.Errorf("没有这个账号：%s", username)
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	if _, err := db.Exec(`UPDATE users SET pwd=? WHERE id=?`, string(hash), id); err != nil {
+		return err
+	}
+	return nil
+}
+
 // deleteUserDeep 连根删除一个账号
 func deleteUserDeep(username string) error {
 	var id int64

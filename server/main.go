@@ -31,6 +31,7 @@ var (
 	openReg    = flag.Bool("register", false, "允许公开注册（默认关闭，账号由管理员分配）")
 	newUsers   = flag.String("new-user", "", "建账号后退出，格式 用户名:密码:昵称，多个用逗号分隔")
 	delUser    = flag.String("del-user", "", "删除账号（连同其消息/好友/会话）后退出")
+	setPass    = flag.String("set-pass", "", "改密码后退出，格式 用户名:新密码（哈希不可逆，忘了只能重置）")
 	genInvite  = flag.String("gen-invite", "", "create an invite code then exit")
 	webDir     = flag.String("web", "", "serve frontend from this dir instead of the embedded copy")
 	setRole    = flag.String("role", "", "设置用户角色后退出，格式 用户名:admin|user|agent")
@@ -109,6 +110,19 @@ func main() {
 				log.Fatalf("删号失败: %v", err)
 			}
 			log.Printf("账号已删（连同消息/会话/好友）：%s", name)
+		}
+		return
+	}
+	if *setPass != "" {
+		for _, spec := range strings.Split(*setPass, ",") {
+			spec = strings.TrimSpace(spec)
+			if spec == "" {
+				continue
+			}
+			if err := resetPassword(spec); err != nil {
+				log.Fatalf("改密码失败: %v", err)
+			}
+			log.Printf("密码已重置：%s", strings.SplitN(spec, ":", 2)[0])
 		}
 		return
 	}
