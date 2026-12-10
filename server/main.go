@@ -28,6 +28,8 @@ var (
 	webDir     = flag.String("web", "", "serve frontend from this dir instead of the embedded copy")
 	setRole    = flag.String("role", "", "设置用户角色后退出，格式 用户名:admin|user|agent")
 	newAgent   = flag.String("new-agent", "", "建一个 agent 账号并打印 token，然后退出")
+	// 在反向代理（Caddy/Nginx）后面时打开：限流和登录锁定按真实客户端 IP 算
+	trustProxy = flag.Bool("trust-proxy", false, "在反向代理后面时从 X-Forwarded-For 取真实 IP（仅用于限流）")
 )
 
 var hub *Hub
@@ -259,6 +261,11 @@ func auth(next func(http.ResponseWriter, *http.Request, *User)) http.HandlerFunc
 		}
 		if err != nil {
 			writeErr(w, http.StatusUnauthorized, "请先登录")
+			return
+		}
+		// 兜底限速：单个账号每分钟最多 600 次接口调用（正常用远达不到）
+		if !apiLimiter.allow(u.Username, 600, time.Minute) {
+			writeErr(w, http.StatusTooManyRequests, "请求太频繁")
 			return
 		}
 		ctx := context.WithValue(r.Context(), userKey, u)

@@ -517,6 +517,11 @@ func handleUpload(w http.ResponseWriter, r *http.Request, u *User) {
 		writeErr(w, 500, "读取失败")
 		return
 	}
+	// 校验都过了才扣额度：被拒的文件不该占配额
+	if !uploadQuota.take(u.ID, fh.Size, uploadDailyLimit) {
+		writeErr(w, 429, "今天的上传额度用完了（每人每天 500MB）")
+		return
+	}
 
 	buf := make([]byte, 6)
 	_, _ = rand.Read(buf)

@@ -81,6 +81,18 @@ func (a *attemptStore) success(key string) {
 }
 
 func clientIP(r *http.Request) string {
+	// 反代后面 RemoteAddr 全是代理的地址，限流/锁定就全糊成一坨了。
+	// 加 -trust-proxy 才读 X-Forwarded-For（只用于限流，前端务必让代理覆盖这个头）。
+	if *trustProxy {
+		if xf := r.Header.Get("X-Forwarded-For"); xf != "" {
+			if i := strings.IndexByte(xf, ','); i > 0 {
+				xf = xf[:i]
+			}
+			if v := strings.TrimSpace(xf); v != "" {
+				return v
+			}
+		}
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
@@ -98,6 +110,11 @@ type registerReq struct {
 }
 
 func handleRegister(w http.ResponseWriter, r *http.Request) {
+	// 别让人拿脚本无限次猜邀请码
+	if !registerLimiter.allow(clientIP(r), 10, 10*time.Minute) {
+		writeErr(w, 429, "注册太频繁，过一会儿再试")
+		return
+	}
 	var req registerReq
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, 400, "格式错误")
@@ -170,11 +187,11 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "内部错误")
 		return
 	}
-	setTokenCookie(w, tk)
+	setTokenCookie(w, r, tk)
 	writeJSON(w, 200, map[string]any{"token": tk, "user": u})
 }
 
-func setTokenCookie(w http.ResponseWriter, tk string) {
+func setTokenCookie(w http.ResponseWriter, r *http.Request, tk string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     "amo_token",
 		Value:    tk,
@@ -182,7 +199,21 @@ func setTokenCookie(w http.ResponseWriter, tk string) {
 		MaxAge:   30 * 24 * 3600,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
+		// 走 HTTPS（直连 TLS 或反代 X-Forwarded-Proto: https）时自动加 Secure，
+		// 免得明文 HTTP 下 token 被同网段嗅探走。
+		Secure: isHTTPS(r),
 	})
+}
+
+// isHTTPS 判断这次请求是不是 HTTPS（直连 tls，或者反代告诉我们）
+func isHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		return true
+	}
+	return false
 }
 
 // ---- 登录 ----
@@ -221,7 +252,7 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "内部错误")
 		return
 	}
-	setTokenCookie(w, tk)
+	setTokenCookie(w, r, tk)
 	writeJSON(w, 200, map[string]any{"token": tk, "user": u})
 }
 
