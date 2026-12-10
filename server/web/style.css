@@ -203,6 +203,12 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .file-size{font-size:11.5px;opacity:.65;margin-top:2px}
 .file-dl{font-size:15px;opacity:.55;flex:0 0 auto;cursor:pointer}
 .file-dl.done{opacity:.95;color:#a7f3d0;font-weight:700}
+/* ＋ 菜单底部那行小字：告诉用户单个文件上限，别等选了才发现超了 */
+.menu-hint{
+  padding:6px 12px 2px;font-size:11px;opacity:.5;border-top:1px solid rgba(148,163,184,.18);
+  margin-top:2px;white-space:nowrap
+}
+
 .file-card{cursor:pointer}
 .file-card:active{filter:brightness(1.12)}
 

@@ -39,6 +39,7 @@ var (
 	maxUploads = flag.Int64("max-uploads-mb", 10*1024, "上传目录总上限 MB（0=不限，默认 10GB）")
 	backupTo   = flag.String("backup", "", "把数据库热备份到指定文件后退出（不停服，VACUUM INTO）")
 	fileTTL    = flag.Duration("file-ttl", 7*24*time.Hour, "附件保留期（到期自动从沙箱删除，0=永久）")
+	maxFileMB  = flag.Int("max-file-mb", 50, "单个附件上限 MB（图片和文件共用，也会告诉前端）")
 	fileSweep  = flag.Duration("file-sweep", time.Hour, "多久扫一次过期附件")
 	// 在反向代理（Caddy/Nginx）后面时打开：限流和登录锁定按真实客户端 IP 算
 	trustProxy = flag.Bool("trust-proxy", false, "在反向代理后面时从 X-Forwarded-For 取真实 IP（仅用于限流）")
@@ -122,6 +123,15 @@ func main() {
 	}()
 
 	mux := http.NewServeMux()
+	// 公开配置：前端用来做上传前的大小检查、显示限制，不含任何敏感信息
+	mux.HandleFunc("GET /api/config", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{
+			"max_file_mb":   *maxFileMB,
+			"file_ttl_hr":   int64((*fileTTL).Hours()),
+			"invite_only":   *inviteOnly,
+			"max_upload_mb": *maxUploads,
+		})
+	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = w.Write([]byte("ok"))

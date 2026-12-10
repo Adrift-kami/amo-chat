@@ -461,7 +461,7 @@ func (c *Client) onSend(in wsIn) {
 	if kind == "file" {
 		fileName = safeFileName(in.FileName)
 		fileSize = in.FileSize
-		if fileSize < 0 || fileSize > maxUpload {
+		if fileSize < 0 || fileSize > maxUploadBytes() {
 			fileSize = 0
 		}
 	}

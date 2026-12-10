@@ -205,7 +205,21 @@ async function afterLogin(d) {
 
 /* ---------------- 启动 ---------------- */
 
+// 公开配置：单文件上限等。失败就用默认值，不能因为它挡住登录。
+async function loadConfig() {
+  try {
+    const c = await api('/api/config');
+    if (c && c.max_file_mb > 0) {
+      MAX_UPLOAD_MB = c.max_file_mb;
+      S.cfg = c;
+      const hint = document.getElementById('uploadHint');
+      if (hint) hint.textContent = '单个文件最大 ' + MAX_UPLOAD_MB + 'MB';
+    }
+  } catch (e) { /* 用默认 50MB */ }
+}
+
 (async function boot() {
+  await loadConfig();
   if (!S.token) { showAuth(); return; }
   // 只有服务端明确说"你没登录"(401) 才清 token；
   // 网络断一下、超时、服务没起来都不该把人踢下线。
@@ -844,7 +858,9 @@ function doSend() {
 
 /* ---------------- 发图片 / 发文件 ---------------- */
 
+// 单文件上限：默认 50MB，启动后从 /api/config 取服务端实际值（-max-file-mb）
 const MAX_UPLOAD = 50 * 1024 * 1024;
+let MAX_UPLOAD_MB = 50;
 
 /* 能发的文件后缀白名单 —— 必须和服务端 server/api.go 的 fileExtAllow 保持一致。
    刻意不含：图片（走图片通道）、html/svg（能执行）、asp/php/jsp（服务端脚本）、
@@ -910,7 +926,11 @@ async function pickAndSend(e, want) {
   const f = e.target.files && e.target.files[0];
   e.target.value = '';
   if (!f || !S.cur) return;
-  if (f.size > MAX_UPLOAD) { toast('文件超过 50MB'); return; }
+  const lim = MAX_UPLOAD_MB * 1024 * 1024;
+  if (f.size > lim) {
+    toast(`文件 ${fmtSize(f.size)}，超过上限 ${MAX_UPLOAD_MB}MB`);
+    return;
+  }
   if (want === 'file' && !fileExtOk(f.name)) {
     toast('这种文件不能发：' + (f.name.split('.').pop() || '无后缀') + '（只支持文档/压缩包/音视频）');
     return;

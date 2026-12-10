@@ -6,6 +6,42 @@
 
 ---
 
+## 0.24 - 2026-12-10
+
+### 上线了：阿里云轻量（杭州）+ 裸 IP 真证书
+
+**地址：https://118.31.4.118**（Let's Encrypt 给 IP 签的证书，不是自签）
+
+- Caddy 2.11.9 反代 127.0.0.1:8443；`tls { issuer acme https://acme-v02.api.letsencrypt.org/directory { profile shortlived } }`
+  → 证书 6 天有效、自动续（ARI），SAN = `IP Address:118.31.4.118`，浏览器/Android 都不报警告
+- HTTP 80 → 308 跳 HTTPS；HSTS 一年
+- 数据已迁移：**198 条消息 / 14 用户 / 16 房间**，服务器上原有的测试库留在 `backups/old-test-*.db`
+- systemd（`ProtectSystem=strict` + `SystemCallFilter=@service`）、每日 4:30 热备份 14 天
+- APK 改为 `https://118.31.4.118`，**关掉 `usesCleartextTraffic`**（有真证书就不该再允许明文）
+
+**踩过的坑（都写进 deploy/Caddyfile 注释了）**：
+
+1. **ZeroSSL 不支持 IP 证书**，而 Caddy 默认同时问 Let's Encrypt 和 ZeroSSL → 必须把 issuer 钉死成 LE，
+   否则报 `cannot have public IP certificate`
+2. **IP 直连不发 SNI** → 不配 `default_sni` 会拿不到证书、握手失败
+3. **`log { output file /var/log/caddy/x.log }` 在 Debian 包里写不进去**，reload 直接 400 整个配置加载失败。
+   改成走 journald 就没事
+4. **`pkill -f "http.server 80"` 会把自己的 SSH 会话也杀掉**（命令行里含同样的字符串）→ 用 `fuser -k 80/tcp`
+5. **`init.sh` 里的 `ufw --force reset` 会把这台机器上 RustDesk 的端口全关掉** → 这台服务器上是手工放行 80/443，
+   没有 reset
+
+### 单文件上传上限可配
+
+- `-max-file-mb`（默认 50，图片和文件共用）
+- 新增公开接口 `GET /api/config` → `{max_file_mb, file_ttl_hr, invite_only, max_upload_mb}`（不含敏感信息）
+- 前端启动时读它：上传前拦截并提示「文件 83.2MB，超过上限 50MB」，＋ 菜单底部常显「单个文件最大 50MB」
+- 服务端错误信息也带具体数字，不再是写死的「上限 50MB」
+
+验证：`size_test.py` 7/7（config 可匿名读、2MB 档生效、3MB 被拒且提示带数字、1.9MB 通过）；
+公网全链路实测：注册 → 建群 → wss 收到 presence/hello → 发消息 id 204 → 上传 → 下载内容一致。
+
+---
+
 ## 0.23 - 2026-12-10
 
 ### 附件沙箱 + 保留期（默认 7 天，到期自动删）

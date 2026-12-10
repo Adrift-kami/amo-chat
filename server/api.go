@@ -414,7 +414,9 @@ var imageExt = map[string]string{
 	"image/webp": ".webp",
 }
 
-const maxUpload = 50 << 20 // 50MB：图片和文件共用一个上限
+// maxUploadBytes 单个附件上限（图片和文件共用），由 -max-file-mb 决定。
+// 用函数而不是常量，方便按机器规格调：2G 内存的小机器给 20-30MB 更稳。
+func maxUploadBytes() int64 { return int64(*maxFileMB) << 20 }
 
 // fileExtAllow 是「发文件」的白名单：只有这些后缀能存下来。
 //
@@ -478,9 +480,10 @@ func safeExt(name string) string {
 }
 
 func handleUpload(w http.ResponseWriter, r *http.Request, u *User) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+1<<20)
+	lim := maxUploadBytes()
+	r.Body = http.MaxBytesReader(w, r.Body, lim+1<<20)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		writeErr(w, 400, "文件太大（上限 50MB）")
+		writeErr(w, 400, fmt.Sprintf("文件太大（上限 %dMB）", *maxFileMB))
 		return
 	}
 	f, fh, err := r.FormFile("file")
@@ -545,7 +548,7 @@ func handleUpload(w http.ResponseWriter, r *http.Request, u *User) {
 		return
 	}
 	defer dst.Close()
-	size, err := io.Copy(dst, io.LimitReader(f, maxUpload))
+	size, err := io.Copy(dst, io.LimitReader(f, lim))
 	if err != nil {
 		uploadsGuard.refund(fh.Size)
 		_ = os.Remove(filepath.Join(dir, name))
