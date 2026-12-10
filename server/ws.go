@@ -433,6 +433,13 @@ func (c *Client) onSend(in wsIn) {
 	if (kind == "image" || kind == "file") && !strings.HasPrefix(body, "/uploads/") {
 		return
 	}
+	// 按人限速（跨连接）：msgPace 是每条连接的，重连就清零；
+	// 这道按 user id 算，换成重连也绕不过去。
+	if !userMsgLimiter.allow("u:"+itoa(c.u.ID), 150, time.Minute) {
+		_ = c.conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "发得太频繁，歇一会儿"), time.Now().Add(time.Second))
+		return
+	}
 	// 引用：只能引用同一个房间里真实存在的消息，否则当作没引用
 	replyTo := int64(0)
 	if in.ReplyTo > 0 {

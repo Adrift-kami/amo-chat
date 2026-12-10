@@ -113,7 +113,7 @@ func ipRateLimit(next http.Handler, max int) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !lim.allow(clientIP(r), max, time.Minute) {
+		if !lim.allow(rateKey(r), max, time.Minute) {
 			w.Header().Set("Retry-After", "60")
 			writeErr(w, http.StatusTooManyRequests, "请求太频繁")
 			return
@@ -244,6 +244,9 @@ func (p *msgPace) allow() bool {
 	p.marks = append(p.marks, now)
 	return true
 }
+
+// userMsgLimiter 按用户算的发消息上限（跨连接，重连不清零）
+var userMsgLimiter = newWindowLimiter()
 
 // ---------------------------------------------------------------- 长轮询并发
 

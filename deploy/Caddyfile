@@ -14,11 +14,8 @@ chat.example.com {
 		# 让后端拿到真实 IP（配合 amo-chat 的 -trust-proxy）
 		header_up X-Forwarded-For {remote_host}
 		header_up X-Forwarded-Proto {scheme}
-		# 长轮询最长 55 秒，别让反代提前断
-		transport http {
-			read_timeout 120s
-			write_timeout 120s
-		}
+		# 立刻下发、不攒包：长轮询和 WebSocket 都靠这个
+		flush_interval -1
 	}
 
 	# 上传大文件上限（50MB + 余量）

@@ -13,7 +13,7 @@ APP=/opt/amo-chat
 echo "==> 1/5 系统包"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq curl ca-certificates ufw debian-keyring debian-archive-keyring apt-transport-https >/dev/null
+apt-get install -y -qq curl ca-certificates ufw gnupg debian-keyring debian-archive-keyring apt-transport-https >/dev/null
 
 echo "==> 2/5 建用户和目录"
 id -u amo >/dev/null 2>&1 || useradd --system --home "$APP" --shell /usr/sbin/nologin amo
@@ -33,10 +33,7 @@ $DOMAIN {
 	reverse_proxy 127.0.0.1:8443 {
 		header_up X-Forwarded-For {remote_host}
 		header_up X-Forwarded-Proto {scheme}
-		transport http {
-			read_timeout 120s
-			write_timeout 120s
-		}
+		flush_interval -1
 	}
 	request_body {
 		max_size 60MB
@@ -67,7 +64,13 @@ ufw --force enable >/dev/null
 ufw status
 
 echo "==> 5/5 systemd + 每日备份"
-cp /opt/amo-chat/amo-chat.service /etc/systemd/system/amo-chat.service 2>/dev/null || true
+# 单元文件就在本脚本旁边（deploy/amo-chat.service），别去 /opt 找——那里还没有文件
+if [ -f "$(dirname "$0")/amo-chat.service" ]; then
+  cp "$(dirname "$0")/amo-chat.service" /etc/systemd/system/amo-chat.service
+else
+  echo "!! 找不到 amo-chat.service，请把 deploy/ 整个目录传上来再跑"; exit 1
+fi
+chmod 644 /etc/systemd/system/amo-chat.service
 systemctl daemon-reload
 systemctl enable amo-chat || true
 

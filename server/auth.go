@@ -100,6 +100,24 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+// ipKey 把 IP 归一成"限流用的键"。
+//
+// IPv4 原样；IPv6 按 /64 归并 —— 一台机器通常独占一个 /64，
+// 不归并的话攻击者换一下地址后缀就绕过所有单 IP 限速（2^64 个地址）。
+func ipKey(ipStr string) string {
+	ip := net.ParseIP(ipStr)
+	if ip == nil {
+		return ipStr
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String() // ::ffff:1.2.3.4 这种也归到 IPv4
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+// rateKey 限速/锁定用的键（按 IP 归一）
+func rateKey(r *http.Request) string { return ipKey(clientIP(r)) }
+
 // ---- 注册 ----
 
 type registerReq struct {
@@ -111,7 +129,7 @@ type registerReq struct {
 
 func handleRegister(w http.ResponseWriter, r *http.Request) {
 	// 别让人拿脚本无限次猜邀请码
-	if !registerLimiter.allow(clientIP(r), 10, 10*time.Minute) {
+	if !registerLimiter.allow(rateKey(r), 10, 10*time.Minute) {
 		writeErr(w, 429, "注册太频繁，过一会儿再试")
 		return
 	}
@@ -230,7 +248,7 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Username = strings.TrimSpace(req.Username)
-	key := clientIP(r) + "|" + req.Username
+	key := rateKey(r) + "|" + req.Username
 	if attempts.blocked(key) {
 		writeErr(w, 429, "试错太多，5 分钟后再来")
 		return
