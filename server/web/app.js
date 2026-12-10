@@ -66,6 +66,17 @@ function makeAvatar(u, extra = '') {
   return d;
 }
 
+/* 这个人的 id 是不是 AI（我自己的在 S.agents，群成员里可能出现别人的） */
+function isAgentId(id) {
+  if (!id) return false;
+  return S.agents.some((a) => a.id === id) || S.users.some((u) => u.id === id && u.role === 'agent');
+}
+
+/* 名字旁边的小 AI 标签 */
+function aiTag(extra) {
+  return el('span', 'tag ai' + (extra ? ' ' + extra : ''), 'AI');
+}
+
 function hueOf(id) {
   const h = ((id || 1) * 137) % 360;
   return `linear-gradient(145deg,hsl(${h} 24% 26%),hsl(${(h + 40) % 360} 22% 36%))`;
@@ -451,7 +462,9 @@ function renderRooms() {
 
     const main = el('div', 'room-main');
     const top = el('div', 'room-top');
-    top.appendChild(el('div', 'room-name', name || '(无名)'));
+    const rn = el('div', 'room-name', name || '(无名)');
+    if (r.kind === 'dm' && isAgentId(r.peer_id)) rn.appendChild(aiTag());
+    top.appendChild(rn);
     top.appendChild(el('div', 'room-time', r.last_ts ? fmtTime(r.last_ts) : ''));
     main.appendChild(top);
     const last = el('div', 'room-last', preview || (r.kind === 'group' ? '群聊' : '还没有消息'));
@@ -478,7 +491,10 @@ function updateChatHead() {
     return;
   }
   const name = r.kind === 'dm' ? (r.peer_nick || r.name) : r.name;
-  $('#chatName').textContent = name;
+  const nm = $('#chatName');
+  nm.textContent = '';
+  nm.appendChild(el('span', 'cn', name));           // 名字单独一层，超长时省略号才生效
+  if (r.kind === 'dm' && isAgentId(r.peer_id)) nm.appendChild(aiTag('hdr'));
   const av = makeAvatar({
     id: r.kind === 'dm' ? (r.peer_id || r.id) : r.id,
     nickname: name,
@@ -861,7 +877,10 @@ async function refreshFriends() {
 async function refreshAgents() {
   try {
     const d = await api('/api/agents');
+    const before = S.agents.length;
     S.agents = d.agents || [];
+    // AI 列表可能比会话列表晚一步到：到了要重画，不然会话列表上少了 AI 标签
+    if (before !== S.agents.length) { renderRooms(); updateChatHead(); }
     if (S.sheetKind === 'new' && !$('#sheet').classList.contains('hidden')) openNewSheet();
   } catch (e) { /* 忽略 */ }
 }

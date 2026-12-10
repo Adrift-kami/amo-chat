@@ -150,6 +150,8 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .msg.me{align-self:flex-end;flex-direction:row-reverse}
 .msg .avatar{opacity:.95}
 .bubble{
+  /* 长按要弹自己的菜单，不能让 WebView 先做原生选中（否则只会选中手指下那一个字） */
+  -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;
   background:var(--panel-2);border-radius:16px;padding:9px 13px;font-size:14.5px;line-height:1.55;
   box-shadow:0 1px 2px rgba(0,0,0,.22);
   word-break:break-word;white-space:pre-wrap;max-width:100%
@@ -452,3 +454,12 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .ghost.danger{color:var(--danger);border-color:rgba(248,113,113,.35)}
 .ghost.armed{background:rgba(248,113,113,.14);border-color:var(--danger);color:var(--danger)}
 .token-box.fresh{border-color:rgba(45,212,191,.55);background:rgba(45,212,191,.07)}
+
+/* 名字旁边的 AI 标识 */
+.tag.ai.hdr{
+  font-size:10px;padding:1px 5px;margin-left:6px;vertical-align:1.5px;
+  border-radius:5px;letter-spacing:.04em;
+}
+.room-name .tag.ai{font-size:9.5px;padding:0 4px;margin-left:5px;vertical-align:1px}
+#chatName{display:flex;align-items:center;min-width:0}
+#chatName .cn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
