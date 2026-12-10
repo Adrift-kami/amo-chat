@@ -418,6 +418,7 @@ func (c *Client) onSend(in wsIn) {
 	m.Nick = c.u.Nickname
 	m.Avatar = c.u.Avatar
 	m.Temp = in.Temp
+	unhideRoom(in.Room) // 被我"删除聊天"的房间，来新消息要冒回来
 	b, _ := json.Marshal(map[string]any{"t": "msg", "m": m})
 	c.hub.broadcastRoom(in.Room, b)
 }

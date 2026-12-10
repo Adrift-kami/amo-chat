@@ -455,7 +455,10 @@ function renderRooms() {
     if (q && !(name || '').toLowerCase().includes(q) && !(preview || '').toLowerCase().includes(q)) continue;
 
     const row = el('div', 'room' + (r.id === S.cur ? ' active' : ''));
-    row.onclick = () => openRoom(r.id);
+    row.onclick = () => {
+      if (Date.now() - roomMenuAt < 700) return;   // 长按刚弹过菜单，别又打开会话
+      openRoom(r.id);
+    };
 
     const u = r.kind === 'dm'
       ? { id: r.peer_id || r.id, nickname: name, avatar: r.peer_avatar }
@@ -468,9 +471,13 @@ function renderRooms() {
 
     const main = el('div', 'room-main');
     const top = el('div', 'room-top');
-    const rn = el('div', 'room-name', name || '(无名)');
+    const rn = el('div', 'room-name');
+    if (r.pinned) rn.appendChild(el('span', 'pin-ic', '📌'));
+    rn.appendChild(document.createTextNode(name || '(无名)'));
     if (r.kind === 'dm' && isAgentId(r.peer_id)) rn.appendChild(aiTag());
     top.appendChild(rn);
+    if (r.pinned) row.classList.add('pinned');
+    bindRoomActions(row, r);
     top.appendChild(el('div', 'room-time', r.last_ts ? fmtTime(r.last_ts) : ''));
     main.appendChild(top);
     const last = el('div', 'room-last', preview || (r.kind === 'group' ? '群聊' : '还没有消息'));
@@ -924,6 +931,73 @@ async function pickAndSend(e, want) {
   } catch (err) {
     toast(err.message);
   }
+}
+
+/* ---------------- 会话：长按置顶 / 删除 ---------------- */
+
+let roomMenuAt = 0;   // 刚弹过菜单的时间，用来吃掉长按后触发的那次点击
+
+function closeRoomMenu() { $('#roomMenu').classList.add('hidden'); }
+
+function bindRoomActions(row, r) {
+  let timer = 0;
+  const stop = () => clearTimeout(timer);
+  row.addEventListener('pointerdown', (e) => {
+    if (e.pointerType !== 'touch') return;
+    timer = setTimeout(() => openRoomMenu(r, e.clientX, e.clientY), 460);
+  });
+  ['pointerup', 'pointercancel', 'pointermove'].forEach((ev) => row.addEventListener(ev, stop));
+  row.addEventListener('contextmenu', (e) => {   // 电脑上右键也行
+    e.preventDefault();
+    openRoomMenu(r, e.clientX, e.clientY);
+  });
+}
+
+function openRoomMenu(r, x, y) {
+  roomMenuAt = Date.now();
+  const menu = $('#roomMenu');
+  menu.innerHTML = '';
+  const add = (icon, label, danger, fn) => {
+    const b = el('button', danger ? 'danger' : '');
+    b.appendChild(el('span', 'mi', icon));
+    b.appendChild(document.createTextNode(label));
+    b.onclick = (e) => { e.stopPropagation(); closeRoomMenu(); fn(); };
+    menu.appendChild(b);
+  };
+  add(r.pinned ? '📌' : '📍', r.pinned ? '取消置顶' : '置顶聊天', false, () => pinRoom(r, !r.pinned));
+  add('🗑', '删除聊天', true, () => deleteRoom(r));
+  menu.classList.remove('hidden');
+  const mr = menu.getBoundingClientRect();
+  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - mr.width - 8)) + 'px';
+  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - mr.height - 8)) + 'px';
+}
+
+document.addEventListener('click', () => closeRoomMenu());
+
+async function pinRoom(r, pinned) {
+  try {
+    await api('/api/rooms/pin', { method: 'POST', body: { room_id: r.id, pinned } });
+    r.pinned = pinned ? 1 : 0;
+    renderRooms();
+    toast(pinned ? '已置顶' : '已取消置顶');
+  } catch (e) { toast(e.message); }
+}
+
+async function deleteRoom(r) {
+  try {
+    await api('/api/rooms/hide', { method: 'POST', body: { room_id: r.id } });
+    S.rooms = S.rooms.filter((x) => x.id !== r.id);
+    delete S.msgs[r.id];
+    delete S.loaded[r.id];
+    if (S.cur === r.id) {
+      S.cur = 0;
+      document.body.classList.remove('chat-open');
+      $('#msgList').innerHTML = '';
+      updateChatHead();
+    }
+    renderRooms();
+    toast('已删除，有新消息会再出现');
+  } catch (e) { toast(e.message); }
 }
 
 /* ---------------- 下载文件 ---------------- */

@@ -187,6 +187,7 @@ func handleAgentSend(w http.ResponseWriter, r *http.Request, u *User) {
 	}
 	m.Nick = u.Nickname
 	m.Avatar = u.Avatar
+	unhideRoom(req.Room)
 	if b, e := json.Marshal(map[string]any{"t": "msg", "m": m}); e == nil {
 		hub.broadcastRoom(req.Room, b)
 	}

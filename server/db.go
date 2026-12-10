@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS members (
   user_id    INTEGER NOT NULL,
   last_read  INTEGER NOT NULL DEFAULT 0,
   join_msg   INTEGER NOT NULL DEFAULT 0,  -- 进群那一刻房间的最大消息 id，之前的看不到
+  pinned     INTEGER NOT NULL DEFAULT 0,  -- 我这边置顶了没（每个人各自的状态）
+  pinned_at  INTEGER NOT NULL DEFAULT 0,  -- 置顶时间，用来排先后
+  hidden     INTEGER NOT NULL DEFAULT 0,  -- 我"删除了聊天"：先从列表里藏起来，来新消息再冒出来
   PRIMARY KEY (room_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -119,6 +122,7 @@ type Room struct {
 	PeerNick   string `json:"peer_nick,omitempty"`
 	PeerAvatar string `json:"peer_avatar,omitempty"`
 	Members    []User `json:"members,omitempty"`
+	Pinned     int    `json:"pinned,omitempty"` // 我置顶了没
 }
 
 type Message struct {
@@ -219,6 +223,20 @@ func migrate() error {
 			return fmt.Errorf("migrate users.role: %w", err)
 		}
 		log.Printf("migrate: users.role 已补上")
+	}
+
+	// members.pinned / pinned_at / hidden（置顶 / 删除聊天，都是每人各自的）
+	for _, col := range []struct{ name, ddl string }{
+		{"pinned", `ALTER TABLE members ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`},
+		{"pinned_at", `ALTER TABLE members ADD COLUMN pinned_at INTEGER NOT NULL DEFAULT 0`},
+		{"hidden", `ALTER TABLE members ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if !hasColumn("members", col.name) {
+			if _, err := db.Exec(col.ddl); err != nil {
+				return fmt.Errorf("migrate members.%s: %w", col.name, err)
+			}
+			log.Printf("migrate: members.%s 已补上", col.name)
+		}
 	}
 
 	// messages.file_name / file_size（发文件用）
@@ -931,9 +949,11 @@ func userRooms(userID int64) ([]Room, error) {
 	  COALESCE((SELECT m.file_name FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),'') AS last_file,
 	  COALESCE((SELECT m.kind  FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),'') AS last_kind,
 	  COALESCE((SELECT m.created_at FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),0) AS last_ts,
-	  (SELECT COUNT(*) FROM messages m WHERE m.room_id=r.id AND m.id > mem.last_read AND m.user_id<>?) AS unread
+	  (SELECT COUNT(*) FROM messages m WHERE m.room_id=r.id AND m.id > mem.last_read AND m.user_id<>?) AS unread,
+	  mem.pinned
 	FROM rooms r JOIN members mem ON mem.room_id=r.id AND mem.user_id=?
-	ORDER BY last_ts DESC, r.id DESC`
+	WHERE mem.hidden=0
+	ORDER BY mem.pinned DESC, mem.pinned_at DESC, last_ts DESC, r.id DESC`
 	rows, err := db.Query(q, userID, userID)
 	if err != nil {
 		return nil, err
@@ -943,7 +963,7 @@ func userRooms(userID int64) ([]Room, error) {
 	for rows.Next() {
 		var r Room
 		if err := rows.Scan(&r.ID, &r.Name, &r.Kind, &r.Owner, &r.LastBody, &r.LastFile,
-			&r.LastKind, &r.LastTs, &r.Unread); err != nil {
+			&r.LastKind, &r.LastTs, &r.Unread, &r.Pinned); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -967,6 +987,33 @@ func userRooms(userID int64) ([]Room, error) {
 		out[i].Members = ms
 	}
 	return out, nil
+}
+
+// setPinned 置顶/取消置顶（只是我这边）
+func setPinned(roomID, userID int64, pinned bool) error {
+	v, t := 0, int64(0)
+	if pinned {
+		v, t = 1, now()
+	}
+	_, err := db.Exec(`UPDATE members SET pinned=?, pinned_at=? WHERE room_id=? AND user_id=?`,
+		v, t, roomID, userID)
+	return err
+}
+
+// hideRoom 相当于微信的"删除聊天"：
+// 从我的列表里藏起来，并把旧消息划到视线之外（join_msg 推到最新）。
+// 这个房间再收到新消息时会自动冒回来（unhideRoom）。
+func hideRoom(roomID, userID int64) error {
+	var cur int64
+	_ = db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM messages WHERE room_id=?`, roomID).Scan(&cur)
+	_, err := db.Exec(`UPDATE members SET hidden=1, join_msg=?, last_read=?, pinned=0, pinned_at=0
+		WHERE room_id=? AND user_id=?`, cur, cur, roomID, userID)
+	return err
+}
+
+// unhideRoom 有新消息了：把藏起来的成员重新放回列表
+func unhideRoom(roomID int64) {
+	_, _ = db.Exec(`UPDATE members SET hidden=0 WHERE room_id=? AND hidden=1`, roomID)
 }
 
 func markRead(roomID, userID, lastID int64) {

@@ -241,6 +241,47 @@ func handleGroupRoom(w http.ResponseWriter, r *http.Request, u *User) {
 	writeJSON(w, 200, map[string]any{"room_id": rm.ID})
 }
 
+// POST /api/rooms/pin  {room_id, pinned}
+func handlePinRoom(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		RoomID int64 `json:"room_id"`
+		Pinned bool  `json:"pinned"`
+	}
+	if err := readJSON(r, &req); err != nil || req.RoomID <= 0 {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	if !isMember(req.RoomID, u.ID) {
+		writeErr(w, 403, "你不在这个房间里")
+		return
+	}
+	if err := setPinned(req.RoomID, u.ID, req.Pinned); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "pinned": req.Pinned})
+}
+
+// POST /api/rooms/hide  {room_id}   —— 删除聊天（只影响我自己，来新消息会回来）
+func handleHideRoom(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		RoomID int64 `json:"room_id"`
+	}
+	if err := readJSON(r, &req); err != nil || req.RoomID <= 0 {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	if !isMember(req.RoomID, u.ID) {
+		writeErr(w, 403, "你不在这个房间里")
+		return
+	}
+	if err := hideRoom(req.RoomID, u.ID); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
 // 中途把人拉进群
 func handleAddMembers(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
@@ -308,6 +349,7 @@ func handleAddMembers(w http.ResponseWriter, r *http.Request, u *User) {
 		m.Nick = u.Nickname
 		m.Avatar = u.Avatar
 		sysMsg = m
+		unhideRoom(rm.ID) // 被"删除聊天"的人也该看到这条系统消息
 	}
 
 	// 新成员：把群推给他们
