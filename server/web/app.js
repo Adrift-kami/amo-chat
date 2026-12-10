@@ -2181,6 +2181,39 @@ function openSettings() {
   actions.appendChild(save);
   body.appendChild(actions);
 
+  // --- 通知自检（只有 App 外壳里有；浏览器里这段不出现）---
+  if (window.Android && window.Android.notifStatus) {
+    body.appendChild(el('div', 'sheet-sec', '后台通知'));
+    const box = document.createElement('pre');
+    box.className = 'prompt-box notif-box';
+    body.appendChild(box);
+    const refresh = () => {
+      try { box.textContent = window.Android.notifStatus(); }
+      catch (e) { box.textContent = '读不到状态：' + e; }
+    };
+    refresh();
+    const row = el('div', 'sheet-actions');
+    const bTest = el('button', 'ghost', '发测试通知');
+    bTest.onclick = () => {
+      let ok = false;
+      try { ok = window.Android.testNotif(); } catch (e) {}
+      toast(ok ? '已发，看通知栏' : '发不出去 —— 权限或通道被关了');
+      setTimeout(refresh, 600);
+    };
+    const bSet = el('button', 'ghost', '通知设置');
+    bSet.onclick = () => { try { window.Android.openNotifSettings(); } catch (e) {} };
+    const bRestart = el('button', 'ghost', '重启服务');
+    bRestart.onclick = () => {
+      try { window.Android.restartNotif(); } catch (e) {}
+      setTimeout(refresh, 1200);
+    };
+    row.appendChild(bTest); row.appendChild(bSet); row.appendChild(bRestart);
+    body.appendChild(row);
+    body.appendChild(el('div', 'set-note',
+      '收不到消息时先点「发测试通知」：这条出不来 = 系统权限问题；'
+      + '这条能出来但新消息不弹 = 后台服务被系统冻结了（去开「允许后台运行」）。'));
+  }
+
   openSheet('设置', body);
   setTimeout(() => nickInp.focus(), 120);
 }

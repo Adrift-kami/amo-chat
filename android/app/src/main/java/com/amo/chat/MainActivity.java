@@ -202,12 +202,30 @@ public class MainActivity extends Activity {
         });
     }
 
-    /** Android 13+ 通知要运行时授权，不然通知会被静默丢掉 */
+    private boolean askedNotif = false;
+
+    /**
+     * Android 13+ 通知要运行时授权，默认是**拒绝**的 —— 不授权的话通知会被系统静默丢掉，
+     * 表现就是"App 打开能看到消息、退到后台什么都不弹"。
+     *
+     * 注意：在 onCreate 里直接 requestPermissions，部分 ROM 会把请求吞掉、连弹窗都不给。
+     * 所以这里要求在 Activity 真正 resume 之后再调（见 onResume 里的 post 延迟调用）。
+     */
     private void askNotifPermission() {
         if (android.os.Build.VERSION.SDK_INT < 33) return;
         if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
                 == android.content.pm.PackageManager.PERMISSION_GRANTED) return;
-        requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 11);
+        if (askedNotif) return;
+        askedNotif = true;
+        if (web != null) {
+            web.postDelayed(() -> {
+                try {
+                    requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 11);
+                } catch (Exception e) {
+                    Log.w("amo", "申请通知权限失败: " + e);
+                }
+            }, 800);
+        }
     }
 
     /**
@@ -343,6 +361,56 @@ public class MainActivity extends Activity {
             });
         }
 
+        /** 通知自检：把服务端/权限/通道的真实状态吐给网页 */
+        @JavascriptInterface
+        public String notifStatus() {
+            try {
+                return NotifyService.statusText(MainActivity.this);
+            } catch (Throwable t) {
+                return "自检失败：" + t;
+            }
+        }
+
+        /** 立刻发一条测试通知（验权限和通道，跟轮询无关） */
+        @JavascriptInterface
+        public boolean testNotif() {
+            return NotifyService.postTest(MainActivity.this);
+        }
+
+        /** 跳到系统里"墨聊"的通知设置页 */
+        @JavascriptInterface
+        public void openNotifSettings() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Intent i = new Intent();
+                        if (android.os.Build.VERSION.SDK_INT >= 26) {
+                            i.setAction(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                            i.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+                        } else {
+                            i.setAction(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                            i.setData(Uri.parse("package:" + getPackageName()));
+                        }
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(i);
+                    } catch (Exception e) {
+                        Log.w("amo", "打不开通知设置: " + e);
+                    }
+                }
+            });
+        }
+
+        /** 手动重启后台服务（自检发现"没在跑"时可以点一下） */
+        @JavascriptInterface
+        public void restartNotif() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try { stopService(new Intent(MainActivity.this, NotifyService.class)); } catch (Exception ignored) {}
+                    startNotifyService();
+                }
+            });
+        }
+
         /** 网页登录成功后调：存 token + 拉起后台收消息 */
         @JavascriptInterface
         public void setLogin(final String token) {
@@ -434,6 +502,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         NotifyService.inForeground = true;   // App 在前台：网页自己会显示，不用弹通知
+        askNotifPermission();                // 退到后台前确保权限拿到了
         startNotifyService();                // 从最近任务回来时确保服务还在
         if (web == null) return;
         web.onResume();
