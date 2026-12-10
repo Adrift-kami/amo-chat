@@ -44,6 +44,18 @@ func handleFeed(w http.ResponseWriter, r *http.Request, u *User) {
 		_ = rc.SetWriteDeadline(time.Now().Add(time.Duration(timeout)*time.Second + 30*time.Second))
 	}
 
+	// snap=1：只给"当前最新 id"，不返回任何消息。
+	// 客户端用它建立基线 —— 不能用 cursor=0&timeout=0 当基线，
+	// 那返回的是"最早的至多 100 条"及其最大 id，消息多了就会从中间开始重播。
+	if q.Get("snap") == "1" {
+		var maxID int64
+		_ = db.QueryRow(`SELECT COALESCE(MAX(m.id),0) FROM messages m
+			JOIN members mem ON mem.room_id=m.room_id AND mem.user_id=?
+			WHERE m.id>mem.join_msg`, u.ID).Scan(&maxID)
+		writeJSON(w, 200, map[string]any{"cursor": maxID, "messages": []any{}})
+		return
+	}
+
 	if !feedPolls.enter(u.ID) {
 		writeErr(w, 429, "轮询太频繁，稍后再试")
 		return
