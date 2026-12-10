@@ -7,6 +7,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- 引导用户把墨聊加进"电池优化白名单"，否则息屏后系统会把长连接冻住 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- 下载文件到「下载」目录：Android 9 及以下需要，10+ 由 DownloadManager 自己处理 -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
@@ -34,6 +36,8 @@
         <service
             android:name=".NotifyService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync"
+            android:stopWithTask="false" />
+        <!-- stopWithTask=false：从最近任务划掉 App 时不要顺手把服务也停了 -->
     </application>
 </manifest>

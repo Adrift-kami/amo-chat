@@ -2209,6 +2209,16 @@ function openSettings() {
     };
     row.appendChild(bTest); row.appendChild(bSet); row.appendChild(bRestart);
     body.appendChild(row);
+    const row2 = el('div', 'sheet-actions');
+    const bBat = el('button', 'ghost', '省电白名单');
+    bBat.onclick = () => {
+      try { window.Android.openBatterySettings(); } catch (e) {}
+      toast('允许后台活动后返回，刷新自检');
+    };
+    const bRefresh = el('button', 'ghost', '刷新自检');
+    bRefresh.onclick = () => refresh();
+    row2.appendChild(bBat); row2.appendChild(bRefresh);
+    body.appendChild(row2);
     body.appendChild(el('div', 'set-note',
       '收不到消息时先点「发测试通知」：这条出不来 = 系统权限问题；'
       + '这条能出来但新消息不弹 = 后台服务被系统冻结了（去开「允许后台运行」）。'));

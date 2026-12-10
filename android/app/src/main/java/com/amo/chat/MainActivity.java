@@ -400,6 +400,30 @@ public class MainActivity extends Activity {
             });
         }
 
+        /** 跳系统里"电池优化白名单"，允许墨聊在后台一直跑 */
+        @JavascriptInterface
+        public void openBatterySettings() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        // 先直接申请豁免（弹出"允许后台活动"对话框）
+                        Intent i = new Intent(
+                                android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                        i.setData(Uri.parse("package:" + getPackageName()));
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(i);
+                    } catch (Exception e) {
+                        try {
+                            startActivity(new Intent(
+                                    android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                        } catch (Exception e2) {
+                            Log.w("amo", "打不开电池优化设置: " + e2);
+                        }
+                    }
+                }
+            });
+        }
+
         /** 手动重启后台服务（自检发现"没在跑"时可以点一下） */
         @JavascriptInterface
         public void restartNotif() {

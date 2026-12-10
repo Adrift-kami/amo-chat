@@ -31,8 +31,17 @@ func handleFeed(w http.ResponseWriter, r *http.Request, u *User) {
 			timeout = 0
 		}
 	}
-	if timeout > 55 {
-		timeout = 55
+	// 手机后台通知用的这条，允许挂很久（默认 240 秒）。
+	// 挂得越久 = 射频唤醒次数越少 = 越省电；有消息时仍然立刻返回。
+	const maxHold = 300
+	if timeout > maxHold {
+		timeout = maxHold
+	}
+
+	// http.Server 的 WriteTimeout 只有 90 秒 —— 不改这个 deadline，
+	// 挂超过 90 秒后写响应会直接失败。长轮询必须自己放宽写超时。
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetWriteDeadline(time.Now().Add(time.Duration(timeout)*time.Second + 30*time.Second))
 	}
 
 	if !feedPolls.enter(u.ID) {

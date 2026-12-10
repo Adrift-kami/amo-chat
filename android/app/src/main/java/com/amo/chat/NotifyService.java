@@ -43,6 +43,16 @@ public class NotifyService extends Service {
     static final String CH_SVC = "amo_svc";
     static final String CH_MSG = "amo_msg";
     static final int ID_SVC = 10001;
+    /**
+     * 长轮询一次挂多久（秒）。
+     *
+     * 这是**耗电的关键参数**：挂得越久，手机射频被唤醒的次数越少。
+     *   25 秒  → 3456 次/天
+     *   240 秒 → 360 次/天（少 90%）
+     * 微信的心跳是 4~5 分钟一次，跟这个量级相当。
+     * 挂住期间没有任何数据在流动，射频是睡的；只在"请求发出"和"响应回来"时醒一下。
+     */
+    static final int HOLD_SEC = 240;
 
     /** Activity 可见时置 true —— 那时网页自己会显示，不用打扰 */
     public static volatile boolean inForeground = false;
@@ -85,6 +95,14 @@ public class NotifyService extends Service {
         }
         b.append('\n');
         b.append("已发通知：").append(notifyCount).append(" 条\n");
+        boolean ignoreBat = true;
+        try {
+            android.os.PowerManager pm =
+                    (android.os.PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            ignoreBat = pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName());
+        } catch (Throwable ignored) {
+        }
+        b.append("电池优化：").append(ignoreBat ? "已放行" : "❌ 未放行（息屏后会被冻结）").append('\n');
         b.append("App 在前台：").append(inForeground ? "是（此时不弹通知）" : "否");
         if (lastErr != null && !lastErr.isEmpty()) {
             b.append("\n最近错误：").append(lastErr);
@@ -254,7 +272,7 @@ public class NotifyService extends Service {
                     backoff = 3000;
                     continue;
                 }
-                JSONObject o = get("/api/feed?cursor=" + cursor + "&timeout=25", token);
+                JSONObject o = get("/api/feed?cursor=" + cursor + "&timeout=" + HOLD_SEC, token);
                 long next = o.optLong("cursor", cursor);
                 JSONArray ms = o.optJSONArray("messages");
                 if (ms != null && ms.length() > 0) {
@@ -307,7 +325,7 @@ public class NotifyService extends Service {
     private JSONObject get(String path, String token) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(BuildConfig.SERVER_URL + path).openConnection();
         c.setConnectTimeout(15000);
-        c.setReadTimeout(45000);        // 服务端最长挂 25 秒，留足余量
+        c.setReadTimeout(HOLD_SEC * 1000 + 60000);   // 服务端最多挂 HOLD_SEC 秒，再留 60 秒余量
         c.setRequestProperty("Authorization", "Bearer " + token);
         c.setRequestProperty("Accept", "application/json");
         try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
