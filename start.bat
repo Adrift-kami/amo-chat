@@ -4,7 +4,7 @@ setlocal enabledelayedexpansion
 title 墨聊 amo-chat
 cd /d "%~dp0"
 
-if not exist "data\local" mkdir "data\local"
+if not exist "dist\data" mkdir "dist\data"
 
 rem 只取有默认网关的真实网卡（排除 WSL / VirtualBox / Hyper-V 那些虚拟网卡）
 set "IPS="
@@ -26,6 +26,6 @@ echo   关掉这个窗口就是停止服务。
 echo.
 
 start "" http://127.0.0.1:8443
-dist\amo-chat.exe -addr 0.0.0.0:8443 -data data\local -web server\web
+dist\amo-chat.exe -addr 0.0.0.0:8443 -data dist\data -web server\web
 
 pause

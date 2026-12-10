@@ -1,8 +1,49 @@
 # 墨聊 · amo-chat
 
-自己人用的小聊天软件。Go 单二进制 + SQLite + 零框架前端（PWA），一台 1.5G 的小机器就能跑。
+自己人用的小聊天软件。Go 单二进制 + SQLite + 零框架前端（PWA）+ Android WebView 壳。
+界面手感照微信/QQ 做，中文 UI。
 
-> 改动记录见 [CHANGELOG.md](CHANGELOG.md)（每次改完补一条）。
+- **线上**：<https://118.31.4.118>（阿里云轻量，Let's Encrypt 裸 IP 证书，HTTPS + WSS）
+- **Android**：`dist/墨聊-1.1-debug.apk`（WebView 壳，服务器地址编译期写死）
+- **不开放注册**：所有账号由管理员创建（`-register` 默认关）
+- **端口**：对外只有 22/2222（SSH）、80/443（Caddy）、21115-21119（RustDesk，与墨聊无关）；
+  程序本身只听 `127.0.0.1:8443`
+
+> 改动记录见 [CHANGELOG.md](CHANGELOG.md)。安全测试见 [docs/security.md](docs/security.md)。
+> 后台通知见 [docs/notify.md](docs/notify.md)。
+
+## 现在能干什么
+
+**聊天**
+
+- 单聊 / 群聊，WebSocket 实时收发，未读数、在线状态、正在输入
+- 图片（页内查看器：← → 翻图、Esc 关、看原图）、任意白名单后缀的文件，**单文件 50MB**
+- **撤回 / 编辑**：右键（电脑）或长按（手机）自己的消息；撤回后正文在服务端即被清空
+- **引用回复**：气泡上方显示被引用的人与内容，点引用块跳回原消息
+- **跨会话搜索**：只看得到自己所在房间，已撤回/已过期的搜不到
+- 往上翻时来新消息：右下「N 条新消息」悬浮按钮
+- 长按会话 → **删除聊天**（只影响自己，来新消息会回来）
+
+**资料**
+
+- 侧边栏「我的」→ **设置**：改昵称（1-20 字，`@用户名` 不可改）、换头像（浏览器内先缩到 256px 再传）
+- **鉴权只认 token，昵称纯展示**——昵称不参与任何权限判断
+
+**附件**
+
+- 沙箱独立目录、只读静态 + `nosniff` + CSP sandbox
+- **保留 7 天**（按 mtime）后自动删除，历史消息留一条「已过期」
+- 下载/查看需要身份（`authMedia`）；安卓 DownloadManager 不共享 Cookie，所以下载 URL 带 `?token=`
+
+**AI 助手**
+
+- `＋` →「新建 AI 助手」建一个**私有** AI：只有归属者看得见、能私聊、能拉进群
+- 建完面板直接给一整段**可复制的提示词**，粘给任意 AI 就能把机器人跑起来
+
+**后台通知（Android 1.1）**
+
+- 自建长轮询 + 前台服务 + 本地通知（不用 FCM/厂商推送）
+- App 在前台时不弹；点通知直接跳到那个会话
 
 ## AI 接入（agent 账号）
 
@@ -28,7 +69,7 @@
 
 | 角色 | 私聊 | 拉群 | 说明 |
 |---|---|---|---|
-| 管理员 `admin` | 可以找**任何人**，不用加好友 | 可以把任何人拉进群 | 系统里第一个注册的真人自动是管理员 |
+| 管理员 `admin` | 可以找**任何人**，不用加好友 | 可以把任何人拉进群 | **第一个用 `-new-user` 建、且没指定角色的号自动成为管理员** |
 | 普通用户 `user` | 只能找**好友**（agent 除外） | 只能拉好友和 agent | 想认识别人就发好友申请，对方同意才行 |
 | AI `agent` | 谁都不能主动找，只能在自己所在的房间里说话 | — | 私有：只有建它的人能看到和使用，见 [docs/agent.md](docs/agent.md) |
 
@@ -54,7 +95,7 @@
 服务器地址**编译时写死**在 `android/server.properties` 里，APP 内没有任何修改入口（第一次装也一样）：
 
 ```properties
-serverUrl=http://10.193.61.171:8443
+serverUrl=https://118.31.4.118
 ```
 
 改地址 → 重新编译 → 重装：
@@ -63,7 +104,7 @@ serverUrl=http://10.193.61.171:8443
 cd android
 export JAVA_HOME=~/tools/jdk17 ANDROID_HOME=~/tools/android-sdk
 ~/tools/gradle-8.7/bin/gradle assembleDebug
-cp app/build/outputs/apk/debug/app-debug.apk ../dist/墨聊-1.0-debug.apk
+cp app/build/outputs/apk/debug/app-debug.apk ../dist/墨聊-1.1-debug.apk
 ```
 
 ## 群聊中途拉人
@@ -80,43 +121,30 @@ cp app/build/outputs/apk/debug/app-debug.apk ../dist/墨聊-1.0-debug.apk
 
 接口：`POST /api/rooms/members` `{room_id, users:[id...]}`（一次最多 50 个）
 
-## 现在能干什么
-
-- 邀请码注册、登录（bcrypt 存密码，登录失败 5 次锁 5 分钟）
-- **好友系统**：加好友 / 同意 / 拒绝 / 删好友，加号按钮带红点提醒；好友之间才能私聊
-- **群聊中途拉人**：成员面板里直接邀请，系统消息播报，新人看不到进群前的记录
-- 单聊 / 群聊，WebSocket 实时收发
-- 图片发送（jpg/png/gif/webp，上限 12MB），点开是页内查看器（← → 翻图、Esc 关闭、查看原图）
-- 历史消息滚动加载、未读数、在线状态、正在输入
-- 群聊 @：输入 `@` 弹选人浮层（↑↓ 选、回车插入），消息里 `@昵称` 高亮，被 @ 的消息带一圈青色描边
-- **撤回 / 编辑**：右键或长按自己的消息（电脑右键、手机长按）；撤回后正文在服务端即被清空
-- **引用回复**：右键消息选「回复」，气泡上方显示被引用的人与内容，点引用块跳回原消息
-- **搜索消息**：左侧搜索框输入后按回车，跨所有会话搜索（只看得到自己所在房间，已撤回的搜不到），点结果直接跳过去
-- **点头像开个人侧边栏**（参考 QQ）：头像/昵称/账号、服务器地址、重新加载、退出登录都收在里面；底部那行只显示连接状态
-- **退出登录**放在侧边栏最底部 + 二次确认，不会像原来那样在底部随手一点就退出去
-- 往上翻时来新消息：右下「N 条新消息」悬浮按钮，点了回到最新
-- 桌面端消息内容列限宽 920px 居中（不再是横跨整个屏幕）
-- 手机「添加到主屏幕」当 App 用（PWA）
-
-## 本地怎么跑（现在默认这样）
-
-双击 `D:\amo-chat\start.bat`，浏览器会自动打开 `http://127.0.0.1:8443`。
-关掉那个黑窗口就是停服务。
-
-- 本机端口：8443（绑 0.0.0.0，同 WiFi 的手机可以用 `http://192.168.31.238:8443`）
-- 数据：`D:\amo-chat\data\local\`
-- 前端（开发模式）：`-web D:\amo-chat\server\web` 直接从磁盘读，改完刷新浏览器就生效，不用重新编译
-
-生成邀请码：
+## 本地怎么跑
 
 ```bash
-cd /d/amo-chat/dist
-./amo-chat.exe -gen-invite amo-xxxxxx -data D:/amo-chat/data/local
+cd <项目根>
+./dist/amo-chat.exe -addr 0.0.0.0:8443 -data ./dist/data -web ./server/web
 ```
+
+浏览器打开 <http://127.0.0.1:8443>。
+
+- `-web` 指到磁盘：改 `server/web/*` **刷新就生效，不用重编译**（线上不用这个参数，前端 `go:embed` 进二进制）
+- 想在干净库上试：`-data ./新目录 -register`（`-register` 才开自助注册；测试脚本都靠它建号）
+- **`dist/amo-chat.exe` 被运行中的服务锁着时编译会报 Access is denied** —— 先按端口找 PID 停掉再编
 
 ## 拿到压缩包之后（换台机器 / 笔记本上改）
 
-解压后直接能跑，**不需要装任何东西**。包里已经附了空库 `data/local/amo.db`，内置三个邀请码：`amo-kami`、`amo-friend`、`amo-guest`（一次性，注册即作废）。
+解压后直接能跑，**不需要装任何东西**。
+
+⚠️ **现在默认不开放注册**（`-register` 默认关），要不要建号直接在服务器上开：
+
+```bash
+./amo-chat-linux -data ./data -new-user "用户名:密码:昵称[:admin|user]"
+```
+
+想恢复邀请码自助注册，启动时加 `-register`，再用 `-gen-invite` 生成码。
 
 | 系统 | 怎么启动 |
 |---|---|
@@ -151,7 +179,7 @@ GOOS=linux   GOARCH=amd64 go build -ldflags "-s -w" -o ../dist/amo-chat-linux .
 GOOS=linux   GOARCH=arm64 go build -ldflags "-s -w" -o ../dist/amo-chat-linux-arm64 .
 
 # 可选：跑测试
-cd ../tests && CODE_A=<邀请码> CODE_B=<另一个邀请码> python smoke_test.py
+cd ../tests && CODE_A=<邀请码> CODE_B=<另一个邀请码> python smoke_test.py   # 实例要带 -register
 ```
 
 依赖已钉在 `go.mod`（gorilla/websocket、x/crypto v0.31.0、modernc.org/sqlite v1.38.2 / SQLite 3.50.3）。
@@ -167,22 +195,23 @@ cd ../tests && CODE_A=<邀请码> CODE_B=<另一个邀请码> python smoke_test.
 ## 目录
 
 ```
-server/            源码
-  main.go          启动、路由、中间件
-  db.go            SQLite schema + 所有查询
-  auth.go          注册/登录/限流
+server/            源码（web/ 是前端，go:embed 打进二进制）
+  main.go          启动、路由、中间件、各种 flag
+  db.go            schema + 所有查询
+  auth.go          登录/会话、会话 Cookie
+  api.go           房间、消息、上传、资料
   ws.go            WebSocket Hub
-  api.go           房间、消息、上传
-  web/             前端（go:embed 打进二进制；-web 可改为磁盘直读）
-dist/amo-chat.exe   Windows 版（前端已内嵌；纯 Go，无需 cgo）
-dist/amo-chat-linux Linux amd64 / arm64
-tests/
-  smoke_test.py    接口 + WebSocket 端到端（20 项）
-  ui_test.py       两个浏览器真人对聊（9 项）
-  setup_demo.py    灌演示数据
-  shots.py         截图
-start.bat          本地一键启动
-deploy/amo-chat.service  systemd unit
+  agent.go         AI 账号接口
+  feed.go          后台通知用的长轮询（/api/feed）
+  hardening.go     连接闸门、单 IP 限流、上传总闸、WS 灌消息
+  ratelimit.go     滑动窗口限流
+  cleanup.go       附件 TTL 清理
+  admin_cli.go     建号/删号/改密码/改角色
+android/           WebView 壳（MainActivity + NotifyService）
+tests/             smoke_test.py（接口+WS 20 项）、feed_test.py（长轮询 11 项）
+docs/              security.md / agent.md / notify.md
+deploy/            init.sh、systemd 单元、Caddyfile、backup.sh
+dist/              各平台二进制 + APK
 ```
 
 ## 交叉编译
@@ -202,53 +231,86 @@ GOOS=linux   GOARCH=arm64 go build -ldflags "-s -w" -o ../dist/amo-chat-linux-ar
 
 | 路径 | 内容 |
 |---|---|
-| `/opt/amo-chat/amo-chat` | 二进制（15MB，前端已内嵌） |
-| `/opt/amo-chat/data/amo.db` | SQLite 数据库（WAL） |
-| `/opt/amo-chat/data/uploads/YYYYMM/` | 图片 |
-| `/opt/amo-chat/server/` | 源码（在服务器上编译用） |
-| `/var/log/amo-chat.log` | 日志 |
-| `/etc/systemd/system/amo-chat.service` | 服务单元 |
+| `/opt/amo-chat/amo-chat-linux` | 二进制（前端已内嵌），systemd 单元 `amo-chat` |
+| `/opt/amo-chat/data/amo.db` | SQLite（WAL） |
+| `/opt/amo-chat/data/uploads/YYYYMM/` | 附件沙箱 |
+| `/opt/amo-chat/backups/` | 每日 4:30 热备份，留 14 天 |
+| `/etc/caddy/Caddyfile` | 反代（80→443，TLS 用 Let's Encrypt 的 IP 证书） |
+| 日志 | `journalctl -u amo-chat -f` / `-u caddy -f` |
+
+**端口**：对外 22/2222（SSH）、80/443（Caddy）、21115-21119（RustDesk，与墨聊无关）。
+程序只听 `127.0.0.1:8443`，公网只走 Caddy。
+
+> ⚠️ **别跑 `ufw --force reset`**（`deploy/init.sh` 里有这行），会把 RustDesk 的端口一起关掉。
 
 ## 常用运维
 
 ```bash
-systemctl status amo-chat        # 看状态
-systemctl restart amo-chat       # 重启
-tail -f /var/log/amo-chat.log    # 日志
+systemctl status amo-chat
+systemctl restart amo-chat
+journalctl -u amo-chat -n 100 --no-pager
 
-# 生成邀请码
-cd /opt/amo-chat && ./amo-chat -gen-invite amo-xxxxxx -data ./data
+# 建号 / 删号 / 改密码 / 改角色（都在 /opt/amo-chat 下执行）
+./amo-chat-linux -data ./data -new-user "xiaoming:密码:小明"
+./amo-chat-linux -data ./data -del-user "xiaoming"
+./amo-chat-linux -data ./data -set-pass "xiaoming:新密码"
+./amo-chat-linux -data ./data -role "xiaoming:admin"
 
-# 备份（数据库 + 图片）
-tar czf /root/amo-backup-$(date +%F).tgz -C /opt/amo-chat data
+# 热备份（不停服，VACUUM INTO；目标文件必须不存在）
+./amo-chat-linux -data /opt/amo-chat/data -backup /opt/amo-chat/backups/manual-$(date +%F).db
 ```
+
+> ⚠️ **第一个用 `-new-user` 创建、且没指定角色的账号会自动成为 admin。**
+> 在干净库上测"普通用户能不能给非好友发私聊"时必须显式写 `:user`，否则你测的是管理员。
 
 ## 本机开发 → 部署
 
 ```bash
-# 1. 同步源码
-scp -r server amo-node:/opt/amo-chat/
-# 2. 服务器编译 + 重启
-ssh amo-node 'export PATH=$PATH:/usr/local/go/bin; cd /opt/amo-chat/server && go build -o /opt/amo-chat/amo-chat . && systemctl restart amo-chat'
-# 3. 冒烟测试
-scp tests/smoke_test.py amo-node:/opt/amo-chat/ && ssh amo-node 'cd /opt/amo-chat && python3 smoke_test.py'
+# 1. 交叉编译（见上）
+# 2. 传上去，原子替换 + md5 比对（本地算的 md5 要和服务器上一致）
+scp -i ~/.ssh/id_ed25519_kami dist/amo-chat-linux root@118.31.4.118:/opt/amo-chat/amo-chat-linux.new
+ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
+  && mv -f amo-chat-linux.new amo-chat-linux && chmod 755 amo-chat-linux && chown amo:amo amo-chat-linux \
+  && md5sum amo-chat-linux && systemctl start amo-chat && sleep 2 \
+  && curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8443/healthz'
 ```
+
+**改后端必须走这一步；只改前端也要重新编译部署**（线上前端是 `go:embed` 进二进制的，不是磁盘直读）。
+改 `android/` 才需要重打 APK。
 
 ## HTTP API
 
+除标注「公开」的以外都要 `Authorization: Bearer <token>`（也接受 `?token=` 和 Cookie）。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/register` | `{code, username, password, nickname}` |
-| POST | `/api/login` | `{username, password}` → `{token, user}` |
-| POST | `/api/logout` | 需要 token |
-| GET | `/api/me` | 返回自己 + 房间列表 + 用户列表 |
-| GET | `/api/rooms` | 房间列表（含未读数） |
-| POST | `/api/rooms/dm` | `{user_id}` → 私聊房间 |
+| GET | `/healthz` | 公开。存活探针，只回 `ok` |
+| GET | `/api/config` | 公开。`{max_file_mb, file_ttl_hr, register, invite_only}` |
+| POST | `/api/register` | **默认 403**（`-register` 才开） |
+| POST | `/api/login` | `{username,password}` → `{token,user}` |
+| POST | `/api/logout` | 注销当前会话 |
+| POST | `/api/session/cookie` | 用现有 token 重种 Cookie（附件/图片靠 Cookie） |
+| GET | `/api/me` | 自己 + 房间 + 可见用户 |
+| POST | `/api/profile` | `{nickname?, avatar?}` 改资料 |
+| GET | `/api/users` | 可见用户列表 |
+| GET/POST | `/api/friends*` | `request / accept / reject / remove` |
+| GET | `/api/rooms` | 房间列表（含未读数、最后一条） |
+| POST | `/api/rooms/dm` | `{user_id}`（普通用户需好友；管理员不限） |
 | POST | `/api/rooms/group` | `{name, members[]}` |
-| GET | `/api/messages` | `?room=&before=&after=&limit=` |
-| GET | `/api/search` | `?q=&room=`（`room` 可选）→ `{hits:[...]}` |
-| POST | `/api/upload` | multipart `file` → `{url}` |
+| POST | `/api/rooms/members` | 群中途拉人 |
+| POST | `/api/rooms/hide` | 删除聊天（只影响自己） |
+| GET | `/api/messages` | `?room=&before=&after=&since=&limit=` |
+| GET | `/api/search` | `?q=&room=`（room 可选）→ `{hits:[...]}` |
+| POST | `/api/upload` | multipart `file` → `{url,name,size,image}` |
+| GET | `/uploads/*` | 附件（**要身份**；安卓下载用 `?token=`） |
 | GET | `/ws?token=` | WebSocket |
+| GET | `/api/feed` | **长轮询**，给手机后台通知：`?cursor=N&timeout=25` → `{cursor,messages[]}` |
+| GET/POST | `/api/agents*` | 管理自己的 AI：`GET/POST /api/agents`、`/update`、`/token`、`/delete` |
+| GET | `/api/agent/me` \| `/rooms` \| `/messages` \| `/poll` | AI 用（agent token） |
+| POST | `/api/agent/send` \| `/read` | AI 发消息 / 标已读 |
+
+`/api/feed` 与 `/api/agent/poll` 共用同一份数据（`agentFeed`），字段一致；
+`timeout=0` = 立刻返回一次（启动时取游标），最长挂 55 秒。
 
 WebSocket 帧：
 
@@ -292,13 +354,26 @@ WebSocket 帧：
 
 ## 已知限制 / 安全取舍
 
-- **HTTP 明文**：没有域名备案，先用 `IP:8443`。要做 HTTPS 得上域名（+备案或证书）。
-- **图片是"知道 URL 就能看"**：`/uploads/` 不做鉴权（`<img>` 带不了 Bearer 头），只做了两件事——
-  文件名带随机串（猜不到）、目录列表关掉（不能枚举）。所以别把图片链接往外发。
-- **广播队列满会丢帧**：给每个连接的发送队列 64、全局广播队列 512，满了直接丢，优先保证不拖累别人。
-  正常聊天量够用，但极端刷屏时客户端可能缺消息（重连后会补拉）。
-- **同名昵称的 @ 分不清**：提及按昵称文本匹配，两个人都叫"小满"时无法区分给谁。要彻底解决得在提及里带用户 id。
-- 没有消息撤回、编辑、表情包、语音、视频、端到端加密。
-- 单机 SQLite，适合几十人。上百人要换 Postgres。
-- 无后台推送：PWA 关掉就没有通知（浏览器限制，要推送得先上 HTTPS + Web Push）。
-- **备份必须整目录**：WAL 模式下数据可能还在 `amo.db-wal` 里，只拷 `amo.db` 会丢消息。
+完整结论见 [docs/security.md](docs/security.md)（三轮 78 项 + 公网加固 + 新增攻击面）。
+
+- **没有端到端加密**：消息在服务器上是明文（SQLite）。别发真正敏感的东西。
+- **附件 7 天后删除**：磁盘有限，删了就没（消息留一条「已过期」）。
+- **附件要登录才能读**，但任何登录用户知道 URL 就能读（路径是不可猜的随机名）。
+- **下载 URL 里带 token**（安卓 DownloadManager 不共享 Cookie）。服务端日志不记 query、
+  Caddy 没配 access log，所以不会进日志；手机被 root 的话 DownloadManager 库里能读到。
+- **广播队列满会丢帧**（每连接 64、全局 512），客户端重连会补拉。
+- **同名昵称的 @ 分不清**：提及按昵称文本匹配。
+- **单机 SQLite**，适合几十人；上百人要换 Postgres。
+- **重启手机后后台通知服务不会自己起来**（没做开机自启），打开一次 App 就恢复。
+- **备份必须整目录**：WAL 模式下数据可能在 `amo.db-wal` 里，只拷 `amo.db` 会丢。
+- 没有语音、视频、表情包、端到端加密。
+
+## 文档
+
+| 文件 | 内容 |
+|---|---|
+| [CHANGELOG.md](CHANGELOG.md) | 每个版本改了什么、为什么、怎么验的 |
+| [docs/security.md](docs/security.md) | 威胁模型、攻击面、78 项实测、剩余风险、新增攻击面 |
+| [docs/agent.md](docs/agent.md) | AI 账号怎么建、接口、给 AI 的配置提示词 |
+| [docs/notify.md](docs/notify.md) | 后台通知的原理、代价、国产 ROM 授权路径 |
+| [deploy/](deploy/) | 服务器初始化脚本、systemd 单元、Caddyfile、备份脚本 |

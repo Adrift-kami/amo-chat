@@ -24,7 +24,7 @@
 | 入口 | 说明 | 本次测试 |
 |---|---|---|
 | `POST /api/upload` | 图片 + 通用文件，50MB | ✅ 重点 |
-| `GET /uploads/*` | 已上传文件（公开可读） | ✅ |
+| `GET /uploads/*` | 已上传文件（**0.30 起需要身份**） | ✅ |
 | `POST /api/register` | 邀请码注册 | ✅ |
 | `POST /api/login` | 密码登录 | ✅ |
 | `GET /ws?token=` | WebSocket | ✅ |
@@ -147,11 +147,17 @@ APK 里硬编码的是 `http://`。中间人可以改页面内容，再用 `Andr
 
 TLS 修好后这条自动缓解。**在那之前，别在不可信 WiFi 上用它。**
 
-### 3. 上传文件凭 URL 公开可读 —— 低
+### 3. 上传文件凭 URL 公开可读 —— **已修（0.30）**
 
-文件名是 `时间戳_16位随机hex`，猜不出来；但链接一旦外泄（截图、转发），任何人不登录也能下载。
+原来 `/uploads/` 是公开的。0.30 起加了 `authMedia`：匿名访问 401。
 
-设计如此（原生下载不走 cookie，改成鉴权反而会让手机下载挂掉）。自己人用可以接受。
+改的时候踩到两个连带问题，都补了：
+- **安卓下载会挂**：`DownloadManager` 不共享 Cookie → 下载地址拼 `?token=`
+- **`<img>` 只认 Cookie**：从 localStorage 恢复登录时图片全破图 → 启动时 `POST /api/session/cookie` 重种
+
+**新的小风险**：token 现在会出现在下载 URL 里（`?token=...`）。
+我查过两处日志都不落这个值 —— `withLog` 只打 `r.URL.Path`（不含 query）且跳过 `/uploads/`，
+Caddy 没配 access log。但手机端 `DownloadManager` 自己的库里会存这条 URL，手机被 root 的话能读到。
 
 ### 4. 注册接口 409 暴露账号是否存在 —— 低
 
@@ -194,3 +200,41 @@ TLS 实测（`-tls-cert/-tls-key`）：HTTPS 200、Set-Cookie 带 `Secure`、`ws
 明文打到 TLS 端口被拒。
 
 部署做法见 `deploy/README.md`。
+
+## 八、0.23 → 0.32 新增的攻击面（下次渗透从这儿开始）
+
+上一轮 78 项渗透打在 0.21。之后加了不少东西，**端口没动**（对外还是 22/2222/80/443/21115-21119，
+amo-chat 仍只听 `127.0.0.1:8443`，全靠 Caddy 反代），但 HTTP 面多了几个入口：
+
+| 入口 | 鉴权 | 干什么 | 我自测过什么 |
+|---|---|---|---|
+| `GET /api/feed?cursor=&timeout=25` | Bearer | 长轮询，给手机后台通知 | 未授权 401；并发闸门 3/人、300 全局 |
+| `POST /api/session/cookie` | Bearer/Cookie | 用现有 token 重种 Cookie | 只做 set-cookie，无副作用 |
+| `POST /api/profile` | Bearer | 改昵称 / 换头像 | 22 项：XSS、零宽字符、路径穿越 9 变体、超长、频率限制 |
+| `GET /api/config` | 公开 | 下发上限/开关 | 只回 `{max_file_mb,file_ttl_hr,register,...}` |
+| `GET /healthz` | 公开 | 存活探针 | 只回 `ok` |
+| `GET/POST /api/agents*` | Bearer | 建/改/换 token/删 AI | 29 项：别人的 AI 一律 404、上限 20 |
+| `GET /uploads/*` | **现在要身份** | 附件 | 9 种穿越/伪协议、匿名 401 |
+
+### 建议重点打这几处
+
+1. **`/api/feed` 的资源耗尽** —— 它会挂住连接 25 秒，是天然的 goroutine 放大器。
+   已加 `pollGuard`（3/人、300 全局）和每 IP 600/min。可以试：
+   同账号开第 4 条（应 429）、断开后 goroutine 有没有回收、跨 IP 换着刷能不能突破全局上限。
+2. **`?token=` 泄漏链** —— 下载地址里带 token。验：
+   下载一次后 `journalctl -u amo-chat | grep token`、`journalctl -u caddy`、看有没有 Referer 带出去。
+   （预期：两处都没有，`withLog` 不记 query。）
+3. **头像路径校验** —— 只允许 `/uploads/YYYYMM/<时间戳>_<hex>.<图片后缀>`。
+   试把头像设成别人上传的文件：**能设，但读图仍要登录**，且路径是不可猜的随机名，
+   所以这是"引用别人的图"，不是越权读。
+4. **注册闸门** —— `-register` 默认关，`POST /api/register` 应 403；带上 `-register` 才开。
+5. **WS Origin** —— 已测四态（https Origin 过、http 拒、`evil.example` 拒、无 Origin 放行）。
+6. **越权看别人的私聊** —— `/api/messages?room=` 有 `isMember` 校验；`/api/feed` 只返回自己会话。
+7. **垂直越权** —— 普通用户调 `/api/agents/*` 建 AI（允许，建出来归自己）、
+   改别人的 AI（应 404）、`/api/rooms/members` 拉人（只能拉好友/AI）。
+
+### 这台服务器上别打坏的东西
+
+- **RustDesk**（`hbbs/hbbr`，21115-21119）跟我这个聊天软件无关，是卡密远程桌面用的。
+  渗透时别对着这些端口做压测/Fuzz。
+- `/etc/caddy/Caddyfile` 是唯一入口配置，别改。

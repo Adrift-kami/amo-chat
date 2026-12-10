@@ -7,7 +7,7 @@ BIN="./dist/amo-chat-linux"
 [ -f "$BIN" ] || { echo "找不到 $BIN"; exit 1; }
 chmod +x "$BIN" 2>/dev/null || true
 
-mkdir -p data/local
+mkdir -p dist/data
 PORT="${PORT:-8443}"
 
 echo
