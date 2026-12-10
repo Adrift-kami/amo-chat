@@ -95,7 +95,8 @@ button:focus-visible, .room:focus-visible, .pick:focus-visible { outline: 2px so
 .empty { align-self: center; margin: auto; padding: var(--s6); color: var(--text-2); text-align: center; font-size: 14px; line-height: 1.8; white-space: pre-line; }
 .empty::before { content: ""; display: block; width: 50px; height: 50px; margin: 0 auto var(--s4); border: 1px solid var(--line); border-radius: var(--r3); background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48' fill='none' stroke='%239AA6B6' stroke-width='2'%3E%3Cpath d='M10 13h28v19H21l-8 6v-6h-3z'/%3E%3Cpath d='M17 20h14M17 26h9'/%3E%3C/svg%3E") center/30px no-repeat; }
 .side-foot { display: flex; align-items: center; gap: 6px; height: calc(24px + env(safe-area-inset-bottom)); flex: 0 0 auto; padding: 0 var(--s4) env(safe-area-inset-bottom); color: var(--text-3); font-size: 10px; }
-.side-foot #netStatus { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.side-foot #netStatus { font-size: 10px; color: var(--text-3); letter-spacing: .2px; }
+.side-foot #netStatus.on { color: var(--text-2); }
 .dot { width: 5px; height: 5px; flex: 0 0 5px; border-radius: 50%; background: var(--text-3); }
 .dot.on { background: var(--online); }
 .dot.off { background: var(--text-3); }
