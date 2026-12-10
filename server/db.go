@@ -86,7 +86,8 @@ CREATE TABLE IF NOT EXISTS messages (
   revoked    INTEGER NOT NULL DEFAULT 0,
   revoked_at INTEGER NOT NULL DEFAULT 0,
   edited_at  INTEGER NOT NULL DEFAULT 0,
-  reply_to   INTEGER NOT NULL DEFAULT 0
+  reply_to   INTEGER NOT NULL DEFAULT 0,
+  file_expired INTEGER NOT NULL DEFAULT 0   -- 附件已过保留期被清理
 );
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
 `
@@ -126,21 +127,22 @@ type Room struct {
 }
 
 type Message struct {
-	ID        int64  `json:"id"`
-	Room      int64  `json:"room"`
-	User      int64  `json:"user"`
-	Kind      string `json:"kind"` // text | image | file | system
-	Body      string `json:"body"`
-	FileName  string `json:"file_name,omitempty"` // kind=file 时的原始文件名
-	FileSize  int64  `json:"file_size,omitempty"` // kind=file 时的大小（字节）
-	Ts        int64  `json:"ts"`
-	Nick      string `json:"nick,omitempty"`
-	Avatar    string `json:"avatar,omitempty"`
-	Temp      string `json:"temp,omitempty"`
-	Revoked   int    `json:"revoked,omitempty"`
-	RevokedAt int64  `json:"revoked_at,omitempty"`
-	EditedAt  int64  `json:"edited_at,omitempty"`
-	ReplyTo   int64  `json:"reply_to,omitempty"`
+	ID          int64  `json:"id"`
+	Room        int64  `json:"room"`
+	User        int64  `json:"user"`
+	Kind        string `json:"kind"` // text | image | file | system
+	Body        string `json:"body"`
+	FileName    string `json:"file_name,omitempty"` // kind=file 时的原始文件名
+	FileSize    int64  `json:"file_size,omitempty"` // kind=file 时的大小（字节）
+	Ts          int64  `json:"ts"`
+	Nick        string `json:"nick,omitempty"`
+	Avatar      string `json:"avatar,omitempty"`
+	Temp        string `json:"temp,omitempty"`
+	Revoked     int    `json:"revoked,omitempty"`
+	RevokedAt   int64  `json:"revoked_at,omitempty"`
+	EditedAt    int64  `json:"edited_at,omitempty"`
+	ReplyTo     int64  `json:"reply_to,omitempty"`
+	FileExpired int    `json:"file_expired,omitempty"` // 附件已被清理（超过保留期）
 	// 被引用那条的摘要（服务端补好，前端不用再查）
 	ReplyBody string `json:"reply_body,omitempty"`
 	ReplyNick string `json:"reply_nick,omitempty"`
@@ -188,6 +190,7 @@ func migrate() error {
 		{"revoked_at", `ALTER TABLE messages ADD COLUMN revoked_at INTEGER NOT NULL DEFAULT 0`},
 		{"edited_at", `ALTER TABLE messages ADD COLUMN edited_at INTEGER NOT NULL DEFAULT 0`},
 		{"reply_to", `ALTER TABLE messages ADD COLUMN reply_to INTEGER NOT NULL DEFAULT 0`},
+		{"file_expired", `ALTER TABLE messages ADD COLUMN file_expired INTEGER NOT NULL DEFAULT 0`},
 	}
 	for _, a := range alter {
 		if have[a.col] {
@@ -1135,7 +1138,7 @@ func searchMessages(userID int64, q string, roomID int64, limit int) ([]SearchHi
 }
 
 const msgSelect = `SELECT m.id,m.room_id,m.user_id,m.kind,m.body,m.file_name,m.file_size,m.created_at,
-	m.revoked,m.revoked_at,m.edited_at,m.reply_to,
+	m.revoked,m.revoked_at,m.edited_at,m.reply_to,m.file_expired,
 	u.nickname,u.avatar,
 	COALESCE(rq.body,''),COALESCE(rqu.nickname,''),COALESCE(rq.kind,''),COALESCE(rq.revoked,0)
 	FROM messages m JOIN users u ON u.id=m.user_id
@@ -1148,7 +1151,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 	for rows.Next() {
 		var m Message
 		if err := rows.Scan(&m.ID, &m.Room, &m.User, &m.Kind, &m.Body, &m.FileName, &m.FileSize, &m.Ts,
-			&m.Revoked, &m.RevokedAt, &m.EditedAt, &m.ReplyTo,
+			&m.Revoked, &m.RevokedAt, &m.EditedAt, &m.ReplyTo, &m.FileExpired,
 			&m.Nick, &m.Avatar, &m.ReplyBody, &m.ReplyNick, &m.ReplyKind, &m.ReplyGone); err != nil {
 			return nil, err
 		}

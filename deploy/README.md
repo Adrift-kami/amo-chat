@@ -69,6 +69,7 @@ cd android && JAVA_HOME=~/tools/jdk17 ANDROID_HOME=~/tools/android-sdk \
 | 重启 | `systemctl restart amo-chat` |
 | 手动备份 | `/opt/amo-chat/backup.sh` |
 | 备份在哪 | `/opt/amo-chat/backups/`（保留 14 天） |
+| 看附件占用 | `du -sh /opt/amo-chat/data/uploads` |
 | 下载备份到本地 | `scp root@<IP>:/opt/amo-chat/backups/amo-*.db ./` |
 | 恢复 | 停服务 → 把备份换成 `data/amo.db` → 删掉 `data/amo.db-wal/-shm` → 启服务 |
 | 生成邀请码 | `sudo -u amo /opt/amo-chat/amo-chat-linux -data /opt/amo-chat/data -gen-invite 邀请码` |
@@ -85,6 +86,8 @@ cd android && JAVA_HOME=~/tools/jdk17 ANDROID_HOME=~/tools/android-sdk \
 | `-ip-rpm` | 600 | 单 IP 每分钟请求数 |
 | `-max-uploads-mb` | 10240 | 上传目录总上限（默认 10GB） |
 | 每人每天上传 | 500MB | 写死在代码里 |
+| 附件保留期 | 7 天 | `-file-ttl`，到期从沙箱删掉，消息标成「已过期」 |
+| 附件清理间隔 | 1 小时 | `-file-sweep` |
 | WS 灌消息 | 40 条/10 秒 | 超了断开（1008） |
 | 同一账号 WS | 8 条 | 超了拒绝 |
 | 长轮询 | 同 agent 4 个 / 全局 200 | 超了 429 |

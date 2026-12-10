@@ -662,19 +662,29 @@ function msgNode(m, prev, animate) {
     if (quote) w.appendChild(quote);
     const fname = m.file_name || '文件';
     const done = isDownloaded(m.body);
-    const card = el('div', 'file-card');
+    const card = el('div', 'file-card' + (m.file_expired ? ' expired' : ''));
     card.dataset.key = m.body;          // 用文件地址当"是否已下载"的键
-    card.appendChild(el('span', 'file-ic', '📎'));
+    card.appendChild(el('span', 'file-ic', m.file_expired ? '🗑' : '📎'));
     const info = el('span', 'file-info');
     info.appendChild(el('span', 'file-name', fname));
     const sz = fmtSize(m.file_size);
-    if (sz) info.appendChild(el('span', 'file-size', sz));
+    if (m.file_expired) {
+      info.appendChild(el('span', 'file-size', '已过期（附件保留 7 天）'));
+    } else if (sz) {
+      info.appendChild(el('span', 'file-size', sz));
+    }
     card.appendChild(info);
-    const dl = el('span', 'file-dl' + (done ? ' done' : ''), done ? '✓' : '↓');
-    dl.title = done ? '已下载' : '点击下载';
-    card.appendChild(dl);
-    card.onclick = () => downloadFile(m);
+    if (!m.file_expired) {
+      const dl = el('span', 'file-dl' + (done ? ' done' : ''), done ? '✓' : '↓');
+      dl.title = done ? '已下载' : '点击下载';
+      card.appendChild(dl);
+      card.onclick = () => downloadFile(m);
+    }
     b.appendChild(card);
+  } else if (m.kind === 'image' && m.file_expired) {
+    if (quote) w.appendChild(quote);
+    const ph = el('div', 'img-expired', '🖼 图片已过期（附件保留 7 天）');
+    b.appendChild(ph);
   } else if (m.kind === 'image') {
     // 图片消息：引用放气泡外面（图片气泡里塞引用会很怪）
     if (quote) w.appendChild(quote);

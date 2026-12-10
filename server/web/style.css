@@ -205,6 +205,20 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .file-dl.done{opacity:.95;color:#a7f3d0;font-weight:700}
 .file-card{cursor:pointer}
 .file-card:active{filter:brightness(1.12)}
+
+/* 附件过了保留期：变灰、不可点，别让人以为还能下载 */
+.file-card.expired{cursor:default;opacity:.62;filter:saturate(.35)}
+.file-card.expired:active{filter:saturate(.35)}
+/* 过期提示用一条副标题说清楚就够，别再给文件名加删除线——
+   小字号下删除线会糊成一团，看着像渲染坏了 */
+.file-card.expired .file-name{text-decoration:none}
+.file-card.expired .file-size{opacity:.8}
+.msg.me .file-card.expired{background:linear-gradient(145deg,#334155,#3f4a5c)}
+.img-expired{
+  padding:14px 16px;border-radius:10px;font-size:13px;opacity:.6;
+  background:rgba(148,163,184,.14);border:1px dashed rgba(148,163,184,.45);
+  color:var(--fg);white-space:nowrap
+}
 .send-btn:disabled{opacity:.4;cursor:default}
 
 /* ---------- 面板 ---------- */

@@ -38,6 +38,8 @@ var (
 	ipRPM      = flag.Int("ip-rpm", 600, "单 IP 每分钟最多请求数（0=不限）")
 	maxUploads = flag.Int64("max-uploads-mb", 10*1024, "上传目录总上限 MB（0=不限，默认 10GB）")
 	backupTo   = flag.String("backup", "", "把数据库热备份到指定文件后退出（不停服，VACUUM INTO）")
+	fileTTL    = flag.Duration("file-ttl", 7*24*time.Hour, "附件保留期（到期自动从沙箱删除，0=永久）")
+	fileSweep  = flag.Duration("file-sweep", time.Hour, "多久扫一次过期附件")
 	// 在反向代理（Caddy/Nginx）后面时打开：限流和登录锁定按真实客户端 IP 算
 	trustProxy = flag.Bool("trust-proxy", false, "在反向代理后面时从 X-Forwarded-For 取真实 IP（仅用于限流）")
 )
@@ -174,6 +176,8 @@ func main() {
 
 	// 上传目录总闸：启动先扫一遍，之后增量累加
 	uploadsGuard.start(filepath.Join(*dataDir, "uploads"), *maxUploads<<20)
+	// 附件沙箱的定期清理（保留期到了就删，顺手把消息标成"已过期"）
+	startFileJanitor(filepath.Join(*dataDir, "uploads"), *fileTTL, *fileSweep)
 
 	// 中间件链：panic 兜底 → 安全头 → 单 IP 限速 → 访问日志
 	var h http.Handler = withLog(mux)
