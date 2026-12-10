@@ -313,6 +313,13 @@ func withLog(next http.Handler) http.Handler {
 		}
 		start := time.Now()
 		next.ServeHTTP(w, r)
+		if r.URL.Path == "/api/feed" {
+			// 手机后台服务的每次长轮询都记 query：cursor/timeout/v(版本)/fg(是否前台)
+			// token 走 header，不在这里，可以放心打
+			log.Printf("%s %s ?%s %s", r.Method, r.URL.Path, r.URL.RawQuery,
+				time.Since(start).Round(time.Millisecond))
+			return
+		}
 		log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
 	})
 }
@@ -449,4 +456,12 @@ func auth(next func(http.ResponseWriter, *http.Request, *User)) http.HandlerFunc
 func currentUser(r *http.Request) *User {
 	u, _ := r.Context().Value(userKey).(*User)
 	return u
+}
+
+// clipUA 把 User-Agent 截短，日志里看得下
+func clipUA(s string) string {
+	if len(s) > 40 {
+		return s[:40] + "…"
+	}
+	return s
 }

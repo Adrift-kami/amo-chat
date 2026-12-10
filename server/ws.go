@@ -285,6 +285,10 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	c := &Client{hub: hub, u: u, tok: tokenOf(r), conn: conn,
 		send: make(chan []byte, 64), pace: newMsgPace(40, 10*time.Second)}
 	hub.register(c)
+	// 记一条连接日志：手机后台服务连没连上，就靠这行判断（ua 区分 App 服务和网页）
+	_ = r.URL.Query().Get("v")
+	log.Printf("WS 连上: user=%d(%s) v=%s ua=%q 该用户现有 %d 条",
+		u.ID, u.Username, r.URL.Query().Get("v"), clipUA(r.UserAgent()), hub.countUser(u.ID))
 
 	rooms, _ := userRooms(u.ID)
 

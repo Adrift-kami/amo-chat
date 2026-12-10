@@ -62,6 +62,7 @@ public class NotifyService extends Service {
     public static volatile boolean loopAlive = false;
     public static volatile int pollCount = 0;
     public static volatile int notifyCount = 0;
+    public static volatile int suppressedCount = 0;   // 因为"以为你在前台"被压掉的条数
     public static volatile long lastOkAt = 0;
     public static volatile long lastMsgAt = 0;
     public static volatile String lastErr = "";
@@ -95,6 +96,7 @@ public class NotifyService extends Service {
         }
         b.append('\n');
         b.append("已发通知：").append(notifyCount).append(" 条\n");
+        b.append("被压掉（当时判断在前台）：").append(suppressedCount).append(" 条\n");
         boolean ignoreBat = true;
         try {
             android.os.PowerManager pm =
@@ -113,7 +115,18 @@ public class NotifyService extends Service {
         } catch (Throwable ignored) {
         }
         b.append("精确闹钟：").append(exact ? "可用（每 15 分钟看一次）" : "❌ 不可用（被系统限制）").append('\n');
-        b.append("App 在前台：").append(inForeground ? "是（此时不弹通知）" : "否");
+        boolean visible = false;
+        try {
+            android.app.ActivityManager.RunningAppProcessInfo info =
+                    new android.app.ActivityManager.RunningAppProcessInfo();
+            android.app.ActivityManager.getMyMemoryState(info);
+            android.os.PowerManager pm2 =
+                    (android.os.PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            visible = (pm2 == null || pm2.isInteractive())
+                    && info.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+        } catch (Throwable ignored) {
+        }
+        b.append("App 在前台：").append(visible ? "是（此时不弹通知）" : "否");
         if (lastErr != null && !lastErr.isEmpty()) {
             b.append("\n最近错误：").append(lastErr);
         }
@@ -188,6 +201,29 @@ public class NotifyService extends Service {
         if (worker != null) worker.interrupt();
         Log.i(TAG, "服务停止");
         super.onDestroy();
+    }
+
+
+    /**
+     * App 此刻是否真的在眼前（前台 + 亮屏）。
+     *
+     * 原来用的是 MainActivity 里维护的静态标志，问题是：只要有一次 onPause 没跑到
+     * （ROM 直接杀 Activity、或进程被重建），那个标志就一直停在 true，
+     * 于是"后台收不到通知"——消息明明拉到了，被自己压掉了。改用系统的进程 importance。
+     */
+    private boolean appVisible() {
+        try {
+            android.app.ActivityManager.RunningAppProcessInfo info =
+                    new android.app.ActivityManager.RunningAppProcessInfo();
+            android.app.ActivityManager.getMyMemoryState(info);
+            android.os.PowerManager pm =
+                    (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+            boolean screenOn = pm == null || pm.isInteractive();
+            return screenOn
+                    && info.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     // ---------------- 通知 ----------------
@@ -275,6 +311,7 @@ public class NotifyService extends Service {
     private void loop() {
         loopAlive = true;
         int wsFails = 0;
+        int coolRounds = 0;   // 已经连续走了几轮长轮询兜底
         while (running) {
             String token = sp.getString("token", "");
             if (token == null || token.isEmpty()) {
@@ -283,13 +320,17 @@ public class NotifyService extends Service {
                 return;
             }
             try {
-                if (wsFails < 3) {
-                    runWs(token);              // 主路径：长连接，正常情况一直不返回
-                    wsFails = 0;
+                if (wsFails >= 3 && coolRounds < 5) {
+                    // WS 反复连不上：先在长轮询上待 5 轮（每轮 240 秒 ≈ 20 分钟）再回去试，
+                    // 否则会在"WS 秒失败 → 长轮询 → WS 秒失败"之间疯狂打转。
+                    Log.i(TAG, "长轮询兜底 " + (coolRounds + 1) + "/5 轮");
+                    runLongPoll(token);
+                    coolRounds++;
+                    wsFails = 3;
                 } else {
-                    Log.i(TAG, "WS 连不上 3 次，改用长轮询兜底");
-                    runLongPoll(token);        // 兜底：一轮 240 秒
                     wsFails = 0;
+                    coolRounds = 0;
+                    runWs(token);              // 主路径：长连接，正常情况一直不返回
                 }
             } catch (Exception e) {
                 String msg = String.valueOf(e.getMessage());
@@ -316,7 +357,8 @@ public class NotifyService extends Service {
         String base = BuildConfig.SERVER_URL;
         String wsUrl = (base.startsWith("https") ? "wss" : "ws")
                 + base.substring(base.indexOf("://") + 3)
-                + "/ws?token=" + URLEncoder.encode(token, "UTF-8");
+                + "/ws?token=" + URLEncoder.encode(token, "UTF-8")
+                + "&v=" + BuildConfig.VERSION_CODE;
         WsClient c = new WsClient(wsUrl);
         c.connect(20000);
         // 握手的 20 秒超时是给 connect 用的；连接建立后要改成"空闲这么久才发心跳"，
@@ -395,7 +437,7 @@ public class NotifyService extends Service {
         long user = m.optLong("user");
         if (meId != 0 && user == meId) return;   // 自己发的
         lastMsgAt = System.currentTimeMillis();
-        if (inForeground) return;                // 在前台：网页自己显示
+        if (appVisible()) { suppressedCount++; return; }   // 真的在前台：网页自己显示
         String[] meta = rooms.get(room);
         String name = meta == null ? "" : meta[0];
         String kind = meta == null ? "" : meta[1];
@@ -413,7 +455,16 @@ public class NotifyService extends Service {
             sp.edit().putLong("cursor", cursor).apply();
             return;
         }
-        JSONObject o = get("/api/feed?cursor=" + cursor + "&timeout=" + HOLD_SEC, token,
+        String q = "/api/feed?cursor=" + cursor + "&timeout=" + HOLD_SEC
+                + "&v=" + BuildConfig.VERSION_CODE + "&fg=" + (appVisible() ? 1 : 0);
+        if (lastErr != null && !lastErr.isEmpty()) {
+            // 把最近一次错误(尤其是 WS 握手失败的原因)塞进 URL，
+            // 服务端 /api/feed 会把 query 记进日志 —— 不用用户截图我就能看到
+            String e = lastErr;
+            if (e.length() > 90) e = e.substring(0, 90);
+            q += "&e=" + URLEncoder.encode(e, "UTF-8");
+        }
+        JSONObject o = get(q, token,
                 HOLD_SEC * 1000 + 60000);
         long next = o.optLong("cursor", cursor);
         JSONArray ms = o.optJSONArray("messages");
@@ -425,7 +476,9 @@ public class NotifyService extends Service {
                 last.put(m.optInt("room"), m);
             }
             lastMsgAt = System.currentTimeMillis();
-            if (!inForeground) {
+            if (appVisible()) {
+                suppressedCount += last.size();
+            } else {
                 for (Map.Entry<Integer, JSONObject> e : last.entrySet()) {
                     JSONObject m = e.getValue();
                     notifyMsg(e.getKey(), m.optString("room_name", ""),
