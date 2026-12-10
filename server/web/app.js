@@ -226,6 +226,9 @@ async function loadConfig() {
 }
 
 (async function boot() {
+  // 登录页右下角显示"连的是哪台服务器"——排查"装了旧版 APK 连错地址"时一眼看出
+  const hostEl = document.getElementById('authHost');
+  if (hostEl) hostEl.textContent = '服务器 ' + location.host;
   await loadConfig();
   if (!S.token) { showAuth(); return; }
   // 只有服务端明确说"你没登录"(401) 才清 token；

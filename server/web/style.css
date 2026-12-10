@@ -204,6 +204,11 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .file-dl{font-size:15px;opacity:.55;flex:0 0 auto;cursor:pointer}
 .file-dl.done{opacity:.95;color:#a7f3d0;font-weight:700}
 /* ＋ 菜单底部那行小字：告诉用户单个文件上限，别等选了才发现超了 */
+/* 登录页底部：当前连的服务器地址 */
+.auth-host{
+  margin-top:18px;text-align:center;font-size:11px;letter-spacing:.3px;opacity:.32
+}
+
 /* 不开放注册时的提示 */
 .auth-closed{
   margin-top:14px;text-align:center;font-size:12.5px;line-height:1.7;opacity:.55
