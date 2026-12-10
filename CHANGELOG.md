@@ -6,6 +6,47 @@
 
 ---
 
+## 0.30 - 2026-12-10
+
+### 附件改为需鉴权（继承改造）+ 我补的两个连带修复
+
+`/uploads/` 现在要带身份（`authMedia`），匿名访问返回 401。这条路更安全，
+但它把两件事弄坏了，一起修：
+
+1. **安卓下载会挂**：`DownloadManager` 不共享 Cookie，`<a>` 也不带 Authorization。
+   前端下载地址改成 `/uploads/x?name=..&token=<token>`（服务端 `tokenOf` 本来就支持 `?token=`）。
+2. **图片可能变破图**：`<img src>` 只认 Cookie。用户如果是从 localStorage 恢复登录
+   （Cookie 过期但 token 还在），图片全部 401。加了 `POST /api/session/cookie`：
+   启动时用现有 token 把 Cookie 重新种一遍。
+
+实测：匿名 401 / 带 Header 200 / `?token=` 200 / 错 token 401；
+浏览器清掉 Cookie 后重进，图片 `naturalWidth>0` 正常加载，下载地址里带 token。
+
+### 测试脚本维护
+
+`-register` 默认关闭后，老的 20 个测试脚本全部 403（它们靠注册建账号）。
+批量加上了 `-register`，并把两处裸下载改成带身份。现在全部能跑。
+
+### 关于仓库里两笔不是我做的提交
+
+`4470058`（P-01/P-02）、`b70aebd`（P-03）不是我提交的 —— 我的 `git add -A` 把当时工作区里
+别人未提交的改动一起带进来了。内容是：
+
+- **P-01**：`attemptStore` 无上限无清理 + 登录接口在限流中间件之前 → 900KB 的 username
+  每次请求留一条常驻记录，能打 OOM。修法是加 20000 上限、定期 sweep、未登录入口按 IP 60 次/分钟。
+- **P-02**：`acceptFriend` 的 UPDATE 缺 `req_by` 条件 → 发起方自己就能接受，把对方拖成好友。
+- **P-03**：`join_msg` 三处漏网 —— 房间列表 `last_body`、`reply_to` 引用的原文、未读数，
+  新成员能通过它们看到入群前的消息。
+
+三条都是真问题，实现也正确。我审了 diff 并跑了全量回归（它们动了 `msgSelect` 的核心查询，
+最怕把历史消息弄丢）：profile 22 / settings 13 / file 38 / ttl 15 / size 7 / friend 32 /
+member 24 / agent 29 / hide 10 / 加固 16，全绿。
+
+**但这件事本身要提一下**：如果有别的 agent 在同一个仓库上并行改，`git add -A` 会把它的未提交
+改动混进我的提交里，边界很模糊。以后要么明确分工，要么各自分支。
+
+---
+
 ## 0.29 - 2026-12-10
 
 ### 设置面板：改昵称 + 换头像（含注入/上传加固）

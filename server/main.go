@@ -186,6 +186,7 @@ func main() {
 	mux.HandleFunc("POST /api/login", handleLogin)
 	mux.HandleFunc("POST /api/logout", auth(handleLogout))
 	mux.HandleFunc("GET /api/me", auth(handleMe))
+	mux.HandleFunc("POST /api/session/cookie", auth(handleRefreshCookie))
 	mux.HandleFunc("GET /api/users", auth(handleUsers))
 	mux.HandleFunc("GET /api/friends", auth(handleFriends))
 	mux.HandleFunc("POST /api/friends/request", auth(handleFriendRequest))

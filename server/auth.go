@@ -411,6 +411,18 @@ func cleanNickname(s string) (string, bool) {
 	return out, true
 }
 
+// POST /api/session/cookie
+//
+// 附件（图片/文件）要求带身份，而 <img src> 只能靠 cookie —— 不是 Authorization 头。
+// 用户如果是从 localStorage 恢复登录（cookie 过期了但 token 还在），图片就会全变破图。
+// 所以启动时用现有 token 把 cookie 重新种一遍。
+func handleRefreshCookie(w http.ResponseWriter, r *http.Request, u *User) {
+	if tok := tokenOf(r); tok != "" {
+		setTokenCookie(w, r, tok)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
 func handleProfile(w http.ResponseWriter, r *http.Request, u *User) {
 	// 改资料不是高频操作，限一下，别让人拿它刷库
 	if !profileLimiter.allow("u:"+itoa(u.ID), 12, time.Minute) {

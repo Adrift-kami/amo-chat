@@ -258,6 +258,9 @@ async function loadConfig() {
 
 function enter(d) {
   S.me = d.user;
+  // 从 localStorage 恢复登录时，cookie 可能早过期了 —— 附件和图片都要靠 cookie，
+  // 这里用当前 token 重新种一次（失败也不影响使用，只是图片可能不显示）
+  api('/api/session/cookie', { method: 'POST' }).catch(() => {});
   S.rooms = d.rooms || [];
   S.users = d.users || [];
   $('#myName').textContent = S.me.nickname;
@@ -1055,8 +1058,11 @@ window.amoFileDownloadFailed = () => { toast('下载失败'); };
 function downloadFile(m) {
   const name = m.file_name || '文件';
   const url = m.body;
-  // DownloadManager 只吃绝对地址，这里补成 http(s)://host/...
-  const urlFull = new URL(url + '?name=' + encodeURIComponent(name), location.href).href;
+  // /uploads/ 现在要求带身份，而下载走的是原生 DownloadManager —— 它不共享 Cookie，
+  // 所以把 token 拼进地址（服务端 tokenOf 支持 ?token=）。
+  // 只在这个下载链接里出现，不进页面其它地方。
+  const q = '?name=' + encodeURIComponent(name) + (S.token ? '&token=' + encodeURIComponent(S.token) : '');
+  const urlFull = new URL(url + q, location.href).href;
   if (isDownloaded(url)) { toast('已经下载过了：' + name); return; }
   if (window.Android && window.Android.downloadFile) {
     // 壳里走原生 DownloadManager：能知道成没成，下载完图标变 ✓
