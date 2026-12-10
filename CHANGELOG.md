@@ -6,6 +6,29 @@
 
 ---
 
+## 0.36 - 2026-12-10
+
+### 1.11：后台推送整体下线
+
+在 ColorOS 上试到第 10 版仍然不稳定（放行电池优化也不行），按卡密要求撤掉。
+**现在：打开 App 才收消息，关掉没有通知。** 复盘写在 `docs/notify.md`。
+
+摘掉的东西：
+
+- `NotifyService.java` / `NotifAlarm.java` / `AlarmReceiver.java` 删除
+  （`git show 89ec96b:android/.../NotifyService.java` 可取回）
+- Manifest：去掉前台服务、闹钟接收器、开机广播，以及 7 个相关权限
+  （通知、前台服务、数据同步、电池优化白名单、精确闹钟 ×2、开机）
+- MainActivity：去掉权限申请、服务启停、通知自检桥、点通知跳会话（`pendingRoom`/`safeRoom`/`onNewIntent`）
+- 前端：去掉「后台通知」自检面板、`Android.setLogin/setLogout` 调用、`window.amoOpenRoom`
+
+APK 从 42KB 降到 **29KB**，权限从 11 个降到 4 个（INTERNET / ACCESS_NETWORK_STATE /
+READ+WRITE_EXTERNAL_STORAGE≤28）。
+
+服务端 `/api/feed` 保留（长轮询 + `snap=1` 基线），以后要重做可以直接用。
+
+---
+
 ## 0.35 - 2026-12-10
 
 ### 1.4：自建 WebSocket 长连接 + 精确闹钟看门狗

@@ -541,9 +541,6 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
   pointer-events:none;
 }
 .prompt-toggle{margin:0 10px 6px;align-self:flex-start}
-/* 设置里的通知自检：只读小方块，能选中复制发给阿墨排查 */
-.notif-box{margin:6px 10px 8px;max-height:none;font-size:11.5px;line-height:1.75;
-  color:var(--text-dim);background:var(--panel-2);white-space:pre-wrap}
 .prompt-box::-webkit-scrollbar{width:6px}
 .prompt-box::-webkit-scrollbar-thumb{background:#33414f;border-radius:3px}
 

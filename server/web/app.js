@@ -261,11 +261,6 @@ function enter(d) {
   // 从 localStorage 恢复登录时，cookie 可能早过期了 —— 附件和图片都要靠 cookie，
   // 这里用当前 token 重新种一次（失败也不影响使用，只是图片可能不显示）
   api('/api/session/cookie', { method: 'POST' }).catch(() => {});
-  // 把 token 交给 Android 外壳 → 它用常驻前台服务长轮询 /api/feed 发系统通知。
-  // 浏览器里没有 Android 对象，这段自然跳过。
-  if (window.Android && window.Android.setLogin) {
-    try { window.Android.setLogin(S.token); } catch (e) {}
-  }
   S.rooms = d.rooms || [];
   S.users = d.users || [];
   $('#myName').textContent = S.me.nickname;
@@ -572,15 +567,6 @@ function updateChatHead() {
     else setChatSub('群聊');
   }
 }
-
-// 点通知进来时，外壳会调这个（带 room id）
-window.amoOpenRoom = function (id) {
-  const rid = Number(id);
-  if (!rid || !S.me) return false;
-  if (!S.rooms.some((r) => r.id === rid)) { refreshRooms(); return false; }
-  openRoom(rid);
-  return true;
-};
 
 async function openRoom(id) {
   S.cur = id;
@@ -2181,49 +2167,6 @@ function openSettings() {
   actions.appendChild(save);
   body.appendChild(actions);
 
-  // --- 通知自检（只有 App 外壳里有；浏览器里这段不出现）---
-  if (window.Android && window.Android.notifStatus) {
-    body.appendChild(el('div', 'sheet-sec', '后台通知'));
-    const box = document.createElement('pre');
-    box.className = 'prompt-box notif-box';
-    body.appendChild(box);
-    const refresh = () => {
-      try { box.textContent = window.Android.notifStatus(); }
-      catch (e) { box.textContent = '读不到状态：' + e; }
-    };
-    refresh();
-    const row = el('div', 'sheet-actions');
-    const bTest = el('button', 'ghost', '发测试通知');
-    bTest.onclick = () => {
-      let ok = false;
-      try { ok = window.Android.testNotif(); } catch (e) {}
-      toast(ok ? '已发，看通知栏' : '发不出去 —— 权限或通道被关了');
-      setTimeout(refresh, 600);
-    };
-    const bSet = el('button', 'ghost', '通知设置');
-    bSet.onclick = () => { try { window.Android.openNotifSettings(); } catch (e) {} };
-    const bRestart = el('button', 'ghost', '重启服务');
-    bRestart.onclick = () => {
-      try { window.Android.restartNotif(); } catch (e) {}
-      setTimeout(refresh, 1200);
-    };
-    row.appendChild(bTest); row.appendChild(bSet); row.appendChild(bRestart);
-    body.appendChild(row);
-    const row2 = el('div', 'sheet-actions');
-    const bBat = el('button', 'ghost', '省电白名单');
-    bBat.onclick = () => {
-      try { window.Android.openBatterySettings(); } catch (e) {}
-      toast('允许后台活动后返回，刷新自检');
-    };
-    const bRefresh = el('button', 'ghost', '刷新自检');
-    bRefresh.onclick = () => refresh();
-    row2.appendChild(bBat); row2.appendChild(bRefresh);
-    body.appendChild(row2);
-    body.appendChild(el('div', 'set-note',
-      '收不到消息时先点「发测试通知」：这条出不来 = 系统权限问题；'
-      + '这条能出来但新消息不弹 = 后台服务被系统冻结了（去开「允许后台运行」）。'));
-  }
-
   openSheet('设置', body);
   setTimeout(() => nickInp.focus(), 120);
 }
@@ -2248,9 +2191,6 @@ $('#mmLogout').onclick = async () => {
   if (!window.confirm('退出登录？下次要重新输账号密码')) return;
   try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
   localStorage.removeItem('amo_token');
-  if (window.Android && window.Android.setLogout) {
-    try { window.Android.setLogout(); } catch (e) {}
-  }
   S.token = '';
   if (S.ws) { S.ws.onclose = null; S.ws.close(); }
   location.reload();

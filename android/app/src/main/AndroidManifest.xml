@@ -3,18 +3,6 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- 后台收消息：前台服务 + 通知权限（Android 13+ 要运行时授权） -->
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-    <!-- 引导用户把墨聊加进"电池优化白名单"，否则息屏后系统会把长连接冻住 -->
-    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <!-- 精确闹钟看门狗：每 15 分钟确认后台服务还活着，死了就拉起来。
-         USE_EXACT_ALARM 在 Android 13+ 自动授予（上架 Google Play 会被要求说明用途，
-         我们是侧载自用，没有这个问题）。 -->
-    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
-    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- 下载文件到「下载」目录：Android 9 及以下需要，10+ 由 DownloadManager 自己处理 -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
@@ -38,23 +26,5 @@
             </intent-filter>
         </activity>
 
-        <!-- 常驻前台服务：长轮询 /api/feed，有新消息发系统通知 -->
-        <service
-            android:name=".NotifyService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync"
-            android:stopWithTask="false" />
-        <!-- 看门狗：闹钟到点、开机、App 被更新，都重新拉起服务 -->
-        <receiver
-            android:name=".AlarmReceiver"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-            </intent-filter>
-        </receiver>
-
-        <!-- stopWithTask=false：从最近任务划掉 App 时不要顺手把服务也停了 -->
     </application>
 </manifest>

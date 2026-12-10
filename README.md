@@ -40,10 +40,11 @@
 - `＋` →「新建 AI 助手」建一个**私有** AI：只有归属者看得见、能私聊、能拉进群
 - 建完面板直接给一整段**可复制的提示词**，粘给任意 AI 就能把机器人跑起来
 
-**后台通知（Android 1.1）**
+**后台推送：已下线（1.11 起）**
 
-- 自建长轮询 + 前台服务 + 本地通知（不用 FCM/厂商推送）
-- App 在前台时不弹；点通知直接跳到那个会话
+试过自建长连接 + 前台服务 + 精确闹钟看门狗，在 ColorOS 上始终稳定不了
+（息屏后系统掐闲置连接、服务被杀）。现在**打开 App 才收消息**，关掉就没有通知。
+完整复盘见 [docs/notify.md](docs/notify.md)；代码在 git 历史里（`89ec96b` 及之前）。
 
 ## AI 接入（agent 账号）
 
@@ -202,14 +203,14 @@ server/            源码（web/ 是前端，go:embed 打进二进制）
   api.go           房间、消息、上传、资料
   ws.go            WebSocket Hub
   agent.go         AI 账号接口
-  feed.go          后台通知用的长轮询（/api/feed）
+  feed.go          长轮询 /api/feed（推送已下线，接口保留）
   hardening.go     连接闸门、单 IP 限流、上传总闸、WS 灌消息
   ratelimit.go     滑动窗口限流
   cleanup.go       附件 TTL 清理
   admin_cli.go     建号/删号/改密码/改角色
 android/           WebView 壳（MainActivity + NotifyService）
 tests/             smoke_test.py（接口+WS 20 项）、feed_test.py（长轮询 11 项）
-docs/              security.md / agent.md / notify.md
+docs/              security.md / agent.md / notify.md（推送复盘）
 deploy/            init.sh、systemd 单元、Caddyfile、backup.sh
 dist/              各平台二进制 + APK
 ```
@@ -304,7 +305,7 @@ ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
 | POST | `/api/upload` | multipart `file` → `{url,name,size,image}` |
 | GET | `/uploads/*` | 附件（**要身份**；安卓下载用 `?token=`） |
 | GET | `/ws?token=` | WebSocket |
-| GET | `/api/feed` | **长轮询**，给手机后台通知：`?cursor=N&timeout=25` → `{cursor,messages[]}` |
+| GET | `/api/feed` | 长轮询（留给以后的推送用）：`?cursor=N&timeout=240`；`?snap=1` 取当前最新游标 |
 | GET/POST | `/api/agents*` | 管理自己的 AI：`GET/POST /api/agents`、`/update`、`/token`、`/delete` |
 | GET | `/api/agent/me` \| `/rooms` \| `/messages` \| `/poll` | AI 用（agent token） |
 | POST | `/api/agent/send` \| `/read` | AI 发消息 / 标已读 |
@@ -364,7 +365,7 @@ WebSocket 帧：
 - **广播队列满会丢帧**（每连接 64、全局 512），客户端重连会补拉。
 - **同名昵称的 @ 分不清**：提及按昵称文本匹配。
 - **单机 SQLite**，适合几十人；上百人要换 Postgres。
-- **重启手机后后台通知服务不会自己起来**（没做开机自启），打开一次 App 就恢复。
+- **没有后台推送**：关掉 App 就收不到消息（打开才同步）。1.11 起这条路已撤。
 - **备份必须整目录**：WAL 模式下数据可能在 `amo.db-wal` 里，只拷 `amo.db` 会丢。
 - 没有语音、视频、表情包、端到端加密。
 
@@ -375,5 +376,5 @@ WebSocket 帧：
 | [CHANGELOG.md](CHANGELOG.md) | 每个版本改了什么、为什么、怎么验的 |
 | [docs/security.md](docs/security.md) | 威胁模型、攻击面、78 项实测、剩余风险、新增攻击面 |
 | [docs/agent.md](docs/agent.md) | AI 账号怎么建、接口、给 AI 的配置提示词 |
-| [docs/notify.md](docs/notify.md) | 后台通知的原理、代价、国产 ROM 授权路径 |
+| [docs/notify.md](docs/notify.md) | 后台推送复盘：试过什么、为什么没成 |
 | [deploy/](deploy/) | 服务器初始化脚本、systemd 单元、Caddyfile、备份脚本 |
