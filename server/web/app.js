@@ -294,6 +294,10 @@ function handleEvent(d) {
       refreshRooms();
       if (d.kind === 'dm' && d.peer_id) toast('新的私聊');
       break;
+    case 'members_changed':
+      refreshRooms();
+      if (S.sheetKind === 'members' && !$('#sheet').classList.contains('hidden')) $('#btnMembers').click();
+      break;
     case 'friends_changed':
       refreshFriends();
       refreshUsers();
@@ -364,6 +368,7 @@ async function refreshRooms() {
     const d = await api('/api/rooms');
     S.rooms = d.rooms || [];
     renderRooms();
+    updateChatHead();  // 群成员变了，头部"3 人 · 1 在线"也要跟着变
   } catch (e) { /* ignore */ }
 }
 
@@ -582,6 +587,14 @@ function makeQuote(m) {
 }
 
 function msgNode(m, prev, animate) {
+  // 系统消息：居中的小灰字，没有头像和气泡
+  if (m.kind === 'system' && !m.revoked) {
+    const n = el('div', 'sys-msg');
+    n.dataset.id = m.id || m.temp;
+    n.textContent = m.body;
+    if (animate) n.classList.add('animate');
+    return n;
+  }
   const mine = m.user === S.me.id;
   const wrap = el('div', 'msg' + (mine ? ' me' : '') + (m.revoked ? ' revoked' : ''));
   if (prev && prev.user === m.user && (m.ts - prev.ts) < 300) wrap.classList.add('same');
@@ -1022,6 +1035,10 @@ $('#btnMembers').onclick = async () => {
     members = S.users.filter((u) => u.id === S.me.id || (r.kind === 'dm' && u.id === r.peer_id));
   }
   if (!members.length) body.appendChild(el('div', 'empty', '没有成员信息'));
+  const inRoom = new Set(members.map((u) => u.id));
+  if (r.kind === 'group') {
+    body.appendChild(el('div', 'sheet-sec', `群成员（${members.length}）`));
+  }
   for (const u of members) {
     const row = el('div', 'pick');
     row.appendChild(makeAvatar(u, 'sm'));
@@ -1032,8 +1049,38 @@ $('#btnMembers').onclick = async () => {
     row.appendChild(el('div', 'online' + (S.online.has(u.id) ? ' on' : '')));
     body.appendChild(row);
   }
+
+  // 群聊：可以在聊天中途把人拉进来（普通用户只能拉好友，管理员不限）
+  if (r.kind === 'group') {
+    const cand = S.users.filter((u) => u.id !== S.me.id && !inRoom.has(u.id)
+      && (S.meAdmin || u.rel === 'friend'));
+    if (cand.length) {
+      body.appendChild(el('div', 'sheet-sec',
+        S.meAdmin ? '邀请进群（管理员可以拉任何人）' : '邀请进群（只能拉好友）'));
+      for (const u of cand) {
+        const row = pickRow(u, '@' + u.username);
+        row.appendChild(miniBtn('邀请', 'ok', () => inviteToGroup(r, u)));
+        body.appendChild(row);
+      }
+    } else if (!S.meAdmin) {
+      body.appendChild(el('div', 'empty-sm', '没有可邀请的人了——先加好友，或者对方已经在群里。'));
+    }
+  }
+
   openSheet(r.kind === 'dm' ? '聊天对象' : '群成员', body);
+  S.sheetKind = 'members';
 };
+
+async function inviteToGroup(r, u) {
+  try {
+    const d = await api('/api/rooms/members', { method: 'POST', body: { room_id: r.id, users: [u.id] } });
+    if (d && d.count) toast(`已把 ${u.nickname} 拉进群`);
+    else toast('对方已经在群里了');
+    await refreshRooms();
+    // 面板还开着就重画一次，列表立刻更新
+    if (S.sheetKind === 'members' && !$('#sheet').classList.contains('hidden')) $('#btnMembers').click();
+  } catch (e) { toast(e.message); }
+}
 
 $('#btnBack').onclick = () => {
   document.body.classList.remove('chat-open');

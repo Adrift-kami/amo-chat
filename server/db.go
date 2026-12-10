@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS members (
   room_id    INTEGER NOT NULL,
   user_id    INTEGER NOT NULL,
   last_read  INTEGER NOT NULL DEFAULT 0,
+  join_msg   INTEGER NOT NULL DEFAULT 0,  -- 进群那一刻房间的最大消息 id，之前的看不到
   PRIMARY KEY (room_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -205,6 +206,14 @@ func migrate() error {
 		log.Printf("migrate: users.role 已补上")
 	}
 
+	// members.join_msg：中途被拉进群的人，看不到进群之前的聊天记录
+	if !hasColumn("members", "join_msg") {
+		if _, err := db.Exec(`ALTER TABLE members ADD COLUMN join_msg INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("migrate members.join_msg: %w", err)
+		}
+		log.Printf("migrate: members.join_msg 已补上")
+	}
+
 	// 保证系统里至少有一个管理员：一个都没有就把最早注册的那个提上来
 	var admins int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE role='admin'`).Scan(&admins); err == nil && admins == 0 {
@@ -216,6 +225,26 @@ func migrate() error {
 		}
 	}
 	return nil
+}
+
+func hasColumn(table, col string) bool {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt any
+		if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) != nil {
+			return false
+		}
+		if name == col {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- 好友 ----
@@ -499,6 +528,25 @@ func inviteExists(code string) bool {
 
 // ---- 房间 ----
 
+// addRoomMembers 把一批人加进群（已在群里的自动跳过）。
+// 新成员的 join_msg 设为房间当前最大 id：进群前的聊天记录他们看不到。
+func addRoomMembers(roomID int64, ids []int64) ([]int64, error) {
+	var cur int64
+	_ = db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM messages WHERE room_id=?`, roomID).Scan(&cur)
+	added := []int64{}
+	for _, id := range ids {
+		res, err := db.Exec(`INSERT OR IGNORE INTO members(room_id,user_id,last_read,join_msg) VALUES(?,?,?,?)`,
+			roomID, id, cur, cur)
+		if err != nil {
+			return added, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			added = append(added, id)
+		}
+	}
+	return added, nil
+}
+
 func isMember(roomID, userID int64) bool {
 	var n int
 	_ = db.QueryRow(`SELECT COUNT(*) FROM members WHERE room_id=? AND user_id=?`, roomID, userID).Scan(&n)
@@ -525,6 +573,26 @@ func roomMembers(roomID int64) ([]User, error) {
 
 // roomMemberIDs 返回房间成员；查询失败必须把错误传出去，
 // 调用方不能把"查不到"当成"发给所有人"。
+type roomInfo struct {
+	ID    int64
+	Name  string
+	Kind  string
+	Owner int64
+}
+
+func roomByID(id int64) (*roomInfo, error) {
+	r := &roomInfo{}
+	err := db.QueryRow(`SELECT id,name,kind,owner FROM rooms WHERE id=?`, id).
+		Scan(&r.ID, &r.Name, &r.Kind, &r.Owner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
 func roomMemberIDs(roomID int64) ([]int64, error) {
 	rows, err := db.Query(`SELECT user_id FROM members WHERE room_id=?`, roomID)
 	if err != nil {
@@ -728,7 +796,7 @@ func searchMessages(userID int64, q string, roomID int64, limit int) ([]SearchHi
 		JOIN rooms r ON r.id=m.room_id
 		JOIN members mem ON mem.room_id=m.room_id AND mem.user_id=?
 		JOIN users u ON u.id=m.user_id
-		WHERE m.revoked=0 AND m.body LIKE ? ESCAPE '\'`
+		WHERE m.revoked=0 AND m.id > mem.join_msg AND m.body LIKE ? ESCAPE '\'`
 	args := []any{userID, "%" + likeEscape(q) + "%"}
 	if roomID > 0 {
 		sqlStr += ` AND m.room_id=?`
@@ -775,9 +843,24 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 	return out, rows.Err()
 }
 
-func latestMessages(roomID int64, before int64, limit int) ([]Message, error) {
+// joinMsg 返回这个人在这个房间"进群时"的消息 id（0 = 从最初就在，能看全部）
+func joinMsg(roomID, userID int64) int64 {
+	var id int64
+	_ = db.QueryRow(`SELECT join_msg FROM members WHERE room_id=? AND user_id=?`, roomID, userID).Scan(&id)
+	return id
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func latestMessages(roomID, userID int64, before int64, limit int) ([]Message, error) {
+	jm := joinMsg(roomID, userID)
 	if before <= 0 {
-		rows, err := db.Query(msgSelect+`WHERE m.room_id=? ORDER BY m.id DESC LIMIT ?`, roomID, limit)
+		rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? ORDER BY m.id DESC LIMIT ?`, roomID, jm, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -791,7 +874,7 @@ func latestMessages(roomID int64, before int64, limit int) ([]Message, error) {
 		}
 		return ms, nil
 	}
-	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id<? ORDER BY m.id DESC LIMIT ?`, roomID, before, limit)
+	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id<? AND m.id>? ORDER BY m.id DESC LIMIT ?`, roomID, before, jm, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -805,7 +888,8 @@ func latestMessages(roomID int64, before int64, limit int) ([]Message, error) {
 	return ms, nil
 }
 
-func messagesAfter(roomID int64, after int64) ([]Message, error) {
+func messagesAfter(roomID, userID int64, after int64) ([]Message, error) {
+	after = maxInt64(after, joinMsg(roomID, userID))
 	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? ORDER BY m.id ASC LIMIT 200`, roomID, after)
 	if err != nil {
 		return nil, err

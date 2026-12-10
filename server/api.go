@@ -231,6 +231,96 @@ func handleGroupRoom(w http.ResponseWriter, r *http.Request, u *User) {
 	writeJSON(w, 200, map[string]any{"room_id": rm.ID})
 }
 
+// 中途把人拉进群
+func handleAddMembers(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		RoomID int64   `json:"room_id"`
+		Users  []int64 `json:"users"`
+	}
+	if err := readJSON(r, &req); err != nil || req.RoomID <= 0 || len(req.Users) == 0 {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	rm, err := roomByID(req.RoomID)
+	if err != nil {
+		writeErr(w, 404, "群不存在")
+		return
+	}
+	if rm.Kind != "group" {
+		writeErr(w, 400, "只有群聊能加人")
+		return
+	}
+	if !isMember(rm.ID, u.ID) {
+		writeErr(w, 403, "你不在这个群里")
+		return
+	}
+	if len(req.Users) > 50 {
+		writeErr(w, 400, "一次最多拉 50 个人")
+		return
+	}
+
+	ids := []int64{}
+	names := []string{}
+	for _, id := range req.Users {
+		if id == u.ID || isMember(rm.ID, id) {
+			continue
+		}
+		peer, err := userByID(id)
+		if err != nil {
+			continue
+		}
+		// 普通用户只能拉好友，管理员不限
+		if !u.IsAdmin() && !areFriends(u.ID, peer.ID) {
+			writeErr(w, 403, "只能把好友拉进群："+peer.Nickname)
+			return
+		}
+		ids = append(ids, id)
+		names = append(names, peer.Nickname)
+	}
+	if len(ids) == 0 {
+		writeErr(w, 400, "没有可以加的人")
+		return
+	}
+	added, err := addRoomMembers(rm.ID, ids)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if len(added) == 0 {
+		writeErr(w, 400, "没有可以加的人")
+		return
+	}
+
+	// 群里留一条系统消息
+	body := u.Nickname + " 邀请 " + strings.Join(names, "、") + " 加入了群聊"
+	var sysMsg *Message
+	if m, err := insertMessage(rm.ID, u.ID, "system", body, 0); err == nil {
+		m.Nick = u.Nickname
+		m.Avatar = u.Avatar
+		sysMsg = m
+	}
+
+	// 新成员：把群推给他们
+	nb, _ := json.Marshal(map[string]any{"t": "room_new", "room_id": rm.ID, "name": rm.Name, "kind": "group"})
+	hub.pushTo(added, nb)
+
+	// 全群：广播系统消息 + 让人刷新成员列表
+	all, _ := roomMemberIDs(rm.ID)
+	if sysMsg != nil {
+		if b, e := json.Marshal(map[string]any{"t": "msg", "m": sysMsg}); e == nil {
+			hub.pushTo(all, b)
+		}
+	}
+	if b, e := json.Marshal(map[string]any{"t": "members_changed", "room": rm.ID}); e == nil {
+		hub.pushTo(all, b)
+	}
+	// 被拉的人自己也要收到 members_changed（他们刚进群，before 也收得到）
+	if b, e := json.Marshal(map[string]any{"t": "members_changed", "room": rm.ID}); e == nil {
+		hub.pushTo(added, b)
+	}
+	writeJSON(w, 200, map[string]any{"added": added, "count": len(added)})
+}
+
 // ---- 消息 ----
 
 func handleMessages(w http.ResponseWriter, r *http.Request, u *User) {
@@ -247,7 +337,7 @@ func handleMessages(w http.ResponseWriter, r *http.Request, u *User) {
 		limit = n
 	}
 	if after > 0 {
-		ms, err := messagesAfter(roomID, after)
+		ms, err := messagesAfter(roomID, u.ID, after)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -255,7 +345,7 @@ func handleMessages(w http.ResponseWriter, r *http.Request, u *User) {
 		writeJSON(w, 200, map[string]any{"messages": ms})
 		return
 	}
-	ms, err := latestMessages(roomID, before, limit)
+	ms, err := latestMessages(roomID, u.ID, before, limit)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

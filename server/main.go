@@ -86,6 +86,7 @@ func main() {
 	mux.HandleFunc("GET /api/rooms", auth(handleRooms))
 	mux.HandleFunc("POST /api/rooms/dm", auth(handleDMRoom))
 	mux.HandleFunc("POST /api/rooms/group", auth(handleGroupRoom))
+	mux.HandleFunc("POST /api/rooms/members", auth(handleAddMembers))
 	mux.HandleFunc("GET /api/messages", auth(handleMessages))
 	mux.HandleFunc("GET /api/search", auth(handleSearch))
 	mux.HandleFunc("POST /api/upload", auth(handleUpload))
