@@ -88,6 +88,8 @@ public class NotifyService extends Service {
             b.append("消息通道：").append(imp).append('\n');
         }
         b.append("后台服务：").append(alive ? "运行中" : "❌ 没在跑").append('\n');
+        String svcErr = ctx.getSharedPreferences("amo", Context.MODE_PRIVATE).getString("svcErr", "");
+        if (svcErr != null && !svcErr.isEmpty()) b.append("启动服务错误：").append(svcErr).append('\n');
         b.append("连接方式：").append(connMode).append('\n');
         b.append("接收线程：").append(loopAlive ? "活着" : "❌ 停了").append('\n');
         b.append("成功收发：").append(pollCount).append(" 次");
@@ -126,7 +128,8 @@ public class NotifyService extends Service {
                     && info.importance == android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND;
         } catch (Throwable ignored) {
         }
-        b.append("App 在前台：").append(visible ? "是（此时不弹通知）" : "否");
+        b.append("App 在前台：").append(visible ? "是（此时不弹通知）" : "否").append('\n');
+        b.append("— 最近日志 —\n").append(traceText(ctx));
         if (lastErr != null && !lastErr.isEmpty()) {
             b.append("\n最近错误：").append(lastErr);
         }
@@ -180,14 +183,23 @@ public class NotifyService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (running) return START_STICKY;
-        running = true;
-        alive = true;
-        startForegroundCompat();
-        NotifAlarm.schedule(this);          // 看门狗：每 15 分钟确认一次还活着
-        worker = new Thread(this::loop, "amo-notify");
-        worker.setDaemon(true);
-        worker.start();
-        Log.i(TAG, "服务启动");
+        try {
+            running = true;
+            alive = true;
+            trace("onStartCommand");
+            startForegroundCompat();
+            trace("startForeground 完成");
+            NotifAlarm.schedule(this);          // 看门狗：每 15 分钟确认一次还活着
+            trace("闹钟已排");
+            worker = new Thread(this::loop, "amo-notify");
+            worker.setDaemon(true);
+            worker.start();
+            trace("线程已启动");
+        } catch (Throwable t) {
+            // 这里一旦抛出去就是崩溃，什么都不留。改成记下来再退。
+            trace("onStartCommand 异常: " + t);
+            lastErr = "启动失败: " + t;
+        }
         return START_STICKY;
     }
 
@@ -224,6 +236,33 @@ public class NotifyService extends Service {
         } catch (Throwable t) {
             return false;
         }
+    }
+
+
+    // ---- 追踪日志（崩溃/卡死时唯一的证据）----
+    private static final int TRACE_MAX = 40;
+
+    private void trace(String line) {
+        try {
+            String ts = new java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                    .format(new java.util.Date());
+            String all = sp.getString("trace", "");
+            all = ts + " " + line + "\n" + all;
+            if (all.length() > 4000) all = all.substring(0, 4000);
+            sp.edit().putString("trace", all).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static String traceText(Context ctx) {
+        String t = ctx.getSharedPreferences("amo", Context.MODE_PRIVATE).getString("trace", "");
+        String[] lines = t.split("\n");
+        StringBuilder b = new StringBuilder();
+        int n = Math.min(lines.length, 12);
+        for (int i = 0; i < n; i++) {
+            if (lines[i] != null && !lines[i].isEmpty()) b.append(lines[i]).append('\n');
+        }
+        return b.toString();
     }
 
     // ---------------- 通知 ----------------
@@ -310,8 +349,10 @@ public class NotifyService extends Service {
 
     private void loop() {
         loopAlive = true;
+        trace("loop 开始");
         int wsFails = 0;
-        int coolRounds = 0;   // 已经连续走了几轮长轮询兜底
+        int coolRounds = 0;
+        int authFails = 0;   // 已经连续走了几轮长轮询兜底
         while (running) {
             String token = sp.getString("token", "");
             if (token == null || token.isEmpty()) {
@@ -320,6 +361,15 @@ public class NotifyService extends Service {
                 return;
             }
             try {
+                if (cursor < 0) {
+                    // 启动信标：服务端日志里出现 stage=start 就说明服务真的跑起来了
+                    trace("启动信标");
+                    JSONObject o = get("/api/feed?cursor=0&timeout=0&v=" + BuildConfig.VERSION_CODE
+                            + "&stage=start", token, 20000);
+                    cursor = o.optLong("cursor", 0);
+                    sp.edit().putLong("cursor", cursor).apply();
+                    trace("信标返回 cursor=" + cursor);
+                }
                 if (wsFails >= 3 && coolRounds < 5) {
                     // WS 反复连不上：先在长轮询上待 5 轮（每轮 240 秒 ≈ 20 分钟）再回去试，
                     // 否则会在"WS 秒失败 → 长轮询 → WS 秒失败"之间疯狂打转。
@@ -336,10 +386,17 @@ public class NotifyService extends Service {
                 String msg = String.valueOf(e.getMessage());
                 lastErr = msg.length() > 160 ? msg.substring(0, 160) : msg;
                 wsFails++;
+                trace("连接失败: " + msg);
                 if (msg.contains("401") || msg.contains("403")) {
-                    Log.i(TAG, "token 失效（" + msg + "），停服务");
-                    stopSelf();
-                    return;
+                    // 只在"真的 HTTP 请求"被拒时才认定 token 失效（WS 握手失败可能有别的解释）
+                    authFails++;
+                    if (authFails >= 4) {
+                        trace("连续 4 次 401，停服务");
+                        stopSelf();
+                        return;
+                    }
+                } else {
+                    authFails = 0;
                 }
                 Log.w(TAG, "连接失败（" + backoff + "ms 后重试，wsFails=" + wsFails + "）：" + msg);
                 try {
@@ -360,7 +417,9 @@ public class NotifyService extends Service {
                 + "/ws?token=" + URLEncoder.encode(token, "UTF-8")
                 + "&v=" + BuildConfig.VERSION_CODE;
         WsClient c = new WsClient(wsUrl);
+        trace("WS 握手…");
         c.connect(20000);
+        trace("WS 已连上");
         // 握手的 20 秒超时是给 connect 用的；连接建立后要改成"空闲这么久才发心跳"，
         // 否则每 20 秒就超时一次 → 每 20 秒一个 ping，比长轮询还费电。
         c.setTimeout(WS_IDLE_MS);

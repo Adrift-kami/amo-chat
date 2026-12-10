@@ -259,12 +259,19 @@ public class MainActivity extends Activity {
     /** 拉起后台收消息服务（前台服务，不拉起来系统很快就会把进程冻住） */
     private void startNotifyService() {
         String tok = sp.getString("token", "");
-        if (tok == null || tok.isEmpty()) return;
+        if (tok == null || tok.isEmpty()) {
+            sp.edit().putString("svcErr", "没有 token，没启动").apply();
+            return;
+        }
         try {
             Intent i = new Intent(this, NotifyService.class);
-            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
-        } catch (Exception e) {
+            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+            else startService(i);
+            sp.edit().putString("svcErr", "").apply();
+        } catch (Throwable e) {
+            // 启动失败一定要留痕：Android 12+ 后台启动前台服务会被拒
             Log.w("amo", "启动通知服务失败: " + e);
+            sp.edit().putString("svcErr", "启动失败: " + e).apply();
         }
     }
 
