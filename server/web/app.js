@@ -261,6 +261,11 @@ function enter(d) {
   // 从 localStorage 恢复登录时，cookie 可能早过期了 —— 附件和图片都要靠 cookie，
   // 这里用当前 token 重新种一次（失败也不影响使用，只是图片可能不显示）
   api('/api/session/cookie', { method: 'POST' }).catch(() => {});
+  // 把 token 交给 Android 外壳 → 它用常驻前台服务长轮询 /api/feed 发系统通知。
+  // 浏览器里没有 Android 对象，这段自然跳过。
+  if (window.Android && window.Android.setLogin) {
+    try { window.Android.setLogin(S.token); } catch (e) {}
+  }
   S.rooms = d.rooms || [];
   S.users = d.users || [];
   $('#myName').textContent = S.me.nickname;
@@ -567,6 +572,15 @@ function updateChatHead() {
     else setChatSub('群聊');
   }
 }
+
+// 点通知进来时，外壳会调这个（带 room id）
+window.amoOpenRoom = function (id) {
+  const rid = Number(id);
+  if (!rid || !S.me) return false;
+  if (!S.rooms.some((r) => r.id === rid)) { refreshRooms(); return false; }
+  openRoom(rid);
+  return true;
+};
 
 async function openRoom(id) {
   S.cur = id;
@@ -2191,6 +2205,9 @@ $('#mmLogout').onclick = async () => {
   if (!window.confirm('退出登录？下次要重新输账号密码')) return;
   try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
   localStorage.removeItem('amo_token');
+  if (window.Android && window.Android.setLogout) {
+    try { window.Android.setLogout(); } catch (e) {}
+  }
   S.token = '';
   if (S.ws) { S.ws.onclose = null; S.ws.close(); }
   location.reload();

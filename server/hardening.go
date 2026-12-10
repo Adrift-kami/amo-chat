@@ -265,6 +265,10 @@ type pollGuard struct {
 // agentPolls 长轮询并发闸门
 var agentPolls = &pollGuard{maxGlob: 200, maxPer: 4}
 
+// 后台通知服务的长轮询：一台设备一条，正常不会超过。
+// 给得比 agent 松一点（手机可能在后台重连几次），但仍有上限防止被刷。
+var feedPolls = &pollGuard{maxGlob: 300, maxPer: 3}
+
 func (p *pollGuard) enter(userID int64) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()

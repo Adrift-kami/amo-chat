@@ -44,6 +44,7 @@ public class MainActivity extends Activity {
     private boolean pendingImageOnly = true;   // 这次文件选择器是"只收图片"那档吗
     private final java.util.Map<Long, String> pendingDl = new java.util.HashMap<>();  // 下载 id -> 文件地址
     private android.content.BroadcastReceiver dlReceiver;
+    private String pendingRoom = null;   // 点通知进来时要打开的会话 id
 
     @Override
     protected void onCreate(Bundle state) {
@@ -81,6 +82,9 @@ public class MainActivity extends Activity {
         } else {
             registerReceiver(dlReceiver, dlFilter);
         }
+
+        pendingRoom = safeRoom(getIntent());
+        askNotifPermission();
 
         // 服务器地址编译时就写死了（android/server.properties），APP 里不提供修改入口
         web.loadUrl(BuildConfig.SERVER_URL);
@@ -170,6 +174,12 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageFinished(WebView v, String url) {
+                // 点通知进来：页面一加载好就跳过去（网页可能还没登录完，会重试几次）
+                if (pendingRoom != null) v.postDelayed(() -> tryOpenPendingRoom(0), 600);
+            }
+
+            @Override
             public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail detail) {
                 // 渲染进程被系统回收：拆掉重建，别留一片白/黑
                 String url = v.getUrl();
@@ -190,6 +200,54 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
+    }
+
+    /** Android 13+ 通知要运行时授权，不然通知会被静默丢掉 */
+    private void askNotifPermission() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return;
+        if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                == android.content.pm.PackageManager.PERMISSION_GRANTED) return;
+        requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 11);
+    }
+
+    /**
+     * Intent 里的 room 会拼进 evaluateJavascript，而 Activity 是 exported 的
+     * —— 别的 App 也能发 Intent 过来。所以只认纯数字，别的一律丢掉。
+     */
+    private static String safeRoom(Intent it) {
+        if (it == null) return null;
+        String r = it.getStringExtra("room");
+        if (r == null) return null;
+        r = r.trim();
+        if (!r.matches("\\d{1,12}")) return null;
+        return r;
+    }
+
+    /** 点通知进来：调网页的 amoOpenRoom，没成功就过一会儿重试（可能还没登录完） */
+    private void tryOpenPendingRoom(final int attempt) {
+        if (pendingRoom == null || web == null) return;
+        final String room = pendingRoom;
+        web.evaluateJavascript("(window.amoOpenRoom?window.amoOpenRoom(" + room + "):false)", value -> {
+            if (value != null && value.contains("true")) {
+                pendingRoom = null;
+            } else if (attempt < 5 && pendingRoom != null) {
+                web.postDelayed(() -> tryOpenPendingRoom(attempt + 1), 1500);
+            } else {
+                pendingRoom = null;
+            }
+        });
+    }
+
+    /** 拉起后台收消息服务（前台服务，不拉起来系统很快就会把进程冻住） */
+    private void startNotifyService() {
+        String tok = sp.getString("token", "");
+        if (tok == null || tok.isEmpty()) return;
+        try {
+            Intent i = new Intent(this, NotifyService.class);
+            if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+        } catch (Exception e) {
+            Log.w("amo", "启动通知服务失败: " + e);
+        }
     }
 
     /** 调网页里的函数 */
@@ -285,6 +343,30 @@ public class MainActivity extends Activity {
             });
         }
 
+        /** 网页登录成功后调：存 token + 拉起后台收消息 */
+        @JavascriptInterface
+        public void setLogin(final String token) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (token == null || token.isEmpty()) return;
+                    sp.edit().putString("token", token).apply();
+                    askNotifPermission();
+                    startNotifyService();
+                }
+            });
+        }
+
+        /** 网页退出登录时调：清掉 token 并停掉服务，别拿旧 token 一直轮询 */
+        @JavascriptInterface
+        public void setLogout() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    sp.edit().remove("token").remove("cursor").apply();
+                    try { stopService(new Intent(MainActivity.this, NotifyService.class)); } catch (Exception ignored) {}
+                }
+            });
+        }
+
         @JavascriptInterface
         public void reload() {
             runOnUiThread(new Runnable() {
@@ -338,8 +420,21 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String room = safeRoom(intent);
+        if (room != null) {
+            pendingRoom = room;
+            tryOpenPendingRoom(0);
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
+        NotifyService.inForeground = true;   // App 在前台：网页自己会显示，不用弹通知
+        startNotifyService();                // 从最近任务回来时确保服务还在
         if (web == null) return;
         web.onResume();
         web.resumeTimers();
@@ -350,6 +445,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        NotifyService.inForeground = false;
         if (web != null) {
             web.onPause();
             web.pauseTimers();

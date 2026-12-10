@@ -6,6 +6,50 @@
 
 ---
 
+## 0.32 - 2026-12-10
+
+### 后台通知（Android 1.1）
+
+目标：手机锁屏/App 在后台时，来消息能弹通知。
+
+**为什么不用标准推送**：FCM 国内连不上、国产 ROM 没 GMS；Web Push 只有浏览器支持，
+而我们的 App 是 WebView 壳（WebView 不支持 Push API）；厂商推送每家都要开发者账号 + 审核。
+所以走**自建长轮询 + 本地通知**，不依赖任何第三方。
+
+```
+别人发消息 → 服务器入库
+              ↑ GET /api/feed?cursor=N&timeout=25（挂 25 秒，有消息立刻返回）
+        手机里的 NotifyService（前台服务）→ 系统通知 → 点开跳到那个会话
+```
+
+**服务端**（`server/feed.go`）：
+- 新增 `GET /api/feed?cursor=&timeout=25`，复用 `agentFeed()`（本来就是按 userID 查的），
+  返回我所有会话里游标之后的消息，字段和 `/api/agent/poll` 一致
+- 独立并发闸门 `feedPolls`（3/人、300 全局），不跟 agent 的抢
+
+**Android**（`NotifyService.java` + MainActivity/Mainifest 改动）：
+- 前台服务常驻（`IMPORTANCE_LOW`，静音可折叠），长轮询 + 指数退避 3s→60s
+- 游标存 SharedPreferences，进程被杀重连不重播历史；首次用 `timeout=0` 取快照
+- **App 在前台时不弹通知**（网页自己显示），只推进游标 —— 切回前台不会炸出一堆
+- `mine=true` 不通知；401/403 直接停服务（token 失效）
+- 点通知 → `MainActivity` 带 `room` extra → `window.amoOpenRoom(id)`，没登录完会重试 5 次
+- 前端配合：`enter()` 调 `Android.setLogin(token)`，退出登录调 `Android.setLogout()`
+
+**安全**：`MainActivity` 是 exported 的，别的 App 也能发 Intent，而 `room` 会被拼进
+`evaluateJavascript` —— 所以加了 `safeRoom()` 只认纯数字，别的一律丢弃。
+
+**验证**：
+- `tests/feed_test.py` 11/11（未授权 401、timeout=0 取游标、空轮询挂住、有消息立刻返回、
+  游标不重复、mine 标记）
+- **线上长轮询穿透 Caddy 实测**：空轮询挂满 10.2 秒不被掐；别人发消息后 2.7 秒返回
+- APK 用 aapt 核对：versionName=1.1、POST_NOTIFICATIONS/FOREGROUND_SERVICE(_DATA_SYNC)、
+  `NotifyService` + `foregroundServiceType=dataSync`、dex 里 `/api/feed`、无旧局域网地址
+
+**没测到的**：通知真的弹出来这件事只能在真机上验（当时没设备连 adb）。
+ColorOS 需要放行"允许后台运行/自启动"，否则锁屏久了会被杀 —— 见 `docs/notify.md`。
+
+---
+
 ## 0.31 - 2026-12-10
 
 ### 修 bug：管理员给非好友发消息，对方"收不到"
