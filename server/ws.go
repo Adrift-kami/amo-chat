@@ -27,7 +27,15 @@ var upgrader = websocket.Upgrader{
 		if err != nil {
 			return false
 		}
-		return strings.EqualFold(u.Host, r.Host)
+		if !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+		// 连协议也要对上：https 页面不该被 http://同域 的 Origin 冒充
+		want := "http"
+		if isHTTPS(r) {
+			want = "https"
+		}
+		return strings.EqualFold(u.Scheme, want)
 	},
 }
 
