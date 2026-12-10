@@ -36,6 +36,11 @@ func handleUsers(w http.ResponseWriter, r *http.Request, u *User) {
 		if x.ID == u.ID {
 			continue
 		}
+		// AI 不进"其他人"列表：我自己的在 /api/agents 里单独一块，
+		// 别人的私有 AI 我根本看不到（默认就是私有的）
+		if x.IsAgent() {
+			continue
+		}
 		it := item{User: x, Rel: rel[x.ID], CanChat: canDM(u, &x), IsAdmin: x.IsAdmin()}
 		out = append(out, it)
 	}
@@ -166,6 +171,11 @@ func handleDMRoom(w http.ResponseWriter, r *http.Request, u *User) {
 	peer, err := userByID(req.UserID)
 	if err != nil {
 		writeErr(w, 404, "用户不存在")
+		return
+	}
+	// AI 不能主动找人：只有人来找它，它在房间里回话
+	if u.IsAgent() {
+		writeErr(w, 403, "AI 不能主动发起私聊")
 		return
 	}
 	key := dmRoomKey(u.ID, peer.ID)

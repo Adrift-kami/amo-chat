@@ -26,9 +26,12 @@ CREATE TABLE IF NOT EXISTS users (
   nickname   TEXT NOT NULL,
   pwd        TEXT NOT NULL,
   avatar     TEXT NOT NULL DEFAULT '',
-  role        TEXT NOT NULL DEFAULT 'user',
-  agent_token TEXT NOT NULL DEFAULT '',
-  created_at  INTEGER NOT NULL
+  role         TEXT NOT NULL DEFAULT 'user',
+  agent_token  TEXT NOT NULL DEFAULT '',
+  agent_owner  INTEGER NOT NULL DEFAULT 0,   -- agent 属于谁：默认只有归属者能看到和使用
+  agent_public INTEGER NOT NULL DEFAULT 0,   -- 0 私有（默认）/ 1 对所有人开放
+  deleted      INTEGER NOT NULL DEFAULT 0,   -- 软删除
+  created_at   INTEGER NOT NULL
 );
 -- 好友关系：a_id < b_id 保证一对人只有一行，避免正反两条重复
 CREATE TABLE IF NOT EXISTS friends (
@@ -91,7 +94,10 @@ type User struct {
 	Avatar   string `json:"avatar"`
 	Role     string `json:"role,omitempty"` // admin | user | agent（空 = user）
 
-	AgentToken string `json:"-"` // 只有 role=agent 才有，用于 HTTP 接口，别发给前端
+	AgentToken  string `json:"-"`                      // 只有 role=agent 才有，用于 HTTP 接口，别发给前端
+	AgentOwner  int64  `json:"agent_owner,omitempty"`  // agent 的归属者：只有他能看到/使用
+	AgentPublic int    `json:"agent_public,omitempty"` // 0=只有归属者可用（默认），1=公开
+	Deleted     int    `json:"-"`                      // 软删除：从所有列表消失，保留历史消息
 }
 
 func (u *User) IsAdmin() bool { return u != nil && u.Role == "admin" }
@@ -208,6 +214,31 @@ func migrate() error {
 			return fmt.Errorf("migrate users.role: %w", err)
 		}
 		log.Printf("migrate: users.role 已补上")
+	}
+
+	// users.agent_owner / agent_public / deleted
+	for _, col := range []struct{ name, ddl string }{
+		{"agent_owner", `ALTER TABLE users ADD COLUMN agent_owner INTEGER NOT NULL DEFAULT 0`},
+		{"agent_public", `ALTER TABLE users ADD COLUMN agent_public INTEGER NOT NULL DEFAULT 0`},
+		{"deleted", `ALTER TABLE users ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if !hasColumn("users", col.name) {
+			if _, err := db.Exec(col.ddl); err != nil {
+				return fmt.Errorf("migrate users.%s: %w", col.name, err)
+			}
+			log.Printf("migrate: users.%s 已补上", col.name)
+		}
+	}
+
+	// 老数据修复：早期建的 agent 没有归属者（agent_owner=0），谁都看不见。
+	// 统一归给最早的管理员，让它至少在管理者那里能出现、能改、能删。
+	if res, err := db.Exec(`UPDATE users
+		SET agent_owner = (SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1)
+		WHERE role='agent' AND agent_owner=0 AND deleted=0
+		  AND EXISTS(SELECT 1 FROM users WHERE role='admin')`); err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			log.Printf("migrate: %d 个无主的 agent 归给了最早的管理员", n)
+		}
 	}
 
 	// users.agent_token：给 agent 用户走 HTTP 接口用
@@ -402,16 +433,22 @@ func listFriendRequests(me int64) ([]User, error) {
 }
 
 // canContact 是"能不能主动找这个人"的统一规则：
-//   - 管理员：随便找谁
-//   - agent：随便找谁（AI 要能主动回话）
-//   - 对方是 agent：谁都可以直接找（不然用不起来）
+//   - agent 自己不能主动找人（只能在已经进去的房间里说话）
+//   - 管理员：随便找谁（包括别人的 AI）
+//   - 对方是 agent：只有归属者能找它；除非它被设成 public
 //   - 其他情况：必须是好友
 func canContact(me *User, peer *User) bool {
 	if me == nil || peer == nil {
 		return false
 	}
-	if me.IsAdmin() || me.IsAgent() || peer.IsAgent() {
+	if me.IsAgent() {
+		return false
+	}
+	if me.IsAdmin() {
 		return true
+	}
+	if peer.IsAgent() {
+		return peer.AgentOwner == me.ID || peer.AgentPublic == 1
 	}
 	return areFriends(me.ID, peer.ID)
 }
@@ -426,19 +463,20 @@ func userByAgentToken(tok string) (*User, error) {
 		return nil, errNotFound
 	}
 	u := &User{}
-	err := db.QueryRow(`SELECT id,username,nickname,avatar,role,agent_token FROM users
-		WHERE agent_token=? AND role='agent'`, tok).
-		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role, &u.AgentToken)
+	err := db.QueryRow(`SELECT id,username,nickname,avatar,role,agent_token,agent_owner,agent_public
+		FROM users WHERE agent_token=? AND role='agent' AND deleted=0`, tok).
+		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role, &u.AgentToken,
+			&u.AgentOwner, &u.AgentPublic)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNotFound
 	}
 	return u, err
 }
 
-// createAgent 建一个 agent 账号，返回 token（接口用）
-func createAgent(nickname string) (*User, string, error) {
+// createAgent 建一个 agent 账号，返回 token（接口用）。owner 为归属者，只有他能看到和使用。
+func createAgent(owner int64, nickname string) (*User, string, error) {
 	var n int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM users WHERE role='agent'`).Scan(&n)
+	_ = db.QueryRow(`SELECT COUNT(*) FROM users WHERE role='agent' AND deleted=0`).Scan(&n)
 	username := ""
 	for i := 1; i <= 200; i++ {
 		cand := "ai" + itoa(int64(n+i))
@@ -452,17 +490,72 @@ func createAgent(nickname string) (*User, string, error) {
 	}
 	tok := randomToken()
 	// 密码留空：agent 不能用账号密码登录网页，只能用 token 调接口
-	res, err := db.Exec(`INSERT INTO users(username,nickname,pwd,avatar,role,agent_token,created_at)
-		VALUES(?,?,?,'','agent',?,?)`, username, nickname, "", tok, now())
+	res, err := db.Exec(`INSERT INTO users(username,nickname,pwd,avatar,role,agent_token,agent_owner,agent_public,created_at)
+		VALUES(?,?,?,'','agent',?,?,0,?)`, username, nickname, "", tok, owner, now())
 	if err != nil {
 		return nil, "", err
 	}
 	id, _ := res.LastInsertId()
-	return &User{ID: id, Username: username, Nickname: nickname, Role: "agent", AgentToken: tok}, tok, nil
+	return &User{ID: id, Username: username, Nickname: nickname, Role: "agent",
+		AgentToken: tok, AgentOwner: owner}, tok, nil
+}
+
+// myAgents 我建的 AI（软删除的不算）
+func myAgents(owner int64) ([]User, error) {
+	rows, err := db.Query(`SELECT id,username,nickname,avatar,role,agent_token,agent_owner,agent_public,created_at
+		FROM users WHERE role='agent' AND deleted=0 AND agent_owner=? ORDER BY id`, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []User{}
+	for rows.Next() {
+		var u User
+		var created int64
+		if err := rows.Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role,
+			&u.AgentToken, &u.AgentOwner, &u.AgentPublic, &created); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// ownsAgent 校验这个 agent 是不是我建的
+func ownsAgent(me, agentID int64) (*User, error) {
+	ag, err := userByID(agentID)
+	if err != nil || !ag.IsAgent() || ag.AgentOwner != me || ag.Deleted != 0 {
+		return nil, errNotFound
+	}
+	return ag, nil
+}
+
+func renameAgent(me, agentID int64, nickname string) error {
+	if _, err := ownsAgent(me, agentID); err != nil {
+		return err
+	}
+	_, err := db.Exec(`UPDATE users SET nickname=? WHERE id=?`, nickname, agentID)
+	return err
+}
+
+// deleteAgent 软删除：从所有列表消失、token 失效、退出所有房间，但历史消息保留
+func deleteAgent(me, agentID int64) error {
+	if _, err := ownsAgent(me, agentID); err != nil {
+		return err
+	}
+	if _, err := db.Exec(`UPDATE users SET deleted=1, agent_token='' WHERE id=?`, agentID); err != nil {
+		return err
+	}
+	_, _ = db.Exec(`DELETE FROM members WHERE user_id=?`, agentID)
+	_, _ = db.Exec(`DELETE FROM friends WHERE a_id=? OR b_id=?`, agentID, agentID)
+	return nil
 }
 
 // regenerateAgentToken 换一个 token（旧 token 立刻失效）
-func regenerateAgentToken(userID int64) (string, error) {
+func regenerateAgentToken(me, userID int64) (string, error) {
+	if _, err := ownsAgent(me, userID); err != nil {
+		return "", err
+	}
 	tok := randomToken()
 	res, err := db.Exec(`UPDATE users SET agent_token=? WHERE id=? AND role='agent'`, tok, userID)
 	if err != nil {
@@ -582,8 +675,10 @@ func createUser(username, nickname, pwdHash string) (*User, error) {
 
 func userByID(id int64) (*User, error) {
 	u := &User{}
-	err := db.QueryRow(`SELECT id,username,nickname,avatar,role FROM users WHERE id=?`, id).
-		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role)
+	err := db.QueryRow(`SELECT id,username,nickname,avatar,role,agent_owner,agent_public,deleted
+		FROM users WHERE id=?`, id).
+		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role,
+			&u.AgentOwner, &u.AgentPublic, &u.Deleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNotFound
 	}
@@ -602,7 +697,8 @@ func userAuthByName(username string) (*User, string, error) {
 }
 
 func allUsers() ([]User, error) {
-	rows, err := db.Query(`SELECT id,username,nickname,avatar,role FROM users ORDER BY id`)
+	rows, err := db.Query(`SELECT id,username,nickname,avatar,role,agent_owner,agent_public
+		FROM users WHERE deleted=0 ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -610,7 +706,8 @@ func allUsers() ([]User, error) {
 	out := []User{}
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role,
+			&u.AgentOwner, &u.AgentPublic); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
@@ -696,7 +793,7 @@ func isMember(roomID, userID int64) bool {
 
 func roomMembers(roomID int64) ([]User, error) {
 	rows, err := db.Query(`SELECT u.id,u.username,u.nickname,u.avatar,u.role FROM members m
-		JOIN users u ON u.id=m.user_id WHERE m.room_id=? ORDER BY u.id`, roomID)
+		JOIN users u ON u.id=m.user_id WHERE m.room_id=? AND u.deleted=0 ORDER BY u.id`, roomID)
 	if err != nil {
 		return nil, err
 	}

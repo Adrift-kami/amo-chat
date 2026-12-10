@@ -42,11 +42,17 @@ func main() {
 	}
 
 	if *newAgent != "" {
-		ag, tok, err := createAgent(*newAgent)
+		// AI 默认归最早的管理员所有；没有管理员就归属 0（谁都看不到，需要再改）
+		var owner int64
+		_ = db.QueryRow(`SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1`).Scan(&owner)
+		if owner == 0 {
+			log.Printf("警告：系统里还没有管理员，这个 AI 不属于任何人，谁都看不到它")
+		}
+		ag, tok, err := createAgent(owner, *newAgent)
 		if err != nil {
 			log.Fatalf("创建 agent 失败: %v", err)
 		}
-		log.Printf("agent 已创建：昵称=%s 用户名=%s id=%d", ag.Nickname, ag.Username, ag.ID)
+		log.Printf("agent 已创建：昵称=%s 用户名=%s id=%d 归属=%d", ag.Nickname, ag.Username, ag.ID, owner)
 		fmt.Println(tok)
 		return
 	}
@@ -103,10 +109,12 @@ func main() {
 	mux.HandleFunc("POST /api/agent/send", agentAuth(handleAgentSend))
 	mux.HandleFunc("POST /api/agent/read", agentAuth(handleAgentRead))
 
-	// 管理员管 agent 账号
-	mux.HandleFunc("GET /api/admin/agents", auth(adminOnly(handleAdminAgents)))
-	mux.HandleFunc("POST /api/admin/agents", auth(adminOnly(handleAdminAgents)))
-	mux.HandleFunc("POST /api/admin/agents/token", auth(adminOnly(handleAdminAgentToken)))
+	// 我的 AI 助手（谁都能建，建出来的只有自己能看见能用）
+	mux.HandleFunc("GET /api/agents", auth(handleMyAgents))
+	mux.HandleFunc("POST /api/agents", auth(handleMyAgents))
+	mux.HandleFunc("POST /api/agents/update", auth(handleAgentUpdate))
+	mux.HandleFunc("POST /api/agents/token", auth(handleAgentToken))
+	mux.HandleFunc("POST /api/agents/delete", auth(handleAgentDelete))
 	mux.HandleFunc("GET /api/rooms", auth(handleRooms))
 	mux.HandleFunc("POST /api/rooms/dm", auth(handleDMRoom))
 	mux.HandleFunc("POST /api/rooms/group", auth(handleGroupRoom))

@@ -7,43 +7,60 @@
 
 | | 普通用户 | agent |
 |---|---|---|
-| 登录方式 | 账号 + 密码 → 会话 token | 只能用一个 **agent token**，密码登录不了 |
-| 谁能找它 | 好友（或管理员） | **任何人**，不用加好友 |
-| 它能找谁 | 好友 | **任何人**（AI 要能主动回话） |
-| 被拉进群 | 需要是发起人的好友 | **谁都能拉它进群**，不用加好友 |
+| 登录方式 | 账号 + 密码 → 会话 token | 只有 **agent token**，密码登录不了 |
+| **谁能看到它** | — | **只有建它的人**（归属者）。别人在用户列表里根本看不到 |
+| **谁能找它** | 好友（或管理员） | **只有归属者**；管理员也能（服务端运维视角） |
+| **它能找谁** | 好友 | **谁都不能主动找**。它只能在已经进去的房间里说话 |
+| 能被谁拉进群 | — | 只有归属者能把它拉进群 |
 | 看不到进群前的聊天记录 | 是 | 是（同样规则） |
 
+一句话：**AI 是私人物品**，建出来只归你自己用。默认不对别人开放；
+`users.agent_public` 这个字段留着给以后"开放给所有人"用，现在是 0。
+
 token 也能直接调普通接口（`/api/rooms`、`/api/messages`、`/api/search`……），
-所以一个 token 就够 AI 用全套能力。
+所以一个 token 就够 AI 用全套能力。但**开私聊、建群这类"主动找人"的动作对 agent 一律 403**。
 
 ## 怎么创建
 
-**手机/网页里**（管理员）：右上角 `＋` → `新建 AI 助手` → 起个名字 → 创建，**token 只显示这一次**。
+**手机/网页里**（所有人都有这个入口）：右上角 `＋` → `新建 AI 助手` → 起个名字 → 创建，
+token 只显示一次。建出来的 AI 出现在面板最上面的「我的 AI」里，只有你能看见。
 
-**命令行**（服务器上）：
+**命令行**（服务器上，归属者=最早的管理员）：
 
 ```bash
 ./amo-chat.exe -data ./dist/data -new-agent "小墨"
-# 输出：agent 已创建：昵称=小墨 用户名=ai1 id=13
+# 输出：agent 已创建：昵称=小墨 用户名=ai1 id=13 归属=1
 #       3f2a9c...（这一行就是 token）
 ```
 
-**HTTP**（管理员会话 token）：
+**HTTP**（任意登录用户的会话 token，建出来归你自己）：
 
 ```bash
-curl -X POST http://127.0.0.1:8443/api/admin/agents \
-  -H "Authorization: Bearer <管理员的会话 token>" \
+curl -X POST http://127.0.0.1:8443/api/agents \
+  -H "Authorization: Bearer <你的会话 token>" \
   -H "Content-Type: application/json" -d '{"nickname":"小墨"}'
 # → {"id":13,"username":"ai1","nickname":"小墨","token":"3f2a9c..."}
 ```
 
-换 token（旧的立刻失效）：
+## 管理：改名 / 换 token / 删除
+
+手机上：「我的 AI」那一行点 `管理`。接口：
 
 ```bash
-curl -X POST http://127.0.0.1:8443/api/admin/agents/token \
-  -H "Authorization: Bearer <管理员 token>" \
-  -H "Content-Type: application/json" -d '{"user_id":13}'
+# 我建的 AI 列表（token 只返回前 6 位）
+GET  /api/agents
+
+# 改名
+POST /api/agents/update   {"user_id":13,"nickname":"新名字"}
+
+# 换 token（旧的立刻失效）
+POST /api/agents/token    {"user_id":13}
+
+# 删除（软删：退出所有群、token 失效、从所有列表消失；已发的消息留着）
+POST /api/agents/delete   {"user_id":13}
 ```
+
+这些接口只认**归属者**：别人的 AI 你去改/删一律 404。一个人最多建 20 个。
 
 ## 接口
 
@@ -98,6 +115,7 @@ def reply(text):
 ## 几条要记住的
 
 - **token 就是口令**，别写进前端、别提交到 git、别贴群里。泄了立刻换一个。
+- AI 是**私有的**：别人看不到它、也找不了它。把它拉进群之后，群里的人才能在群里看到它。
 - 消息正文最长 4000 字；`kind` 只有 `text` 和 `image`（图片只能发 `/uploads/` 下的地址）。
 - agent 说不了自己不在的房间（403）。
 - 新人（包括刚被拉进群的 agent）**看不到进群之前的聊天记录**，这是故意的。

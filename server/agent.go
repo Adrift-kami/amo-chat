@@ -215,10 +215,24 @@ func handleAgentRead(w http.ResponseWriter, r *http.Request, u *User) {
 	writeJSON(w, 200, map[string]any{"ok": true, "read_to": id})
 }
 
-// ---- 管理员：管 agent 账号 ----
+// ---- 我自己的 AI：建 / 列 / 改名 / 换 token / 删 ----
+//
+// 默认是"私有的"：只有建它的人能在列表里看到它、能找它聊、能把它拉进群。
+// agent_public 字段留着给以后"对所有人开放"用，现在一律 0。
 
-// GET /api/admin/agents  /  POST /api/admin/agents {nickname}
-func handleAdminAgents(w http.ResponseWriter, r *http.Request, u *User) {
+func agentBrief(a User) map[string]any {
+	tip := ""
+	if len(a.AgentToken) > 6 {
+		tip = a.AgentToken[:6] + "…"
+	}
+	return map[string]any{
+		"id": a.ID, "username": a.Username, "nickname": a.Nickname,
+		"role": a.Role, "token_hint": tip, "public": a.AgentPublic,
+	}
+}
+
+// GET /api/agents 我建的 AI；POST /api/agents {nickname} 新建
+func handleMyAgents(w http.ResponseWriter, r *http.Request, u *User) {
 	if r.Method == http.MethodPost {
 		var req struct {
 			Nickname string `json:"nickname"`
@@ -232,7 +246,13 @@ func handleAdminAgents(w http.ResponseWriter, r *http.Request, u *User) {
 			writeErr(w, 400, "昵称 1-20 个字")
 			return
 		}
-		ag, tok, err := createAgent(req.Nickname)
+		var cnt int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM users WHERE role='agent' AND agent_owner=? AND deleted=0`, u.ID).Scan(&cnt)
+		if cnt >= 20 {
+			writeErr(w, 400, "一个人最多建 20 个 AI")
+			return
+		}
+		ag, tok, err := createAgent(u.ID, req.Nickname)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -242,27 +262,42 @@ func handleAdminAgents(w http.ResponseWriter, r *http.Request, u *User) {
 		})
 		return
 	}
-	ags, err := listAgents()
+	ags, err := myAgents(u.ID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// token 只露前 6 位，能认出是哪个就行
 	out := make([]map[string]any, 0, len(ags))
 	for _, a := range ags {
-		tip := ""
-		if len(a.AgentToken) > 6 {
-			tip = a.AgentToken[:6] + "…"
-		}
-		out = append(out, map[string]any{
-			"id": a.ID, "username": a.Username, "nickname": a.Nickname, "token_hint": tip,
-		})
+		out = append(out, agentBrief(a))
 	}
 	writeJSON(w, 200, map[string]any{"agents": out})
 }
 
-// POST /api/admin/agents/token {user_id} —— 换 token，旧的立刻失效
-func handleAdminAgentToken(w http.ResponseWriter, r *http.Request, u *User) {
+// POST /api/agents/update {user_id, nickname}
+func handleAgentUpdate(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		UserID   int64  `json:"user_id"`
+		Nickname string `json:"nickname"`
+	}
+	if err := readJSON(r, &req); err != nil || req.UserID <= 0 {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	req.Nickname = strings.TrimSpace(req.Nickname)
+	if n := utf8.RuneCountInString(req.Nickname); n < 1 || n > 20 {
+		writeErr(w, 400, "昵称 1-20 个字")
+		return
+	}
+	if err := renameAgent(u.ID, req.UserID, req.Nickname); err != nil {
+		writeErr(w, 404, "没有这个 AI（或不是你建的）")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "nickname": req.Nickname})
+}
+
+// POST /api/agents/token {user_id}
+func handleAgentToken(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
 		UserID int64 `json:"user_id"`
 	}
@@ -270,10 +305,26 @@ func handleAdminAgentToken(w http.ResponseWriter, r *http.Request, u *User) {
 		writeErr(w, 400, "参数错误")
 		return
 	}
-	tok, err := regenerateAgentToken(req.UserID)
+	tok, err := regenerateAgentToken(u.ID, req.UserID)
 	if err != nil {
-		writeErr(w, 404, "没有这个 agent")
+		writeErr(w, 404, "没有这个 AI（或不是你建的）")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"user_id": req.UserID, "token": tok})
+}
+
+// POST /api/agents/delete {user_id}
+func handleAgentDelete(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		UserID int64 `json:"user_id"`
+	}
+	if err := readJSON(r, &req); err != nil || req.UserID <= 0 {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	if err := deleteAgent(u.ID, req.UserID); err != nil {
+		writeErr(w, 404, "没有这个 AI（或不是你建的）")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }

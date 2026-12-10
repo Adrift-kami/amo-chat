@@ -26,6 +26,7 @@ const S = {
   autoScroll: false, // 正在由代码自己滚动：这段期间的 scroll 事件不算"用户翻走了"
   replyTo: 0,        // 正在引用的消息 id
   editing: 0,        // 正在编辑的消息 id
+  agents: [],        // 我自己建的 AI（只有我能看到）
   friends: [],       // 我的好友
   requests: [],      // 别人申请加我的
   meAdmin: false,    // 我是不是管理员
@@ -220,18 +221,8 @@ async function afterLogin(d) {
   }
 })();
 
-/* 把当前账号角色告诉安卓外壳：普通用户不允许改服务器地址 */
-function tellShellRole() {
-  try {
-    if (window.Android && window.Android.setRole && S.me) {
-      window.Android.setRole(S.me.role || 'user');
-    }
-  } catch (e) { /* 网页版没有外壳，忽略 */ }
-}
-
 function enter(d) {
   S.me = d.user;
-  tellShellRole();
   S.rooms = d.rooms || [];
   S.users = d.users || [];
   $('#myName').textContent = S.me.nickname;
@@ -242,6 +233,7 @@ function enter(d) {
   showApp();
   refreshUsers();
   refreshFriends();
+  refreshAgents();
   renderRooms();
   connectWS();
 }
@@ -283,7 +275,6 @@ function handleEvent(d) {
   switch (d.t) {
     case 'hello': {
       S.me = d.user;
-      tellShellRole();
       S.rooms = d.rooms || [];
       S.online = new Set(d.online || []);
       renderRooms();
@@ -867,6 +858,14 @@ async function refreshFriends() {
   } catch (e) { /* 静默：好友列表拉不到不该影响聊天 */ }
 }
 
+async function refreshAgents() {
+  try {
+    const d = await api('/api/agents');
+    S.agents = d.agents || [];
+    if (S.sheetKind === 'new' && !$('#sheet').classList.contains('hidden')) openNewSheet();
+  } catch (e) { /* 忽略 */ }
+}
+
 async function refreshUsers() {
   try {
     const d = await api('/api/users');
@@ -962,6 +961,17 @@ function openNewSheet() {
     body.appendChild(row);
   }
 
+  // 2.5) 我自己建的 AI：只有我能看到、能找
+  if (S.agents.length) {
+    body.appendChild(el('div', 'sheet-sec', `我的 AI（只有你能看见，${S.agents.length}）`));
+    for (const ag of S.agents) {
+      const row = pickRow(ag, '@' + ag.username);
+      row.appendChild(miniBtn('管理', '', () => openAgentDetail(ag)));
+      row.onclick = () => startDM(ag);
+      body.appendChild(row);
+    }
+  }
+
   // 3) 其他人
   // rel==='in' 的人已经在上面"好友请求"里了，这里不再重复出现
   const rest = S.users.filter((u) => u.id !== S.me.id && u.rel !== 'friend' && u.rel !== 'in');
@@ -1001,11 +1011,9 @@ function openNewSheet() {
   const g = el('button', 'ghost', '建立一个群聊');
   g.onclick = openGroupSheet;
   actions.appendChild(g);
-  if (S.meAdmin) {
-    const ai = el('button', 'ghost', '新建 AI 助手');
-    ai.onclick = openNewAgentSheet;
-    actions.appendChild(ai);
-  }
+  const ai = el('button', 'ghost', '新建 AI 助手');
+  ai.onclick = openNewAgentSheet;
+  actions.appendChild(ai);
   body.appendChild(actions);
   openSheet('发起聊天', body);
 }
@@ -1015,7 +1023,8 @@ function openNewAgentSheet() {
   S.sheetKind = 'agent';
   const body = el('div');
   body.appendChild(el('div', 'empty-sm',
-    '创建一个 AI 账号。它和普通账号一样在列表里，谁都能直接找它聊、也能被拉进群；但密码登录不了，只能用 token 调 /api/agent/* 接口。'));
+    '建一个只属于你的 AI 助手：只有你能在列表里看到它、能找它聊、能把它拉进群，别人看不到。'
+    + '它没有密码，只能用 token 调 /api/agent/* 接口。'));
 
   const field = el('div', 'field');
   field.appendChild(el('div', '', '昵称'));
@@ -1032,7 +1041,7 @@ function openNewAgentSheet() {
     if (!nick) return toast('先起个名字');
     ok.disabled = true;
     try {
-      const d = await api('/api/admin/agents', { method: 'POST', body: { nickname: nick } });
+      const d = await api('/api/agents', { method: 'POST', body: { nickname: nick } });
       const done = el('div');
       done.appendChild(el('div', 'sheet-sec', '创建成功'));
       done.appendChild(el('div', 'empty-sm', `昵称 ${d.nickname} · 用户名 @${d.username}`));
@@ -1048,19 +1057,94 @@ function openNewAgentSheet() {
         catch (e) { toast('复制失败，手动选中吧'); }
       };
       const back = el('button', 'ghost', '完成');
-      back.onclick = () => { refreshUsers(); refreshFriends(); openNewSheet(); };
+      back.onclick = () => { refreshAgents(); refreshUsers(); refreshFriends(); openNewSheet(); };
       row.appendChild(cp); row.appendChild(back);
       done.appendChild(row);
       $('#sheetBody').innerHTML = '';
       $('#sheetBody').appendChild(done);
       $('#sheetTitle').textContent = '新建 AI 助手';
-      await refreshUsers();
+      await refreshAgents();
     } catch (e) { toast(e.message); ok.disabled = false; }
   };
   actions.appendChild(ok);
   body.appendChild(actions);
   openSheet('新建 AI 助手', body);
   setTimeout(() => inp.focus(), 60);
+}
+
+/* 管理单个 AI：改名、换 token、删除 */
+function openAgentDetail(ag) {
+  S.sheetKind = 'agent-detail';
+  const body = el('div');
+  body.appendChild(el('div', 'empty-sm',
+    '只有你能看到和使用它。把它接到模型上：用下面的 token 调 /api/agent/* 接口（见 docs/agent.md）。'));
+
+  const f = el('div', 'field');
+  f.appendChild(el('div', '', '昵称'));
+  const inp = document.createElement('input');
+  inp.value = ag.nickname;
+  inp.maxLength = 20;
+  f.appendChild(inp);
+  body.appendChild(f);
+
+  body.appendChild(el('div', 'sheet-sec', 'TOKEN'));
+  const tokBox = el('div', 'token-box', ag.token_hint ? ag.token_hint + '（完整 token 只在创建或换的时候显示一次）' : '（还没有 token）');
+  body.appendChild(tokBox);
+
+  const r1 = el('div', 'sheet-actions');
+  const save = el('button', 'ghost', '保存昵称');
+  save.onclick = async () => {
+    const nick = inp.value.trim();
+    if (!nick) return toast('昵称不能为空');
+    try {
+      await api('/api/agents/update', { method: 'POST', body: { user_id: ag.id, nickname: nick } });
+      toast('改好了');
+      await refreshAgents();
+      await refreshRooms();
+      await refreshUsers();
+      openAgentDetail(Object.assign({}, ag, { nickname: nick }));
+    } catch (e) { toast(e.message); }
+  };
+  const rot = el('button', 'ghost', '换 token');
+  rot.onclick = async () => {
+    rot.disabled = true;
+    try {
+      const d = await api('/api/agents/token', { method: 'POST', body: { user_id: ag.id } });
+      tokBox.textContent = d.token;
+      tokBox.classList.add('fresh');
+      toast('新 token 已生效，旧的立刻失效');
+      await refreshAgents();
+    } catch (e) { toast(e.message); }
+    rot.disabled = false;
+  };
+  r1.appendChild(save); r1.appendChild(rot);
+  body.appendChild(r1);
+
+  const r2 = el('div', 'sheet-actions');
+  const del = el('button', 'ghost danger', '删除这个 AI');
+  let armed = false;
+  del.onclick = async () => {
+    if (!armed) {
+      armed = true;
+      del.textContent = '真的要删？再点一次';
+      del.classList.add('armed');
+      return;
+    }
+    del.disabled = true;
+    try {
+      await api('/api/agents/delete', { method: 'POST', body: { user_id: ag.id } });
+      toast('已删除');
+      await refreshAgents();
+      await refreshRooms();
+      await refreshUsers();
+      openNewSheet();
+    } catch (e) { toast(e.message); del.disabled = false; }
+  };
+  r2.appendChild(del);
+  body.appendChild(r2);
+  body.appendChild(el('div', 'empty-sm', '删除后它会退出所有群、token 立刻失效；已经发过的消息会留在原处。'));
+
+  openSheet('管理 AI：' + ag.nickname, body);
 }
 
 function openGroupSheet() {
@@ -1074,7 +1158,8 @@ function openGroupSheet() {
 
   const chosen = new Set();
   // 普通用户只能拉好友进群（服务端也会拦），管理员不限
-  const others = S.users.filter((u) => u.id !== S.me.id && (u.can_chat || u.role === 'agent'));
+  const others = [...S.users, ...S.agents].filter((u) => u.id !== S.me.id
+    && (u.can_chat || (u.role === 'agent' && u.agent_owner === S.me.id)));
   for (const u of others) {
     const row = el('div', 'pick');
     const ck = el('div', 'check');
@@ -1136,8 +1221,8 @@ $('#btnMembers').onclick = async () => {
 
   // 群聊：可以在聊天中途把人拉进来（普通用户只能拉好友，管理员不限）
   if (r.kind === 'group') {
-    const cand = S.users.filter((u) => u.id !== S.me.id && !inRoom.has(u.id)
-      && (u.can_chat || u.role === 'agent'));
+    const cand = [...S.users, ...S.agents].filter((u) => u.id !== S.me.id && !inRoom.has(u.id)
+      && (u.can_chat || (u.role === 'agent' && (u.agent_owner === S.me.id))));
     if (cand.length) {
       body.appendChild(el('div', 'sheet-sec',
         S.meAdmin ? '邀请进群（管理员可以拉任何人）' : '邀请进群（只能拉好友）'));

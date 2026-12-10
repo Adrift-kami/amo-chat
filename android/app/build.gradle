@@ -1,5 +1,13 @@
 plugins { id 'com.android.application' }
 
+// 服务器地址硬编码进 APK：改地址就改 android/server.properties，然后重新编译
+def serverProps = new Properties()
+def serverPropsFile = rootProject.file("server.properties")
+if (serverPropsFile.exists()) {
+    serverPropsFile.withInputStream { serverProps.load(it) }
+}
+def serverUrl = serverProps.getProperty("serverUrl", "http://10.193.61.171:8443")
+
 android {
     namespace 'com.amo.chat'
     compileSdk 34
@@ -10,6 +18,11 @@ android {
         targetSdk 34
         versionCode 1
         versionName "1.0"
+        buildConfigField "String", "SERVER_URL", "\"${serverUrl}\""
+    }
+
+    buildFeatures {
+        buildConfig true   // 要用 BuildConfig.SERVER_URL 装服务器地址
     }
 
     buildTypes {

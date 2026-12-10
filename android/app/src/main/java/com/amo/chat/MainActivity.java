@@ -17,7 +17,6 @@ import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Toast;
 
 /**
  * 墨聊 Android 外壳：就是一个 WebView 指向自己的服务器。
@@ -26,8 +25,9 @@ import android.widget.Toast;
  * 1. 必须把 onResume/onPause/onDestroy 转发给 WebView。少这几行，ColorOS 把 App 冻结再恢复后
  *    画面层不会重绘，表现为"整屏黑但网页其实活着"。
  * 2. 返回键要自己处理：网页是 SPA，没有浏览历史，交给系统默认会直接退出 App。
- *    规则：会话内→回列表；列表页→退到后台；长按(>900ms)→清掉服务器地址回设置页（仅管理员）。
- *    普通用户的角色由网页通过 window.Android.setRole() 写进来，存在 sp 里；不是 admin 就改不了地址。
+ *    规则：会话内→回列表；列表页→退到后台（连按两次）。
+ * 4. 服务器地址编译时就写死在 android/server.properties 里，APP 内没有修改入口。
+ *    要换地址：改 server.properties -> 重新编译 APK -> 重装。
  * 3. 长按要用"松手时算时长"，不能靠 KeyEvent.getRepeatCount()（不是所有输入源都给重复事件）。
  */
 public class MainActivity extends Activity {
@@ -49,12 +49,8 @@ public class MainActivity extends Activity {
         initWebView();
         setContentView(web);
 
-        String url = sp.getString("server", "");
-        if (url.isEmpty()) {
-            web.loadUrl("file:///android_asset/setup.html");
-        } else {
-            web.loadUrl(url);
-        }
+        // 服务器地址编译时就写死了（android/server.properties），APP 里不提供修改入口
+        web.loadUrl(BuildConfig.SERVER_URL);
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -119,10 +115,10 @@ public class MainActivity extends Activity {
                 web = new WebView(MainActivity.this);
                 initWebView();
                 setContentView(web);
-                if (url != null && !url.startsWith("file:///android_asset/setup")) {
+                if (url != null && !url.startsWith("file:///android_asset/")) {
                     web.loadUrl(url);
                 } else {
-                    web.loadUrl("file:///android_asset/setup.html");
+                    web.loadUrl(BuildConfig.SERVER_URL);
                 }
                 return true;
             }
@@ -131,35 +127,6 @@ public class MainActivity extends Activity {
 
     /** 网页里的 JavaScript 通过 window.Android.xxx 调这里 */
     private class Bridge {
-        @JavascriptInterface
-        public String server() {
-            return sp.getString("server", "");
-        }
-
-        @JavascriptInterface
-        public void saveServer(final String url) {
-            final String u = url == null ? "" : url.trim();
-            if (u.isEmpty()) return;
-            runOnUiThread(new Runnable() {
-                @Override public void run() {
-                    sp.edit().putString("server", u).apply();
-                    if (web != null) web.loadUrl(u);
-                }
-            });
-        }
-
-        /** 网页登录后把当前账号角色告诉外壳；普通用户不允许改服务器地址 */
-        @JavascriptInterface
-        public void setRole(final String role) {
-            final String r = role == null ? "" : role.trim();
-            if (!r.isEmpty()) sp.edit().putString("role", r).apply();
-        }
-
-        @JavascriptInterface
-        public String role() {
-            return sp.getString("role", "");
-        }
-
         @JavascriptInterface
         public void reload() {
             runOnUiThread(new Runnable() {
@@ -183,17 +150,6 @@ public class MainActivity extends Activity {
         backDownAt = 0;
         if (web == null) return true;
 
-        if (held > 900) {
-            // 只有管理员能看到/使用这个入口；普通用户连提示都不给解释入口在哪
-            String role = sp.getString("role", "");
-            if (!role.isEmpty() && !"admin".equals(role)) {
-                Toast.makeText(this, "服务器地址由管理员设置", Toast.LENGTH_SHORT).show();
-                return true;
-            }
-            sp.edit().remove("server").apply();
-            web.loadUrl("file:///android_asset/setup.html");
-            return true;
-        }
         if (web.canGoBack()) {
             web.goBack();
             return true;

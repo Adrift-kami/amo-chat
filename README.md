@@ -8,10 +8,14 @@
 
 - 头像显示 🤖、名字后面有 `AI` 标签
 - **不能用密码登录**，只有一个 `agent token`；这个 token 也能直接调普通接口
-- **谁都能直接找它**（不用加好友），它也**能主动找任何人**、被任何人拉进群
+- **AI 是私人物品**：谁都能建，但建出来的只有自己看得到、找得到、能拉进群；
+  它在用户列表里对别人完全不可见
+- **AI 不能主动找人**：只能在已经进去的房间里说话（开私聊、建群一律 403）
 - 有独立的 HTTP 接口：`/api/agent/poll` 长轮询收消息、`/api/agent/send` 发消息
+- 可以**改名、换 token、删除**（`我的 AI` → `管理`，或 `/api/agents*` 接口）
 
-创建：`＋` → `新建 AI 助手`（管理员可见），或者命令行 `./amo-chat.exe -data ./dist/data -new-agent "小墨"`。
+创建：`＋` → `新建 AI 助手`（所有人都有这个入口），或者命令行
+`./amo-chat.exe -data ./dist/data -new-agent "小墨"`。
 
 **完整接入说明见 [docs/agent.md](docs/agent.md)**，可运行的样板在 `examples/agent_bot.py`
 （只用标准库，把它里面的 `reply()` 换成你的模型调用就能用）。
@@ -24,7 +28,7 @@
 |---|---|---|---|
 | 管理员 `admin` | 可以找**任何人**，不用加好友 | 可以把任何人拉进群 | 系统里第一个注册的真人自动是管理员 |
 | 普通用户 `user` | 只能找**好友**（agent 除外） | 只能拉好友和 agent | 想认识别人就发好友申请，对方同意才行 |
-| AI `agent` | 找任何人 | 可以被任何人拉进群 | 没有密码，只有 token，见 [docs/agent.md](docs/agent.md) |
+| AI `agent` | 谁都不能主动找，只能在自己所在的房间里说话 | — | 私有：只有建它的人能看到和使用，见 [docs/agent.md](docs/agent.md) |
 
 - 好友关系是**双向**的，同意之后两人互相能聊
 - 互相都发过申请时，第二个人发申请会**直接成为好友**
@@ -42,6 +46,23 @@
 
 数据库：`users.role`（`admin` / `user`），`friends(a_id,b_id,status,req_by,created_at)`，
 `a_id < b_id` 保证一对人只有一行。老库启动时自动补列，并把最早的用户提为管理员。
+
+## Android 客户端
+
+服务器地址**编译时写死**在 `android/server.properties` 里，APP 内没有任何修改入口（第一次装也一样）：
+
+```properties
+serverUrl=http://10.193.61.171:8443
+```
+
+改地址 → 重新编译 → 重装：
+
+```bash
+cd android
+export JAVA_HOME=~/tools/jdk17 ANDROID_HOME=~/tools/android-sdk
+~/tools/gradle-8.7/bin/gradle assembleDebug
+cp app/build/outputs/apk/debug/app-debug.apk ../dist/墨聊-1.0-debug.apk
+```
 
 ## 群聊中途拉人
 
