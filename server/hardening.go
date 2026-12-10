@@ -245,6 +245,9 @@ func (p *msgPace) allow() bool {
 	return true
 }
 
+// profileLimiter 改昵称/头像的频率上限
+var profileLimiter = newWindowLimiter()
+
 // userMsgLimiter 按用户算的发消息上限（跨连接，重连不清零）
 var userMsgLimiter = newWindowLimiter()
 

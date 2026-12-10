@@ -1852,6 +1852,142 @@ function closeMeMenu() {
   return true;
 }
 
+/* ---------------- 设置：昵称 / 头像 ---------------- */
+
+// 把图片缩到 max 边长以内再上传：头像显示最大 72px，没必要传原图。
+// 顺带把「上传 5MB 图片当 40px 头像用」这种浪费挡在客户端。
+function shrinkImage(file, max) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const scale = Math.min(1, max / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext('2d');
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, w, h);
+      c.toBlob((b) => (b ? resolve(b) : reject(new Error('图片处理失败'))), 'image/png');
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('这张图打不开')); };
+    img.src = url;
+  });
+}
+
+function openSettings() {
+  closeMeMenu();
+  const body = el('div');
+  let avatar = S.me.avatar || '';
+
+  // --- 头像 ---
+  const head = el('div', 'set-head');
+  let av = makeAvatar({ ...S.me, avatar }, 'xl');
+  head.appendChild(av);
+  const pick = el('div', 'set-pick');
+  const btnPick = el('button', 'ghost', '换一张');
+  pick.appendChild(btnPick);
+  pick.appendChild(el('div', 'set-hint', '会先缩到 256px 再上传，省流量'));
+  if (avatar) {
+    const btnClear = el('button', 'ghost', '用回首字母');
+    btnClear.onclick = () => {
+      avatar = '';
+      const nv = makeAvatar({ ...S.me, avatar: '' }, 'xl');
+      av.replaceWith(nv);
+      av = nv;
+    };
+    pick.appendChild(btnClear);
+  }
+  head.appendChild(pick);
+  body.appendChild(head);
+
+  const fileIn = document.createElement('input');
+  fileIn.type = 'file';
+  fileIn.accept = 'image/*';
+  fileIn.className = 'hidden';
+  body.appendChild(fileIn);
+  btnPick.onclick = () => fileIn.click();
+  fileIn.onchange = async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    if (f.size > 10 * 1024 * 1024) { toast('图片太大了（10MB 以内）'); return; }
+    try {
+      toast('处理中…');
+      const blob = await shrinkImage(f, 256);
+      const fd = new FormData();
+      fd.append('file', new File([blob], 'avatar.png', { type: 'image/png' }));
+      const d = await api('/api/upload', { method: 'POST', body: fd });
+      if (!d.image) { toast('这不是图片'); return; }
+      avatar = d.url;
+      const nv = makeAvatar({ ...S.me, avatar }, 'xl');
+      av.replaceWith(nv);
+      av = nv;
+      toast('已选好，记得点保存');
+    } catch (err) {
+      toast(err.message || '上传失败');
+    }
+  };
+
+  // --- 昵称 ---
+  const nf = el('div', 'field');
+  nf.appendChild(el('div', '', '昵称'));
+  const nickInp = document.createElement('input');
+  nickInp.value = S.me.nickname || '';
+  nickInp.maxLength = 20;
+  nickInp.placeholder = '别人看到的名字';
+  nf.appendChild(nickInp);
+  body.appendChild(nf);
+
+  // --- 账号（只读）---
+  const acct = el('div', 'set-account');
+  acct.appendChild(el('span', '', '账号'));
+  acct.appendChild(el('span', 'val', '@' + (S.me.username || '')));
+  body.appendChild(acct);
+  body.appendChild(el('div', 'set-note',
+    '账号是登录用的，不能改；昵称只是显示名，随时可以换。'));
+
+  // --- 保存 ---
+  const actions = el('div', 'sheet-actions');
+  const save = el('button', 'ghost ok', '保存');
+  save.onclick = async () => {
+    const nick = nickInp.value.trim();
+    if (!nick) { toast('昵称不能为空'); return; }
+    save.disabled = true;
+    try {
+      const d = await api('/api/profile', { method: 'POST', body: { nickname: nick, avatar } });
+      S.me = d.user;
+      $('#myName').textContent = S.me.nickname;
+      const cur = document.getElementById('myAvatar');
+      if (cur) {
+        const nv = makeAvatar(S.me);
+        nv.id = 'myAvatar';
+        cur.replaceWith(nv);
+      }
+      closeSheet();
+      toast('已保存');
+      // 侧边栏会话名/成员头像跟着更新
+      refreshUsers();
+      refreshFriends();
+      refreshRooms();
+    } catch (err) {
+      toast(err.message || '保存失败');
+    } finally {
+      save.disabled = false;
+    }
+  };
+  actions.appendChild(save);
+  body.appendChild(actions);
+
+  openSheet('设置', body);
+  setTimeout(() => nickInp.focus(), 120);
+}
+
+$('#mmSettings').onclick = openSettings;
+
 $('#meBtn').onclick = openMeMenu;
 $('#meScrim').onclick = closeMeMenu;
 

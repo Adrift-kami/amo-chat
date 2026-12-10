@@ -7,10 +7,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
@@ -370,7 +373,50 @@ func handleMe(w http.ResponseWriter, r *http.Request, u *User) {
 	writeJSON(w, 200, map[string]any{"user": u, "rooms": rooms, "users": users})
 }
 
+// avatarPathRe 合法的头像地址：必须是本站 /uploads/ 下、按月份分目录、
+// 文件名是服务端生成的「时间戳_随机hex.扩展名」。
+//
+// 只查 strings.HasPrefix("/uploads/") 是不够的：
+//
+//	/uploads/../../data/amo.db     这种前缀对、路径穿到别处
+//	/uploads/202612/x.html         前缀对、但根本不是图片
+//
+// 所以这里按上传端点实际生成的文件名格式做白名单匹配。
+var avatarPathRe = regexp.MustCompile(`^/uploads/\d{6}/\d+_[0-9a-f]+\.(jpg|jpeg|png|gif|webp)$`)
+
+// 昵称里不允许的字符：控制字符（含换行/制表）、以及会被用来伪装的零宽/双向覆盖字符。
+// 主要不是为了防 XSS（前端全部 textContent 渲染），而是防止昵称里塞换行把界面撑坏、
+// 或者用 U+202E 这类字符在列表里伪装成别人的名字。
+func cleanNickname(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	for _, r := range s {
+		if r == '\n' || r == '\r' || r == '\t' {
+			continue // 换行直接丢掉，而不是拒绝——手滑粘贴也常见
+		}
+		if unicode.IsControl(r) || r == '\u200b' || r == '\u200c' || r == '\u200d' ||
+			r == '\u202a' || r == '\u202b' || r == '\u202c' || r == '\u202d' || r == '\u202e' ||
+			r == '\u2066' || r == '\u2067' || r == '\u2068' || r == '\u2069' || r == '\ufeff' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return "", false
+	}
+	if utf8.RuneCountInString(out) > 20 {
+		out = string([]rune(out)[:20])
+	}
+	return out, true
+}
+
 func handleProfile(w http.ResponseWriter, r *http.Request, u *User) {
+	// 改资料不是高频操作，限一下，别让人拿它刷库
+	if !profileLimiter.allow("u:"+itoa(u.ID), 12, time.Minute) {
+		writeErr(w, 429, "改得太频繁了，歇一会儿")
+		return
+	}
 	var req struct {
 		Nickname string `json:"nickname"`
 		Avatar   string `json:"avatar"`
@@ -379,21 +425,29 @@ func handleProfile(w http.ResponseWriter, r *http.Request, u *User) {
 		writeErr(w, 400, "格式错误")
 		return
 	}
-	req.Nickname = strings.TrimSpace(req.Nickname)
-	if n := utf8.RuneCountInString(req.Nickname); n < 1 || n > 20 {
-		writeErr(w, 400, "昵称 1-20 个字")
+	nick, ok := cleanNickname(req.Nickname)
+	if !ok {
+		writeErr(w, 400, "昵称不能为空")
 		return
 	}
-	// 头像只允许空或站内上传的图片：否则可以塞外部地址（别人客户端会去加载，泄露 IP）
-	req.Avatar = strings.TrimSpace(req.Avatar)
-	if req.Avatar != "" && !strings.HasPrefix(req.Avatar, "/uploads/") {
-		writeErr(w, 400, "头像只能用自己上传的图片")
+	// 头像只允许空（恢复成首字母）或站内上传的图片
+	avatar := strings.TrimSpace(req.Avatar)
+	if avatar != "" {
+		if !avatarPathRe.MatchString(avatar) {
+			writeErr(w, 400, "头像必须是自己上传的图片")
+			return
+		}
+		// 再确认这个文件真的在磁盘上，别让人把任意路径写进资料里
+		rel := strings.TrimPrefix(avatar, "/uploads/")
+		if fi, err := os.Stat(filepath.Join(*dataDir, "uploads", filepath.FromSlash(rel))); err != nil || fi.IsDir() {
+			writeErr(w, 400, "这张图已经不在了（附件保留 7 天），请重新上传")
+			return
+		}
+	}
+	if _, err := db.Exec(`UPDATE users SET nickname=?, avatar=? WHERE id=?`, nick, avatar, u.ID); err != nil {
+		writeErr(w, 500, "保存失败")
 		return
 	}
-	if _, err := db.Exec(`UPDATE users SET nickname=?, avatar=? WHERE id=?`, req.Nickname, req.Avatar, u.ID); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	u.Nickname, u.Avatar = req.Nickname, req.Avatar
+	u.Nickname, u.Avatar = nick, avatar
 	writeJSON(w, 200, map[string]any{"user": u})
 }
