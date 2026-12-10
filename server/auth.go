@@ -42,11 +42,21 @@ func readJSON(r *http.Request, v any) error {
 
 type attemptStore struct {
 	mu    sync.Mutex
-	count map[string]int
+	count map[string]attemptRec
 	block map[string]int64
 }
 
-var attempts = &attemptStore{count: map[string]int{}, block: map[string]int64{}}
+type attemptRec struct {
+	n    int
+	last int64
+}
+
+var attempts = &attemptStore{count: map[string]attemptRec{}, block: map[string]int64{}}
+
+// attemptMaxKeys 试错表最多记多少个 key。
+// 这张表原来是"无上限 + 不清理"：key 是 IP|username，攻击者每换一个 username
+// 就多一条永久记录，配上 1MB 的请求体，一条 for 循环就能把内存打到 OOM。
+const attemptMaxKeys = 20000
 
 func (a *attemptStore) blocked(key string) bool {
 	a.mu.Lock()
@@ -64,14 +74,56 @@ func (a *attemptStore) blocked(key string) bool {
 }
 
 func (a *attemptStore) fail(key string) {
+	now := time.Now().Unix()
+	a.mu.Lock()
+	// 新 key 且表已满：先清过期项，还满就丢弃这次记录。
+	// 宁可在被刷时不记新 key（少一层锁定保护），也不让 map 无限长。
+	if _, exists := a.count[key]; !exists && len(a.count)+len(a.block) >= attemptMaxKeys {
+		a.mu.Unlock()
+		a.sweep(600)
+		a.mu.Lock()
+		if _, ok := a.count[key]; !ok && len(a.count)+len(a.block) >= attemptMaxKeys {
+			a.mu.Unlock()
+			return
+		}
+	}
+	rec := a.count[key]
+	rec.n++
+	rec.last = now
+	if rec.n >= 5 {
+		a.block[key] = now + 300
+		rec.n = 0
+	}
+	a.count[key] = rec
+	a.mu.Unlock()
+}
+
+// sweep 清掉久未更新的计数和已过期的封禁
+func (a *attemptStore) sweep(maxAgeSec int64) {
+	cut := time.Now().Unix() - maxAgeSec
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.count[key]++
-	if a.count[key] >= 5 {
-		a.block[key] = time.Now().Unix() + 300
-		a.count[key] = 0
+	for k, v := range a.count {
+		if v.last <= cut {
+			delete(a.count, k)
+		}
+	}
+	for k, until := range a.block {
+		if until <= cut {
+			delete(a.block, k)
+		}
 	}
 }
+
+func (a *attemptStore) startSweeper() {
+	go func() {
+		for range time.Tick(time.Minute) {
+			a.sweep(3600)
+		}
+	}()
+}
+
+func init() { attempts.startSweeper() }
 
 func (a *attemptStore) success(key string) {
 	a.mu.Lock()
@@ -128,6 +180,11 @@ type registerReq struct {
 }
 
 func handleRegister(w http.ResponseWriter, r *http.Request) {
+	// 未登录入口的粗闸门，跟登录共用一份 IP 预算
+	if !anonLimiter.allow(rateKey(r), 60, time.Minute) {
+		writeErr(w, 429, "请求太频繁，过一会儿再试")
+		return
+	}
 	// 自用软件不开放注册：账号由管理员开（-new-user 或管理接口）
 	if !*openReg {
 		writeErr(w, 403, "本站不开放注册，账号由管理员分配")
@@ -247,12 +304,24 @@ type loginReq struct {
 }
 
 func handleLogin(w http.ResponseWriter, r *http.Request) {
+	// 未登录接口的第一道闸：按 IP 粗限流。
+	// apiLimiter 挂在鉴权中间件之后，登录/注册这种"还没有身份"的入口根本不受它管。
+	if !anonLimiter.allow(rateKey(r), 60, time.Minute) {
+		writeErr(w, 429, "请求太频繁，过一会儿再试")
+		return
+	}
 	var req loginReq
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, 400, "格式错误")
 		return
 	}
 	req.Username = strings.TrimSpace(req.Username)
+	// 用户名本来只可能是 3-20 位。超长一律按错处理，而且必须排在拼 key 之前 ——
+	// 试错表的 key 是 IP|username，不拦的话每次请求都会把最大 1MB 的字符串留在表里。
+	if len(req.Username) > 64 || len(req.Password) > 256 {
+		writeErr(w, 401, "账号或密码不对")
+		return
+	}
 	key := rateKey(r) + "|" + req.Username
 	if attempts.blocked(key) {
 		writeErr(w, 429, "试错太多，5 分钟后再来")

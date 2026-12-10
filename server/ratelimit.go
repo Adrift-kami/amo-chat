@@ -80,6 +80,10 @@ func (w *windowLimiter) allow(key string, max int, win time.Duration) bool {
 // 注册/邀请码尝试：同一 IP 10 分钟内最多 10 次（邀请码再猜也猜不出来）
 var registerLimiter = newWindowLimiter()
 
+// 未登录入口（登录/注册）按 IP 的粗闸门。
+// apiLimiter 只挂在鉴权中间件之后，登录接口在拿到身份之前完全不受分钟级限流。
+var anonLimiter = newWindowLimiter()
+
 // 登录失败之外，给所有 API 一个很宽松的兜底：每人每分钟 600 次
 var apiLimiter = newWindowLimiter()
 

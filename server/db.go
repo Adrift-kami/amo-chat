@@ -412,7 +412,9 @@ func requestFriend(from, to int64) (string, error) {
 
 func acceptFriend(me, other int64) error {
 	a, b := pairAB(me, other)
-	res, err := db.Exec(`UPDATE friends SET status='accepted' WHERE a_id=? AND b_id=? AND status='pending'`, a, b)
+	// req_by 必须是对方：只能接受"别人申请我的"。
+	// 缺这个条件的话，发起申请的 A 自己调 accept 就能把 B 拖成好友（B 从没同意过）。
+	res, err := db.Exec(`UPDATE friends SET status='accepted' WHERE a_id=? AND b_id=? AND status='pending' AND req_by=?`, a, b, other)
 	if err != nil {
 		return err
 	}
