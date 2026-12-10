@@ -959,11 +959,11 @@ func findRoomByDMKey(key string) (int64, error) {
 // userRooms 返回带未读数和最后一条消息的房间列表
 func userRooms(userID int64) ([]Room, error) {
 	q := `SELECT r.id, r.name, r.kind, r.owner,
-	  COALESCE((SELECT m.body  FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),'') AS last_body,
-	  COALESCE((SELECT m.file_name FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),'') AS last_file,
-	  COALESCE((SELECT m.kind  FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),'') AS last_kind,
-	  COALESCE((SELECT m.created_at FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),0) AS last_ts,
-	  (SELECT COUNT(*) FROM messages m WHERE m.room_id=r.id AND m.id > mem.last_read AND m.user_id<>?) AS unread
+	  COALESCE((SELECT m.body  FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_body,
+	  COALESCE((SELECT m.file_name FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_file,
+	  COALESCE((SELECT m.kind  FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_kind,
+	  COALESCE((SELECT m.created_at FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),0) AS last_ts,
+	  (SELECT COUNT(*) FROM messages m WHERE m.room_id=r.id AND m.id > mem.last_read AND m.id > mem.join_msg AND m.user_id<>?) AS unread
 	FROM rooms r JOIN members mem ON mem.room_id=r.id AND mem.user_id=?
 	WHERE mem.hidden=0
 	ORDER BY last_ts DESC, r.id DESC`
@@ -1049,7 +1049,7 @@ func insertMessage(roomID, userID int64, kind, body string, replyTo int64) (*Mes
 }
 
 func messageByID(id int64) (*Message, error) {
-	rows, err := db.Query(msgSelect+`WHERE m.id=?`, id)
+	rows, err := db.Query(msgSelect+`WHERE m.id=?`, 0, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1144,7 +1144,7 @@ const msgSelect = `SELECT m.id,m.room_id,m.user_id,m.kind,m.body,m.file_name,m.f
 	u.nickname,u.avatar,
 	COALESCE(rq.body,''),COALESCE(rqu.nickname,''),COALESCE(rq.kind,''),COALESCE(rq.revoked,0)
 	FROM messages m JOIN users u ON u.id=m.user_id
-	LEFT JOIN messages rq ON rq.id=m.reply_to
+	LEFT JOIN messages rq ON rq.id=m.reply_to AND rq.id>?
 	LEFT JOIN users rqu ON rqu.id=rq.user_id `
 
 func scanMessages(rows *sql.Rows) ([]Message, error) {
@@ -1179,7 +1179,7 @@ func maxInt64(a, b int64) int64 {
 func latestMessages(roomID, userID int64, before int64, limit int) ([]Message, error) {
 	jm := joinMsg(roomID, userID)
 	if before <= 0 {
-		rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? ORDER BY m.id DESC LIMIT ?`, roomID, jm, limit)
+		rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? ORDER BY m.id DESC LIMIT ?`, jm, roomID, jm, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -1193,7 +1193,7 @@ func latestMessages(roomID, userID int64, before int64, limit int) ([]Message, e
 		}
 		return ms, nil
 	}
-	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id<? AND m.id>? ORDER BY m.id DESC LIMIT ?`, roomID, before, jm, limit)
+	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id<? AND m.id>? ORDER BY m.id DESC LIMIT ?`, jm, roomID, before, jm, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1208,8 +1208,9 @@ func latestMessages(roomID, userID int64, before int64, limit int) ([]Message, e
 }
 
 func messagesAfter(roomID, userID int64, after int64) ([]Message, error) {
-	after = maxInt64(after, joinMsg(roomID, userID))
-	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? ORDER BY m.id ASC LIMIT 200`, roomID, after)
+	jm := joinMsg(roomID, userID)
+	after = maxInt64(after, jm)
+	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? ORDER BY m.id ASC LIMIT 200`, jm, roomID, after)
 	if err != nil {
 		return nil, err
 	}
@@ -1217,7 +1218,7 @@ func messagesAfter(roomID, userID int64, after int64) ([]Message, error) {
 }
 
 func lastMessageOf(roomID int64) (*Message, error) {
-	rows, err := db.Query(msgSelect+`WHERE m.room_id=? ORDER BY m.id DESC LIMIT 1`, roomID)
+	rows, err := db.Query(msgSelect+`WHERE m.room_id=? ORDER BY m.id DESC LIMIT 1`, 0, roomID)
 	if err != nil {
 		return nil, err
 	}

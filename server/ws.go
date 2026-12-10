@@ -448,10 +448,11 @@ func (c *Client) onSend(in wsIn) {
 			websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "发得太频繁，歇一会儿"), time.Now().Add(time.Second))
 		return
 	}
-	// 引用：只能引用同一个房间里真实存在的消息，否则当作没引用
+	// 引用：只能引用同一个房间里、且自己入群之后的消息。
+	// 少了 join_msg 这个下界，新成员可以引用入群前的旧消息，把原文从回复里带出来。
 	replyTo := int64(0)
 	if in.ReplyTo > 0 {
-		if _, room, _, _, err := messageOwner(in.ReplyTo); err == nil && room == in.Room {
+		if _, room, _, _, err := messageOwner(in.ReplyTo); err == nil && room == in.Room && in.ReplyTo > joinMsg(in.Room, c.u.ID) {
 			replyTo = in.ReplyTo
 		}
 	}
