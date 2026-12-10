@@ -6,6 +6,53 @@
 
 ---
 
+## 0.17 - 2026-12-10
+
+### 文件后缀白名单（三处一起卡）+ 文件选择器不再列图片
+
+**1. 后端白名单**
+
+`api.go` 加 `fileExtAllow`，只有这些后缀能作为「文件」存下来：
+
+```
+pdf doc docx xls xlsx ppt pptx txt md csv rtf odt ods odp
+zip 7z rar tar gz bz2 xz  json yaml yml log ini conf
+mp3 wav m4a flac ogg  mp4 mov mkv webm avi
+```
+
+刻意排除：服务端脚本（asp/aspx/php/jsp/cgi/pl/py/rb/sh）、可执行（exe/dll/msi/bat/cmd/jar/war/apk/ps1/vbs）、
+浏览器里会执行的（html/htm/xhtml/svg/swf）、以及图片本身（图片走内容嗅探那条路）。
+
+- 没有扩展名 → 415；扩展名不在白名单 → 415
+- 内容是文本却叫 `.png` → **415**（以前会悄悄改名成 .bin，现在直接拒，别让人误以为传上去了）
+
+**2. 前端只列白名单**
+
+`#fileAny` 的 `accept` 由 JS 按同一份清单设置（改一处要同步三处：`api.go` / `app.js` / `MainActivity.java`），
+选到不该发的类型先在本地拦下并提示。
+
+**3. Android 壳：文件选择器不再弹相册**
+
+之前 `onShowFileChooser` 里硬写了 `setType("image/*")`，所以「文件」入口弹的还是照片。
+
+- 按网页给的 `accept` 决定：只收图片 → 相册/图片选择器；其他 → `ACTION_OPEN_DOCUMENT`（系统文件管理器）
+- ColorOS 的「最近」页不吃 MIME 过滤，照样列出 jpg → 所以在 `onActivityResult` 里按后缀/类型再校验一次，
+  不合规就 Toast 拒绝，不交给网页
+- 顺带补上 `setDownloadListener`：WebView 自己不会下载，点文件卡片交给系统浏览器
+
+真机实测（机型 YLQWZLRS5XT4695D）：
+
+```
+点「文件」→ com.coloros.filemanager/.picker.PickerActivity        （系统文件管理）
+点「图片」→ com.android.photopicker/...GetContentActivity          （相册）
+选 jpg    → W amo: 拒绝文件: wx_camera_....jpg mime=image/jpeg
+选 docx   → 聊天里出现文件卡片（60 KB）
+```
+
+验证：`file_test.py` 38/38（含 asp/php/jsp/exe/bat/html/svg/apk/sh/无后缀 十种拒绝）。
+
+---
+
 ## 0.16 - 2026-12-10
 
 ### 发文件 + 「＋」按钮对齐

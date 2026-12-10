@@ -658,9 +658,7 @@ function msgNode(m, prev, animate) {
     const fname = m.file_name || '文件';
     const a = el('a', 'file-card');
     a.href = m.body + '?name=' + encodeURIComponent(fname);
-    a.download = fname;
-    a.target = '_blank';
-    a.rel = 'noopener';
+    a.download = fname;   // 不加 target=_blank：WebView 要能拦到下载事件
     a.appendChild(el('span', 'file-ic', '📎'));
     const info = el('span', 'file-info');
     info.appendChild(el('span', 'file-name', fname));
@@ -830,6 +828,25 @@ function doSend() {
 
 const MAX_UPLOAD = 50 * 1024 * 1024;
 
+/* 能发的文件后缀白名单 —— 必须和服务端 server/api.go 的 fileExtAllow 保持一致。
+   刻意不含：图片（走图片通道）、html/svg（能执行）、asp/php/jsp（服务端脚本）、
+   exe/bat/msi/apk（可执行）。 */
+const FILE_EXTS = [
+  '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
+  '.txt', '.md', '.csv', '.rtf', '.odt', '.ods', '.odp',
+  '.zip', '.7z', '.rar', '.tar', '.gz', '.bz2', '.xz',
+  '.json', '.yaml', '.yml', '.log', '.ini', '.conf',
+  '.mp3', '.wav', '.m4a', '.flac', '.ogg',
+  '.mp4', '.mov', '.mkv', '.webm', '.avi',
+];
+// 选文件时只列这些（图片走「图片」那个入口，不在这里出现）
+if ($('#fileAny')) $('#fileAny').setAttribute('accept', FILE_EXTS.join(','));
+
+function fileExtOk(name) {
+  const i = (name || '').lastIndexOf('.');
+  return i >= 0 && FILE_EXTS.indexOf(name.slice(i).toLowerCase()) >= 0;
+}
+
 function fmtSize(n) {
   if (!n) return '';
   const u = ['B', 'KB', 'MB', 'GB'];
@@ -876,6 +893,10 @@ async function pickAndSend(e, want) {
   e.target.value = '';
   if (!f || !S.cur) return;
   if (f.size > MAX_UPLOAD) { toast('文件超过 50MB'); return; }
+  if (want === 'file' && !fileExtOk(f.name)) {
+    toast('这种文件不能发：' + (f.name.split('.').pop() || '无后缀') + '（只支持文档/压缩包/音视频）');
+    return;
+  }
   const roomAtPick = S.cur; // 上传要时间，别传到用户后来切换的会话
   const fd = new FormData();
   fd.append('file', f);

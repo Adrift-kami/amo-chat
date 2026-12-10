@@ -395,6 +395,27 @@ var imageExt = map[string]string{
 
 const maxUpload = 50 << 20 // 50MB：图片和文件共用一个上限
 
+// fileExtAllow 是「发文件」的白名单：只有这些后缀能存下来。
+//
+// 刻意排除的几类（他要的是"严格限定后缀"）：
+//   - 服务端脚本：.asp .aspx .php .jsp .cgi .pl .py .rb .sh …
+//   - 可执行：.exe .dll .msi .scr .bat .cmd .com .jar .war .so .ps1 .vbs .apk
+//   - 浏览器里会执行的：.html .htm .xhtml .svg .swf .xml 里的 XSLT
+//   - 图片：图片走上面那套内容嗅探，不从这里过
+//
+// 说明：文件存成随机名 + 只以 attachment 下发，Go 也不会执行它们；
+// 白名单是第二道闸，避免各种奇怪东西进来。
+var fileExtAllow = map[string]bool{
+	".pdf": true, ".doc": true, ".docx": true, ".xls": true, ".xlsx": true,
+	".ppt": true, ".pptx": true, ".txt": true, ".md": true, ".csv": true,
+	".rtf": true, ".odt": true, ".ods": true, ".odp": true,
+	".zip": true, ".7z": true, ".rar": true, ".tar": true, ".gz": true,
+	".bz2": true, ".xz": true,
+	".json": true, ".yaml": true, ".yml": true, ".log": true, ".ini": true, ".conf": true,
+	".mp3": true, ".wav": true, ".m4a": true, ".flac": true, ".ogg": true,
+	".mp4": true, ".mov": true, ".mkv": true, ".webm": true, ".avi": true,
+}
+
 // safeFileName 只留给人看的名字：去掉路径、控制字符和 Windows 非法字符，限长。
 func safeFileName(s string) string {
 	s = strings.ReplaceAll(s, "\\", "/")
@@ -457,9 +478,18 @@ func handleUpload(w http.ResponseWriter, r *http.Request, u *User) {
 	ext, isImage := imageExt[ct]
 	if !isImage {
 		ext = safeExt(orig)
-		// 内容是文本却叫 .png：不能留图片扩展名，否则静态服务按扩展名当图片内嵌
+		if ext == "" {
+			writeErr(w, 415, "文件要有扩展名（支持的：pdf、office、压缩包、音视频等）")
+			return
+		}
+		// 内容是文本却叫 .png：不悄悄改名，直接拒——要么就是图片，要么老实改扩展名
 		if inlineExt[ext] {
-			ext = ".bin"
+			writeErr(w, 415, "这个文件不是真图片（内容和扩展名对不上）")
+			return
+		}
+		if !fileExtAllow[ext] {
+			writeErr(w, 415, "不支持的文件类型："+ext+"（可发 pdf、office 文档、压缩包、音视频）")
+			return
 		}
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {

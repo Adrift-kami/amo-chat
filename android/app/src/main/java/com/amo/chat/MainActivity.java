@@ -5,6 +5,8 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.util.Log;
+import android.widget.Toast;
 import android.os.Bundle;
 import android.view.KeyEvent;
 import android.view.ViewGroup;
@@ -38,6 +40,7 @@ public class MainActivity extends Activity {
     private SharedPreferences sp;
     private ValueCallback<Uri[]> pendingFileCb;
     private long backDownAt = 0;
+    private boolean pendingImageOnly = true;   // 这次文件选择器是"只收图片"那档吗
 
     @Override
     protected void onCreate(Bundle state) {
@@ -77,16 +80,50 @@ public class MainActivity extends Activity {
             @Override
             public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams params) {
                 pendingFileCb = cb;
-                Intent i = new Intent(Intent.ACTION_GET_CONTENT);
-                i.addCategory(Intent.CATEGORY_OPENABLE);
-                i.setType("image/*");
+                // 按网页 <input accept="..."> 决定走哪个选择器：
+                //   只收图片 -> 相册/图片选择器；其他/不限 -> 系统文件管理器（DocumentsUI）
+                java.util.List<String> mimes = new java.util.ArrayList<>();
+                String[] accept = params.getAcceptTypes();
+                if (accept != null) {
+                    for (String a : accept) {
+                        if (a == null) continue;
+                        for (String one : a.split(",")) {
+                            one = one.trim();
+                            if (!one.isEmpty() && !"*/*".equals(one)) mimes.add(one);
+                        }
+                    }
+                }
+                boolean imagesOnly = mimes.size() == 1 && mimes.get(0).startsWith("image/");
+                pendingImageOnly = imagesOnly;
+                Intent i;
+                if (imagesOnly) {
+                    i = new Intent(Intent.ACTION_GET_CONTENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType(mimes.get(0));
+                } else {
+                    i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("*/*");
+                    if (!mimes.isEmpty()) i.putExtra(Intent.EXTRA_MIME_TYPES, mimes.toArray(new String[0]));
+                }
                 try {
-                    startActivityForResult(Intent.createChooser(i, "选择图片"), REQ_FILE);
+                    startActivityForResult(Intent.createChooser(i, imagesOnly ? "选择图片" : "选择文件"), REQ_FILE);
                     return true;
                 } catch (Exception e) {
                     pendingFileCb = null;
                     return false;
                 }
+            }
+        });
+
+        // WebView 自己不会下载文件：把下载交给系统浏览器（它按 Content-Disposition 存进下载目录）
+        web.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            try {
+                Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+            } catch (Exception e) {
+                Log.w("amo", "打不开下载链接: " + e);
             }
         });
 
@@ -123,6 +160,41 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
+    }
+
+    /** 允许发送的文件后缀（和 server/api.go 的 fileExtAllow 保持一致） */
+    private static final String[] OK_EXT = {
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+            "txt", "md", "csv", "rtf", "odt", "ods", "odp",
+            "zip", "7z", "rar", "tar", "gz", "bz2", "xz",
+            "json", "yaml", "yml", "log", "ini", "conf",
+            "mp3", "wav", "m4a", "flac", "ogg",
+            "mp4", "mov", "mkv", "webm", "avi",
+    };
+
+    /** 从 content:// 或 file:// 里取显示名（拿不到就返回空） */
+    private String displayName(Uri uri) {
+        try (android.database.Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) return c.getString(idx);
+            }
+        } catch (Exception ignored) {
+        }
+        String last = uri.getLastPathSegment();
+        return last == null ? "" : last;
+    }
+
+    /** 后缀在不在白名单里 */
+    private boolean extAllowed(String name) {
+        if (name == null) return false;
+        int i = name.lastIndexOf('.');
+        if (i < 0 || i == name.length() - 1) return false;
+        String ext = name.substring(i + 1).toLowerCase(java.util.Locale.ROOT);
+        for (String ok : OK_EXT) {
+            if (ok.equals(ext)) return true;
+        }
+        return false;
     }
 
     /** 网页里的 JavaScript 通过 window.Android.xxx 调这里 */
@@ -214,7 +286,18 @@ public class MainActivity extends Activity {
         if (req == REQ_FILE) {
             Uri[] out = null;
             if (res == RESULT_OK && data != null && data.getData() != null) {
-                out = new Uri[]{data.getData()};
+                Uri picked = data.getData();
+                String name = displayName(picked);
+                String mime = getContentResolver().getType(picked);
+                boolean isImage = mime != null && mime.startsWith("image/");
+                // 选图片那档只放行图片；选文件那档只放行白名单后缀（选到 jpg/asp 之类直接拒）
+                boolean ok = pendingImageOnly ? isImage : extAllowed(name);
+                if (ok) {
+                    out = new Uri[]{picked};
+                } else {
+                    Toast.makeText(this, "这个类型不能发：" + name, Toast.LENGTH_LONG).show();
+                    Log.w("amo", "拒绝文件: " + name + " mime=" + mime);
+                }
             }
             if (pendingFileCb != null) {
                 pendingFileCb.onReceiveValue(out);
