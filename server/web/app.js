@@ -656,17 +656,20 @@ function msgNode(m, prev, animate) {
   } else if (m.kind === 'file') {
     if (quote) w.appendChild(quote);
     const fname = m.file_name || '文件';
-    const a = el('a', 'file-card');
-    a.href = m.body + '?name=' + encodeURIComponent(fname);
-    a.download = fname;   // 不加 target=_blank：WebView 要能拦到下载事件
-    a.appendChild(el('span', 'file-ic', '📎'));
+    const done = isDownloaded(m.body);
+    const card = el('div', 'file-card');
+    card.dataset.key = m.body;          // 用文件地址当"是否已下载"的键
+    card.appendChild(el('span', 'file-ic', '📎'));
     const info = el('span', 'file-info');
     info.appendChild(el('span', 'file-name', fname));
     const sz = fmtSize(m.file_size);
     if (sz) info.appendChild(el('span', 'file-size', sz));
-    a.appendChild(info);
-    a.appendChild(el('span', 'file-dl', '↓'));
-    b.appendChild(a);
+    card.appendChild(info);
+    const dl = el('span', 'file-dl' + (done ? ' done' : ''), done ? '✓' : '↓');
+    dl.title = done ? '已下载' : '点击下载';
+    card.appendChild(dl);
+    card.onclick = () => downloadFile(m);
+    b.appendChild(card);
   } else if (m.kind === 'image') {
     // 图片消息：引用放气泡外面（图片气泡里塞引用会很怪）
     if (quote) w.appendChild(quote);
@@ -921,6 +924,54 @@ async function pickAndSend(e, want) {
   } catch (err) {
     toast(err.message);
   }
+}
+
+/* ---------------- 下载文件 ---------------- */
+
+const DL_KEY = 'amo_downloaded';
+
+function dlMap() {
+  try { return JSON.parse(localStorage.getItem(DL_KEY) || '{}'); } catch (e) { return {}; }
+}
+function isDownloaded(url) { return !!dlMap()[url]; }
+
+function markDownloaded(url) {
+  const m = dlMap();
+  m[url] = Date.now();
+  try { localStorage.setItem(DL_KEY, JSON.stringify(m)); } catch (e) { /* 存不下就算了 */ }
+  document.querySelectorAll('.file-card').forEach((c) => {
+    if (c.dataset.key !== url) return;
+    const d = c.querySelector('.file-dl');
+    if (d) { d.textContent = '✓'; d.classList.add('done'); d.title = '已下载'; }
+  });
+}
+
+/* 安卓壳下载完成/失败后回调这里 */
+window.amoFileDownloaded = (url) => { markDownloaded(url); toast('下载完成'); };
+window.amoFileDownloadFailed = () => { toast('下载失败'); };
+
+function downloadFile(m) {
+  const name = m.file_name || '文件';
+  const url = m.body;
+  // DownloadManager 只吃绝对地址，这里补成 http(s)://host/...
+  const urlFull = new URL(url + '?name=' + encodeURIComponent(name), location.href).href;
+  if (isDownloaded(url)) { toast('已经下载过了：' + name); return; }
+  if (window.Android && window.Android.downloadFile) {
+    // 壳里走原生 DownloadManager：能知道成没成，下载完图标变 ✓
+    try {
+      window.Android.downloadFile(urlFull, name, url);
+      toast('开始下载…');
+      return;
+    } catch (e) { /* 出问题就退回浏览器下载 */ }
+  }
+  const a = document.createElement('a');
+  a.href = urlFull;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  markDownloaded(url);
+  toast('开始下载…');
 }
 
 /* ---------------- 面板 ---------------- */

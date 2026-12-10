@@ -6,6 +6,36 @@
 
 ---
 
+## 0.18 - 2026-12-10
+
+### 文件下载：点 ↓ 真的能下，下完变 ✓
+
+之前 `<a download>` 在 WebView 里走 DownloadListener 交给系统浏览器，链路不可靠，点了没反应，
+也没法知道"到底下没下成"。
+
+现在：卡片是个普通 div，点它调 `window.Android.downloadFile(url, name, key)`，壳里用系统
+**DownloadManager** 真下载到「下载」目录；下载完成/失败通过广播回调网页：
+
+```
+开始下载 下载测试.txt id=29516
+下载结束 id=29516 ok=true
+```
+
+- 未下载显示 **↓**，已下载显示 **✓**（绿色加粗）；点已下载的再点会提示"已经下载过了"
+- 状态记在 `localStorage.amo_downloaded`（键是文件地址），刷新/重进都还在
+- 同名文件自动加 `(1)(2)`，不会因为已存在直接失败
+- 下载失败会回调 `amoFileDownloadFailed()` → toast"下载失败"，图标保持 ↓
+- 浏览器（电脑版）没有 Android 桥，退回 `<a download>` 直接下
+
+**踩到的坑**：DownloadManager **只吃 http/https 绝对地址**，我先传了 `/uploads/xxx`，
+logcat 里报 `Can only download HTTP/HTTPS URIs`，一直下不动。用 `new URL(url, location.href)`
+补成绝对地址才对。
+
+真机实测：点卡片 → logcat `开始下载/下载结束 ok=true` → 图标 ↓ 变 ✓ →
+`/sdcard/Download/下载测试.txt` 8600 字节确实在。
+
+---
+
 ## 0.17 - 2026-12-10
 
 ### 文件后缀白名单（三处一起卡）+ 文件选择器不再列图片

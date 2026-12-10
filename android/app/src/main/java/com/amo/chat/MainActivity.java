@@ -2,6 +2,7 @@ package com.amo.chat;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.DownloadManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
@@ -41,6 +42,8 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> pendingFileCb;
     private long backDownAt = 0;
     private boolean pendingImageOnly = true;   // 这次文件选择器是"只收图片"那档吗
+    private final java.util.Map<Long, String> pendingDl = new java.util.HashMap<>();  // 下载 id -> 文件地址
+    private android.content.BroadcastReceiver dlReceiver;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -51,6 +54,33 @@ public class MainActivity extends Activity {
         web = new WebView(this);
         initWebView();
         setContentView(web);
+
+        // 下载完成/失败回调给网页（图标 ↓ → ✓）
+        dlReceiver = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context ctx, Intent intent) {
+                if (!DownloadManager.ACTION_DOWNLOAD_COMPLETE.equals(intent.getAction())) return;
+                long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
+                final String key = pendingDl.remove(id);
+                if (key == null) return;
+                boolean ok = false;
+                try (android.database.Cursor c = ((DownloadManager) getSystemService(DOWNLOAD_SERVICE))
+                        .query(new DownloadManager.Query().setFilterById(id))) {
+                    if (c != null && c.moveToFirst()) {
+                        int idx = c.getColumnIndex(DownloadManager.COLUMN_STATUS);
+                        ok = idx >= 0 && c.getInt(idx) == DownloadManager.STATUS_SUCCESSFUL;
+                    }
+                } catch (Exception ignored) {
+                }
+                Log.i("amo", "下载结束 id=" + id + " ok=" + ok);
+                jsCall(ok ? "window.amoFileDownloaded(" + jsStr(key) + ")" : "window.amoFileDownloadFailed()");
+            }
+        };
+        android.content.IntentFilter dlFilter = new android.content.IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(dlReceiver, dlFilter, android.content.Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(dlReceiver, dlFilter);
+        }
 
         // 服务器地址编译时就写死了（android/server.properties），APP 里不提供修改入口
         web.loadUrl(BuildConfig.SERVER_URL);
@@ -162,6 +192,23 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** 调网页里的函数 */
+    private void jsCall(final String js) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() { if (web != null) web.evaluateJavascript(js, null); }
+        });
+    }
+
+    /** 把字符串包成 JS 字符串字面量（转义引号和反斜杠） */
+    private static String jsStr(String s) {
+        StringBuilder b = new StringBuilder("\"");
+        for (char c : s.toCharArray()) {
+            if (c == '"' || c == '\\') b.append('\\');
+            b.append(c);
+        }
+        return b.append('"').toString();
+    }
+
     /** 允许发送的文件后缀（和 server/api.go 的 fileExtAllow 保持一致） */
     private static final String[] OK_EXT = {
             "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
@@ -199,6 +246,45 @@ public class MainActivity extends Activity {
 
     /** 网页里的 JavaScript 通过 window.Android.xxx 调这里 */
     private class Bridge {
+        /** 网页点「↓」调这个：交给系统 DownloadManager 存到「下载」目录 */
+        @JavascriptInterface
+        public void downloadFile(final String url, final String name, final String key) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        if (android.os.Build.VERSION.SDK_INT <= 28
+                                && checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                            requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 9);
+                        }
+                        String fn = (name == null || name.trim().isEmpty())
+                                ? ("amo_" + System.currentTimeMillis()) : name.trim();
+                        // 同名文件已存在就加 (1)(2)…，免得 DownloadManager 直接失败
+                        java.io.File dir = android.os.Environment.getExternalStoragePublicDirectory(
+                                android.os.Environment.DIRECTORY_DOWNLOADS);
+                        int dot = fn.lastIndexOf('.');
+                        String stem = dot > 0 ? fn.substring(0, dot) : fn;
+                        String ext = dot > 0 ? fn.substring(dot) : "";
+                        int i = 1;
+                        while (new java.io.File(dir, fn).exists()) { fn = stem + " (" + i++ + ")" + ext; }
+
+                        DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                        req.setTitle(fn);
+                        req.setDescription("来自墨聊");
+                        req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                        req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fn);
+                        DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                        long id = dm.enqueue(req);
+                        pendingDl.put(id, key);
+                        Log.i("amo", "开始下载 " + fn + " id=" + id);
+                    } catch (Exception e) {
+                        Log.w("amo", "下载失败: " + e);
+                        jsCall("window.amoFileDownloadFailed()");
+                    }
+                }
+            });
+        }
+
         @JavascriptInterface
         public void reload() {
             runOnUiThread(new Runnable() {
@@ -273,6 +359,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        try { if (dlReceiver != null) unregisterReceiver(dlReceiver); } catch (Exception ignored) {}
         if (web != null) {
             web.loadUrl("about:blank");
             web.destroy();

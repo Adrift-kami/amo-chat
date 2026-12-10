@@ -201,7 +201,10 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
   display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-all
 }
 .file-size{font-size:11.5px;opacity:.65;margin-top:2px}
-.file-dl{font-size:15px;opacity:.55;flex:0 0 auto}
+.file-dl{font-size:15px;opacity:.55;flex:0 0 auto;cursor:pointer}
+.file-dl.done{opacity:.95;color:#a7f3d0;font-weight:700}
+.file-card{cursor:pointer}
+.file-card:active{filter:brightness(1.12)}
 .send-btn:disabled{opacity:.4;cursor:default}
 
 /* ---------- 面板 ---------- */
