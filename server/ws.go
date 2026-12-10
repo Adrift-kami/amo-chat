@@ -57,6 +57,7 @@ type Client struct {
 	tok  string
 	conn *websocket.Conn
 	send chan []byte
+	pace *msgPace // 灌消息闸：每条连接最多 40 条 / 10 秒
 }
 
 type Hub struct {
@@ -110,6 +111,19 @@ func (h *Hub) run() {
 
 // register 同步注册：先登记再启动读写协程，避免 reg/unreg 两个通道被乱序处理，
 // 导致已断开的连接永久留在 clients 里（用户永远显示在线）。
+// countUser 这个账号当前开了几条 WS
+func (h *Hub) countUser(id int64) int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	n := 0
+	for c := range h.clients {
+		if c.u.ID == id {
+			n++
+		}
+	}
+	return n
+}
+
 func (h *Hub) register(c *Client) {
 	h.mu.Lock()
 	h.clients[c] = true
@@ -255,7 +269,13 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	c := &Client{hub: hub, u: u, tok: tokenOf(r), conn: conn, send: make(chan []byte, 64)}
+	// 同一个账号最多 8 条 WS：脚本开几千条就是这几行挡住的
+	if hub.countUser(u.ID) >= 8 {
+		_ = conn.Close()
+		return
+	}
+	c := &Client{hub: hub, u: u, tok: tokenOf(r), conn: conn,
+		send: make(chan []byte, 64), pace: newMsgPace(40, 10*time.Second)}
 	hub.register(c)
 
 	rooms, _ := userRooms(u.ID)
@@ -319,6 +339,13 @@ func (c *Client) readPump() {
 	for {
 		_, data, err := c.conn.ReadMessage()
 		if err != nil {
+			return
+		}
+		// 灌消息直接断开：正常手打 10 秒发不了 40 条，脚本几秒就撞墙
+		if !c.pace.allow() {
+			log.Printf("user %d 发消息过快，断开连接", c.u.ID)
+			_ = c.conn.WriteControl(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "发得太快了"), time.Now().Add(time.Second))
 			return
 		}
 		var in wsIn

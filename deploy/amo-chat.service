@@ -1,17 +1,52 @@
 [Unit]
-Description=amo-chat (墨聊)
+Description=墨聊 amo-chat
+Documentation=https://github.com/Adrift-kami/amo-chat
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
+User=amo
+Group=amo
 WorkingDirectory=/opt/amo-chat
-ExecStart=/opt/amo-chat/amo-chat -addr :8443 -data /opt/amo-chat/data
+
+# 只监听本机，公网走 Caddy（443）反代。Caddy 会带 X-Forwarded-Proto/For，
+# 所以这里加 -trust-proxy，限流才按真实客户端 IP 算。
+ExecStart=/opt/amo-chat/amo-chat-linux -addr 127.0.0.1:8443 -data /opt/amo-chat/data -trust-proxy
+
 Restart=always
-RestartSec=3
+RestartSec=2s
 LimitNOFILE=65535
-StandardOutput=append:/var/log/amo-chat.log
-StandardError=append:/var/log/amo-chat.log
+
+# SIGTERM 触发优雅关闭：先停收新连接，再关库让 WAL 落盘
+KillSignal=SIGTERM
+TimeoutStopSec=15s
+
+# ---- 以下都是白送的安全加固，不影响功能 ----
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/amo-chat/data
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+# 日志进 journald：journalctl -u amo-chat -f
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=amo-chat
 
 [Install]
 WantedBy=multi-user.target

@@ -6,6 +6,50 @@
 
 ---
 
+## 0.22 - 2026-12-10
+
+### 公网加固（上服务器前的最后一道）
+
+局域网里无所谓的攻击，公网上是常规打法。这一版把它们全堵上，并补了部署套件。
+
+**闸门（都能用参数调，`-h` 看默认值）**
+
+| 闸门 | 默认 | 挡什么 |
+|---|---|---|
+| `-max-conns` / `-max-conns-per-ip` | 512 / 24 | socket 耗尽（超了直接关，连 HTTP 层都不进） |
+| `-ip-rpm` | 600/分钟/IP | 单 IP 狂刷接口 |
+| `-max-uploads-mb` | 10GB | 磁盘写满（按人还有 500MB/天） |
+| WS 灌消息 | 40 条/10 秒 | 刷屏 + 撑爆消息表，超了 1008 断开 |
+| 同账号 WS 连接 | 8 条 | 一个 token 开几千条 |
+| 长轮询并发 | 4/agent、200 全局 | goroutine 堆内存 |
+| ReadHeaderTimeout | 10 秒 | slowloris 慢速攻击 |
+
+**传输层**
+- `-tls-cert` / `-tls-key`：二进制自己就能跑 HTTPS，不用反代（实测 HTTPS 200、cookie 带 Secure、wss 正常）
+- cookie 的 `Secure` 自动按 TLS / `X-Forwarded-Proto` 决定，明文 HTTP 下不加（否则手机登不上）
+- CSP（`script-src 'self'`，没有 unsafe-inline/eval）、X-Frame-Options、Referrer-Policy
+- `/uploads/` 单独给 `default-src 'none'; sandbox`
+- `-trust-proxy`：反代后面按真实 IP 限流（不打开就全算成 127.0.0.1，一个人刷会限住所有人）
+
+**运维**
+- `-backup 文件`：`VACUUM INTO` 热备份，**不停服**（实测跑着的 8443 备份出 198 条消息、integrity ok）
+- `/healthz`：不登录、不查库，给监控用
+- 优雅关闭：SIGTERM → 停收新连接 → 关库让 WAL 落盘
+- panic 兜底：单个请求炸了返回 500，服务继续活
+
+**部署套件（`deploy/`）**
+- `init.sh`：建用户/目录 + 装 Caddy 配反代 + 防火墙只开 22/80/443 + systemd + 每日备份
+- `deploy.sh`：本机编译 → scp → 重启；`--db` 会**先热备份服务器上现有的库**再覆盖
+- `amo-chat.service`：systemd 加固（ProtectSystem=strict、SystemCallFilter、无特权、UMask 0077）
+- `backup.sh`、`Caddyfile`、`README.md`（含维护命令表和被打时怎么调参）
+
+**验证**：hardening_test 16/16（健康检查、安全头、上传总闸 507、WS 1008、WS 连接数、长轮询 429、
+慢速攻击被掐、单 IP 429、打完仍存活、优雅退出）；全量回归 32/24/29/38/10 + UI 14/13/17/14/6/7 + 冒烟 20 全绿。
+
+**还没做的**：真实服务器部署（等卡密给 IP + 域名）。
+
+---
+
 ## 0.21 - 2026-12-10
 
 ### 安全测试（面向外部攻击者）+ 4 项修复

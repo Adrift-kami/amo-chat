@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -28,6 +31,13 @@ var (
 	webDir     = flag.String("web", "", "serve frontend from this dir instead of the embedded copy")
 	setRole    = flag.String("role", "", "设置用户角色后退出，格式 用户名:admin|user|agent")
 	newAgent   = flag.String("new-agent", "", "建一个 agent 账号并打印 token，然后退出")
+	tlsCert    = flag.String("tls-cert", "", "TLS 证书路径（配了就直接跑 HTTPS，不用反代）")
+	tlsKey     = flag.String("tls-key", "", "TLS 私钥路径")
+	maxConns   = flag.Int("max-conns", 512, "最大并发连接数（0=不限）")
+	maxConnOne = flag.Int("max-conns-per-ip", 24, "单 IP 最大并发连接数（0=不限）")
+	ipRPM      = flag.Int("ip-rpm", 600, "单 IP 每分钟最多请求数（0=不限）")
+	maxUploads = flag.Int64("max-uploads-mb", 10*1024, "上传目录总上限 MB（0=不限，默认 10GB）")
+	backupTo   = flag.String("backup", "", "把数据库热备份到指定文件后退出（不停服，VACUUM INTO）")
 	// 在反向代理（Caddy/Nginx）后面时打开：限流和登录锁定按真实客户端 IP 算
 	trustProxy = flag.Bool("trust-proxy", false, "在反向代理后面时从 X-Forwarded-For 取真实 IP（仅用于限流）")
 )
@@ -42,6 +52,15 @@ func main() {
 	must(os.MkdirAll(filepath.Join(*dataDir, "uploads"), 0o755))
 	if err := openDB(filepath.Join(*dataDir, "amo.db")); err != nil {
 		log.Fatalf("open db: %v", err)
+	}
+	// 热备份：VACUUM INTO 会把 WAL 里的内容一起写进去，得到一份干净的完整库
+	if *backupTo != "" {
+		if err := backupDB(*backupTo); err != nil {
+			log.Fatalf("备份失败: %v", err)
+		}
+		_ = db.Close()
+		log.Printf("已备份到 %s", *backupTo)
+		return
 	}
 
 	if *newAgent != "" {
@@ -101,6 +120,10 @@ func main() {
 	}()
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("ok"))
+	})
 	mux.HandleFunc("POST /api/register", handleRegister)
 	mux.HandleFunc("POST /api/login", handleLogin)
 	mux.HandleFunc("POST /api/logout", auth(handleLogout))
@@ -149,14 +172,67 @@ func main() {
 		mux.Handle("/", noCache(http.FileServer(http.FS(sub))))
 	}
 
-	srv := &http.Server{
-		Addr:              *listenAddr,
-		Handler:           withLog(mux),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
+	// 上传目录总闸：启动先扫一遍，之后增量累加
+	uploadsGuard.start(filepath.Join(*dataDir, "uploads"), *maxUploads<<20)
+
+	// 中间件链：panic 兜底 → 安全头 → 单 IP 限速 → 访问日志
+	var h http.Handler = withLog(mux)
+	if *ipRPM > 0 {
+		h = ipRateLimit(h, *ipRPM)
 	}
-	log.Printf("amo-chat listening on %s, data=%s", *listenAddr, *dataDir)
-	log.Fatal(srv.ListenAndServe())
+	h = securityHeaders(h)
+	h = recoverMW(h)
+
+	srv := &http.Server{
+		Addr:    *listenAddr,
+		Handler: h,
+		// 慢速攻击（slowloris）主要靠这个：头必须在 10 秒内到齐
+		ReadHeaderTimeout: 10 * time.Second,
+		// 整个请求（含 50MB 上传）给 15 分钟，别让一个连接无限挂着
+		ReadTimeout: 15 * time.Minute,
+		// 长轮询最长 55 秒，写超时给到 90 秒；WS 升级后不受影响
+		WriteTimeout:   90 * time.Second,
+		IdleTimeout:    90 * time.Second,
+		MaxHeaderBytes: 32 << 10,
+	}
+
+	ln, err := net.Listen("tcp", *listenAddr)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+	// 连接闸门：总连接数 + 单 IP 连接数，超了直接关，连 HTTP 层都不进
+	if *maxConns > 0 || *maxConnOne > 0 {
+		ln = newConnLimiter(ln, int64(*maxConns), int64(*maxConnOne))
+	}
+
+	// 优雅关闭：收到 SIGTERM/SIGINT 先停止收新连接，再关库（让 WAL 落盘）
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		log.Printf("收到退出信号，正在收尾…")
+		shut, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shut)
+	}()
+
+	mode := "HTTP"
+	if *tlsCert != "" && *tlsKey != "" {
+		mode = "HTTPS"
+	}
+	log.Printf("amo-chat 启动：%s %s  数据=%s  邀请码=%v  连接上限=%d/%d  单IP限速=%d/min  上传总上限=%dMB",
+		mode, *listenAddr, *dataDir, *inviteOnly, *maxConns, *maxConnOne, *ipRPM, *maxUploads)
+
+	if *tlsCert != "" && *tlsKey != "" {
+		err = srv.ServeTLS(ln, *tlsCert, *tlsKey)
+	} else {
+		err = srv.Serve(ln)
+	}
+	if err != nil && err != http.ErrServerClosed {
+		log.Fatalf("serve: %v", err)
+	}
+	_ = db.Close()
+	log.Printf("已退出")
 }
 
 func must(err error) {

@@ -75,6 +75,16 @@ func (q *quotaStore) take(userID, size, limit int64) bool {
 	return true
 }
 
+// refund 上传失败时把额度退回去（占位了但没落盘）
+func (q *quotaStore) refund(userID, size int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.used[userID] -= size
+	if q.used[userID] < 0 {
+		q.used[userID] = 0
+	}
+}
+
 // 每人每天能传 500MB（自己人日常够用，把磁盘写满得先耗掉 500MB×人数）
 const uploadDailyLimit = 500 << 20
 

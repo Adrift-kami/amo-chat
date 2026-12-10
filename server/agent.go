@@ -118,6 +118,13 @@ func handleAgentPoll(w http.ResponseWriter, r *http.Request, u *User) {
 	if timeout > 55 {
 		timeout = 55
 	}
+	// 长轮询会挂住 goroutine：一个 token 开几百个就能把内存堆起来
+	if !agentPolls.enter(u.ID) {
+		writeErr(w, 429, "轮询太频繁，稍后再试")
+		return
+	}
+	defer agentPolls.leave(u.ID)
+
 	deadline := time.Now().Add(time.Duration(timeout) * time.Second)
 	for {
 		ms, maxID := agentFeed(u.ID, cursor, 100)

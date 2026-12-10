@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -666,6 +667,15 @@ func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
 		out = append(out, a)
 	}
 	return out, maxID
+}
+
+// backupDB 不停服热备份：VACUUM INTO 生成一个完整、已合并 WAL 的单文件库
+func backupDB(dst string) error {
+	if _, err := os.Stat(dst); err == nil {
+		return fmt.Errorf("目标已存在，换个文件名: %s", dst)
+	}
+	_, err := db.Exec(`VACUUM INTO ?`, dst)
+	return err
 }
 
 func openDB(path string) error {

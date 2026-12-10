@@ -522,6 +522,12 @@ func handleUpload(w http.ResponseWriter, r *http.Request, u *User) {
 		writeErr(w, 429, "今天的上传额度用完了（每人每天 500MB）")
 		return
 	}
+	// 全站磁盘总闸：人多起来光靠按人限还是会撑爆
+	if !uploadsGuard.reserve(fh.Size) {
+		uploadQuota.refund(u.ID, fh.Size)
+		writeErr(w, 507, "服务器存储空间不足，请联系管理员清理")
+		return
+	}
 
 	buf := make([]byte, 6)
 	_, _ = rand.Read(buf)
@@ -534,12 +540,15 @@ func handleUpload(w http.ResponseWriter, r *http.Request, u *User) {
 	name := fmt.Sprintf("%d_%s%s", time.Now().UnixNano(), hex.EncodeToString(buf), ext)
 	dst, err := os.Create(filepath.Join(dir, name))
 	if err != nil {
+		uploadsGuard.refund(fh.Size)
 		writeErr(w, 500, "存储失败")
 		return
 	}
 	defer dst.Close()
 	size, err := io.Copy(dst, io.LimitReader(f, maxUpload))
 	if err != nil {
+		uploadsGuard.refund(fh.Size)
+		_ = os.Remove(filepath.Join(dir, name))
 		writeErr(w, 500, "写入失败")
 		return
 	}
