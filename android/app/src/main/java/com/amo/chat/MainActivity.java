@@ -431,6 +431,7 @@ public class MainActivity extends Activity {
                 @Override public void run() {
                     try { stopService(new Intent(MainActivity.this, NotifyService.class)); } catch (Exception ignored) {}
                     startNotifyService();
+                    NotifAlarm.schedule(MainActivity.this);
                 }
             });
         }
@@ -444,6 +445,7 @@ public class MainActivity extends Activity {
                     sp.edit().putString("token", token).apply();
                     askNotifPermission();
                     startNotifyService();
+                    NotifAlarm.schedule(MainActivity.this);   // 看门狗跟着开
                 }
             });
         }
@@ -454,6 +456,7 @@ public class MainActivity extends Activity {
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     sp.edit().remove("token").remove("cursor").apply();
+                    NotifAlarm.cancel(MainActivity.this);      // 退出登录就别再叫醒自己了
                     try { stopService(new Intent(MainActivity.this, NotifyService.class)); } catch (Exception ignored) {}
                 }
             });

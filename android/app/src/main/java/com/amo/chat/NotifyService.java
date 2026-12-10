@@ -18,24 +18,29 @@ import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
  * 后台收消息 → 系统通知。
  *
- * 为什么这么做（改之前先看）：
- * 1. 国内手机没法用 FCM，WebView 也不支持 Web Push，所以推送只能自己维持一条连接。
- * 2. 用的是**长轮询** GET /api/feed?cursor=&timeout=25，不是 WebSocket：
- *    服务里跑 WS 要引 OkHttp 还要自己做心跳，长轮询一个 HttpURLConnection 就够，
- *    被系统冻结再唤醒时也只是超时重发，不会留半死连接。
- * 3. 必须是**前台服务**，否则后台几秒就被冻结。代价是通知栏常驻一条
- *    （IMPORTANCE_LOW，静音、可被系统折叠），这是"能收到消息"的必要成本。
- * 4. App 在前台时不发通知（网页里本来就能看到），只推进游标，
- *    所以从后台切回来不会突然弹一堆旧消息。
- * 5. 游标落在 SharedPreferences 里，进程被杀重连不会把历史重播一遍。
+ * 架构（改之前先看）：
+ * 1. **主路径是自建 WebSocket 长连接**：`wss://<服务器>/ws?token=...`。
+ *    连上后是一条常驻连接，有新消息服务端立刻推过来 —— 和微信那套思路一致。
+ *    心跳靠"读超时后发 ping"：280 秒没数据就发一个 ping，等于 4~5 分钟一次心跳，
+ *    和微信的间隔同量级，也跟长轮询兜底的耗电量对齐。
+ * 2. **兜底是长轮询** `GET /api/feed?cursor=N&timeout=240`。
+ *    WS 连续连不上 3 次（代理拦 Upgrade 等）就退回它，跑一轮再重试 WS。
+ * 3. **看门狗是精确闹钟**（`NotifAlarm`）：每 15 分钟醒一次，服务死了就拉起来。
+ *    我们没有厂商推送通道，被系统杀掉后没有任何东西会主动叫醒它 ——
+ *    精确闹钟是系统给的少数几个「后台也能合法启动前台服务」的豁免之一。
+ * 4. 必须是**前台服务**，否则后台几秒就被冻结；代价是通知栏常驻一条（IMPORTANCE_LOW）。
+ * 5. App 在前台时不发通知（网页自己会显示），所以切回前台不会炸出一堆。
+ * 6. 游标落 SharedPreferences，进程被杀重连不会把历史重播一遍。
  */
 public class NotifyService extends Service {
 
@@ -43,28 +48,24 @@ public class NotifyService extends Service {
     static final String CH_SVC = "amo_svc";
     static final String CH_MSG = "amo_msg";
     static final int ID_SVC = 10001;
-    /**
-     * 长轮询一次挂多久（秒）。
-     *
-     * 这是**耗电的关键参数**：挂得越久，手机射频被唤醒的次数越少。
-     *   25 秒  → 3456 次/天
-     *   240 秒 → 360 次/天（少 90%）
-     * 微信的心跳是 4~5 分钟一次，跟这个量级相当。
-     * 挂住期间没有任何数据在流动，射频是睡的；只在"请求发出"和"响应回来"时醒一下。
-     */
+
+    /** 长轮询兜底：一次挂多久（秒）。挂得越久射频唤醒越少。 */
     static final int HOLD_SEC = 240;
+    /** WebSocket 多久没数据就发一次 ping（毫秒）——这就是心跳间隔 */
+    static final int WS_IDLE_MS = 280000;
 
     /** Activity 可见时置 true —— 那时网页自己会显示，不用打扰 */
     public static volatile boolean inForeground = false;
 
     // ---- 自检用的状态（网页里的「通知自检」读这些）----
-    public static volatile boolean alive = false;      // 服务在跑
-    public static volatile boolean loopAlive = false;  // 轮询线程活着
-    public static volatile int pollCount = 0;          // 成功轮询次数
-    public static volatile int notifyCount = 0;        // 发出去的通知条数
-    public static volatile long lastOkAt = 0;          // 最后一次成功（毫秒）
-    public static volatile long lastMsgAt = 0;         // 最后一次收到新消息
-    public static volatile String lastErr = "";        // 最后一次错误
+    public static volatile boolean alive = false;
+    public static volatile boolean loopAlive = false;
+    public static volatile int pollCount = 0;
+    public static volatile int notifyCount = 0;
+    public static volatile long lastOkAt = 0;
+    public static volatile long lastMsgAt = 0;
+    public static volatile String lastErr = "";
+    public static volatile String connMode = "未连接";
 
     /** 给网页看的一行行状态。排查"为什么收不到"全看这个。 */
     public static String statusText(Context ctx) {
@@ -84,12 +85,11 @@ public class NotifyService extends Service {
                     : (ch.getImportance() == android.app.NotificationManager.IMPORTANCE_NONE
                        ? "❌ 消息通道被关掉了" : "正常");
             b.append("消息通道：").append(imp).append('\n');
-            android.app.NotificationChannel sc = nm.getNotificationChannel(CH_SVC);
-            b.append("常驻通道：").append(sc == null ? "❌ 不存在" : "正常").append('\n');
         }
         b.append("后台服务：").append(alive ? "运行中" : "❌ 没在跑").append('\n');
-        b.append("轮询线程：").append(loopAlive ? "活着" : "❌ 停了").append('\n');
-        b.append("成功轮询：").append(pollCount).append(" 次");
+        b.append("连接方式：").append(connMode).append('\n');
+        b.append("接收线程：").append(loopAlive ? "活着" : "❌ 停了").append('\n');
+        b.append("成功收发：").append(pollCount).append(" 次");
         if (lastOkAt > 0) {
             b.append("，最近 ").append((System.currentTimeMillis() - lastOkAt) / 1000).append(" 秒前");
         }
@@ -103,6 +103,16 @@ public class NotifyService extends Service {
         } catch (Throwable ignored) {
         }
         b.append("电池优化：").append(ignoreBat ? "已放行" : "❌ 未放行（息屏后会被冻结）").append('\n');
+        boolean exact = true;
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                android.app.AlarmManager am =
+                        (android.app.AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+                exact = am != null && am.canScheduleExactAlarms();
+            }
+        } catch (Throwable ignored) {
+        }
+        b.append("精确闹钟：").append(exact ? "可用（每 15 分钟看一次）" : "❌ 不可用（被系统限制）").append('\n');
         b.append("App 在前台：").append(inForeground ? "是（此时不弹通知）" : "否");
         if (lastErr != null && !lastErr.isEmpty()) {
             b.append("\n最近错误：").append(lastErr);
@@ -110,7 +120,7 @@ public class NotifyService extends Service {
         return b.toString();
     }
 
-    /** 立刻发一条测试通知：验"权限 + 通道"通不通，跟轮询无关 */
+    /** 立刻发一条测试通知：验"权限 + 通道"通不通，跟连接无关 */
     public static boolean postTest(Context ctx) {
         try {
             android.app.NotificationManager nm =
@@ -139,6 +149,10 @@ public class NotifyService extends Service {
     private long cursor = -1;
     private long backoff = 3000;
     private SharedPreferences sp;
+    private WsClient ws;
+    private long meId = 0;
+    /** 房间 id → {名字, 类型}，从 hello / /api/rooms 拿，通知标题要用 */
+    private final Map<Long, String[]> rooms = new HashMap<>();
 
     @Override
     public IBinder onBind(Intent i) { return null; }
@@ -156,11 +170,12 @@ public class NotifyService extends Service {
         running = true;
         alive = true;
         startForegroundCompat();
-        worker = new Thread(this::loop, "amo-notify-poll");
+        NotifAlarm.schedule(this);          // 看门狗：每 15 分钟确认一次还活着
+        worker = new Thread(this::loop, "amo-notify");
         worker.setDaemon(true);
         worker.start();
         Log.i(TAG, "服务启动");
-        return START_STICKY;   // 被系统杀掉后尽量拉回来
+        return START_STICKY;
     }
 
     @Override
@@ -168,6 +183,8 @@ public class NotifyService extends Service {
         running = false;
         alive = false;
         loopAlive = false;
+        connMode = "未连接";
+        if (ws != null) ws.close();
         if (worker != null) worker.interrupt();
         Log.i(TAG, "服务停止");
         super.onDestroy();
@@ -219,13 +236,14 @@ public class NotifyService extends Service {
         return PendingIntent.getActivity(this, reqCode, it, flags);
     }
 
-    private void notifyMsg(int room, String roomName, String roomKind, String nick,
+    private void notifyMsg(long room, String roomName, String roomKind, String nick,
                            String kind, String body) {
         String title, text;
         String preview = "image".equals(kind) ? "[图片]"
                 : "file".equals(kind) ? "[文件]"
-                : "revoked".equals(kind) ? "消息已撤回" : body;
-        if (preview != null && preview.length() > 120) preview = preview.substring(0, 120) + "…";
+                : "revoked".equals(kind) ? "消息已撤回"
+                : (body == null ? "" : body);
+        if (preview.length() > 120) preview = preview.substring(0, 120) + "…";
         if ("dm".equals(roomKind) || roomName == null || roomName.isEmpty()) {
             title = nick;
             text = preview;
@@ -242,10 +260,11 @@ public class NotifyService extends Service {
                 .setAutoCancel(true)
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
-                .setContentIntent(openApp(String.valueOf(room), room));
+                .setContentIntent(openApp(String.valueOf(room), (int) room));
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         try {
-            nm.notify(1000 + (room % 90000), b.build());
+            nm.notify(1000 + (int) (room % 90000), b.build());
+            notifyCount++;
         } catch (SecurityException e) {
             Log.w(TAG, "没有通知权限，跳过：" + e.getMessage());
         }
@@ -255,6 +274,7 @@ public class NotifyService extends Service {
 
     private void loop() {
         loopAlive = true;
+        int wsFails = 0;
         while (running) {
             String token = sp.getString("token", "");
             if (token == null || token.isEmpty()) {
@@ -263,55 +283,24 @@ public class NotifyService extends Service {
                 return;
             }
             try {
-                if (cursor < 0) cursor = sp.getLong("cursor", -1);
-                if (cursor < 0) {
-                    // 第一次：只取当前游标，不要把历史消息全弹一遍
-                    JSONObject o = get("/api/feed?cursor=0&timeout=0", token);
-                    cursor = o.optLong("cursor", 0);
-                    sp.edit().putLong("cursor", cursor).apply();
-                    backoff = 3000;
-                    continue;
+                if (wsFails < 3) {
+                    runWs(token);              // 主路径：长连接，正常情况一直不返回
+                    wsFails = 0;
+                } else {
+                    Log.i(TAG, "WS 连不上 3 次，改用长轮询兜底");
+                    runLongPoll(token);        // 兜底：一轮 240 秒
+                    wsFails = 0;
                 }
-                JSONObject o = get("/api/feed?cursor=" + cursor + "&timeout=" + HOLD_SEC, token);
-                long next = o.optLong("cursor", cursor);
-                JSONArray ms = o.optJSONArray("messages");
-                if (ms != null && ms.length() > 0) {
-                    // 同一批里同一个会话只发一条通知，显示最后一条（有计数感）
-                    Map<Integer, JSONObject> last = new LinkedHashMap<>();
-                    for (int i = 0; i < ms.length(); i++) {
-                        JSONObject m = ms.optJSONObject(i);
-                        if (m == null || m.optBoolean("mine", false)) continue;
-                        last.put(m.optInt("room"), m);
-                    }
-                    lastMsgAt = System.currentTimeMillis();
-                    if (!inForeground) {
-                        for (Map.Entry<Integer, JSONObject> e : last.entrySet()) {
-                            JSONObject m = e.getValue();
-                            notifyCount++;
-                            notifyMsg(e.getKey(), m.optString("room_name", ""),
-                                    m.optString("room_kind", ""), m.optString("nick", ""),
-                                    m.optString("kind", "text"), m.optString("body", ""));
-                        }
-                    }
-                }
-                if (next > cursor) {
-                    cursor = next;
-                    sp.edit().putLong("cursor", cursor).apply();
-                }
-                pollCount++;
-                lastOkAt = System.currentTimeMillis();
-                lastErr = "";
-                backoff = 3000;
             } catch (Exception e) {
                 String msg = String.valueOf(e.getMessage());
                 lastErr = msg.length() > 160 ? msg.substring(0, 160) : msg;
-                Log.w(TAG, "轮询失败（" + backoff + "ms 后重试）：" + msg);
+                wsFails++;
                 if (msg.contains("401") || msg.contains("403")) {
-                    // token 失效了（被换/被删/退出登录）：别死循环，等下次登录再起
-                    Log.i(TAG, "token 失效，停服务");
+                    Log.i(TAG, "token 失效（" + msg + "），停服务");
                     stopSelf();
                     return;
                 }
+                Log.w(TAG, "连接失败（" + backoff + "ms 后重试，wsFails=" + wsFails + "）：" + msg);
                 try {
                     Thread.sleep(backoff);
                 } catch (InterruptedException ie) {
@@ -322,10 +311,143 @@ public class NotifyService extends Service {
         }
     }
 
-    private JSONObject get(String path, String token) throws Exception {
+    /** 主路径：WebSocket 长连接。正常情况一直挂在这里，断线才抛异常返回。 */
+    private void runWs(String token) throws Exception {
+        String base = BuildConfig.SERVER_URL;
+        String wsUrl = (base.startsWith("https") ? "wss" : "ws")
+                + base.substring(base.indexOf("://") + 3)
+                + "/ws?token=" + URLEncoder.encode(token, "UTF-8");
+        WsClient c = new WsClient(wsUrl);
+        c.connect(20000);
+        // 握手的 20 秒超时是给 connect 用的；连接建立后要改成"空闲这么久才发心跳"，
+        // 否则每 20 秒就超时一次 → 每 20 秒一个 ping，比长轮询还费电。
+        c.setTimeout(WS_IDLE_MS);
+        ws = c;
+        connMode = "WebSocket（长连接）";
+        lastOkAt = System.currentTimeMillis();
+        lastErr = "";
+        backoff = 3000;
+        Log.i(TAG, "WS 已连接");
+        try {
+            while (running) {
+                String txt;
+                try {
+                    txt = c.readText();
+                } catch (SocketTimeoutException te) {
+                    // 4~5 分钟没数据 → 发心跳，确认连接还活着
+                    c.sendPing();
+                    lastOkAt = System.currentTimeMillis();
+                    pollCount++;
+                    continue;
+                }
+                if (txt == null) continue;
+                JSONObject o = new JSONObject(txt);
+                String t = o.optString("t");
+                if ("hello".equals(t)) {
+                    JSONObject me = o.optJSONObject("user");
+                    if (me != null) meId = me.optLong("id", 0);
+                    applyRooms(o.optJSONArray("rooms"));
+                    pollCount++;
+                    lastOkAt = System.currentTimeMillis();
+                } else if ("msg".equals(t)) {
+                    onWsMsg(o.optJSONObject("m"));
+                    pollCount++;
+                    lastOkAt = System.currentTimeMillis();
+                } else if ("room_new".equals(t)) {
+                    refreshRooms(token);
+                }
+                // presence / typing / patch / members_changed：通知用不上，忽略
+            }
+        } finally {
+            c.close();
+            ws = null;
+            connMode = "未连接";
+        }
+    }
+
+    private void applyRooms(JSONArray arr) {
+        if (arr == null) return;
+        rooms.clear();
+        for (int i = 0; i < arr.length(); i++) {
+            JSONObject r = arr.optJSONObject(i);
+            if (r == null) continue;
+            long id = r.optLong("id");
+            String kind = r.optString("kind", "");
+            // 私聊房名是"创建者视角的对方昵称"，对接收方是错的，所以用 peer_nick
+            String name = "dm".equals(kind) ? r.optString("peer_nick", "") : r.optString("name", "");
+            rooms.put(id, new String[]{name, kind});
+        }
+    }
+
+    /** 新会话出现时刷新房间表（私聊通知要用对方昵称当标题） */
+    private void refreshRooms(String token) {
+        try {
+            JSONObject o = get("/api/rooms", token, 15000);
+            applyRooms(o.optJSONArray("rooms"));
+        } catch (Exception e) {
+            Log.w(TAG, "刷新房间失败: " + e.getMessage());
+        }
+    }
+
+    private void onWsMsg(JSONObject m) {
+        if (m == null) return;
+        long room = m.optLong("room");
+        long user = m.optLong("user");
+        if (meId != 0 && user == meId) return;   // 自己发的
+        lastMsgAt = System.currentTimeMillis();
+        if (inForeground) return;                // 在前台：网页自己显示
+        String[] meta = rooms.get(room);
+        String name = meta == null ? "" : meta[0];
+        String kind = meta == null ? "" : meta[1];
+        notifyMsg(room, name, kind, m.optString("nick", ""),
+                m.optString("kind", "text"), m.optString("body", ""));
+    }
+
+    /** 兜底路径：长轮询。WS 走不通时用一轮。 */
+    private void runLongPoll(String token) throws Exception {
+        connMode = "长轮询（兜底）";
+        if (cursor < 0) cursor = sp.getLong("cursor", -1);
+        if (cursor < 0) {
+            JSONObject o = get("/api/feed?cursor=0&timeout=0", token, 20000);
+            cursor = o.optLong("cursor", 0);
+            sp.edit().putLong("cursor", cursor).apply();
+            return;
+        }
+        JSONObject o = get("/api/feed?cursor=" + cursor + "&timeout=" + HOLD_SEC, token,
+                HOLD_SEC * 1000 + 60000);
+        long next = o.optLong("cursor", cursor);
+        JSONArray ms = o.optJSONArray("messages");
+        if (ms != null && ms.length() > 0) {
+            Map<Integer, JSONObject> last = new LinkedHashMap<>();
+            for (int i = 0; i < ms.length(); i++) {
+                JSONObject m = ms.optJSONObject(i);
+                if (m == null || m.optBoolean("mine", false)) continue;
+                last.put(m.optInt("room"), m);
+            }
+            lastMsgAt = System.currentTimeMillis();
+            if (!inForeground) {
+                for (Map.Entry<Integer, JSONObject> e : last.entrySet()) {
+                    JSONObject m = e.getValue();
+                    notifyMsg(e.getKey(), m.optString("room_name", ""),
+                            m.optString("room_kind", ""), m.optString("nick", ""),
+                            m.optString("kind", "text"), m.optString("body", ""));
+                }
+            }
+        }
+        if (next > cursor) {
+            cursor = next;
+            sp.edit().putLong("cursor", cursor).apply();
+        }
+        pollCount++;
+        lastOkAt = System.currentTimeMillis();
+        lastErr = "";
+        backoff = 3000;
+    }
+
+    private JSONObject get(String path, String token, int readTimeoutMs) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(BuildConfig.SERVER_URL + path).openConnection();
         c.setConnectTimeout(15000);
-        c.setReadTimeout(HOLD_SEC * 1000 + 60000);   // 服务端最多挂 HOLD_SEC 秒，再留 60 秒余量
+        c.setReadTimeout(readTimeoutMs);
         c.setRequestProperty("Authorization", "Bearer " + token);
         c.setRequestProperty("Accept", "application/json");
         try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
