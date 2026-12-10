@@ -23,7 +23,125 @@ func handleUsers(w http.ResponseWriter, r *http.Request, u *User) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"users": users, "online": hub.onlineUsers()})
+	// 给每个人带上"我和他什么关系"：friend 已经是好友 / in 他申请了我 / out 我申请了他 / 空 没关系
+	rel := myFriendRows(u.ID)
+	type item struct {
+		User
+		Rel     string `json:"rel"`
+		CanChat bool   `json:"can_chat"` // 我能不能直接开聊
+		IsAdmin bool   `json:"is_admin"`
+	}
+	out := make([]item, 0, len(users))
+	for _, x := range users {
+		if x.ID == u.ID {
+			continue
+		}
+		it := item{User: x, Rel: rel[x.ID], CanChat: canDM(u, &x), IsAdmin: x.IsAdmin()}
+		out = append(out, it)
+	}
+	writeJSON(w, 200, map[string]any{
+		"users": out, "online": hub.onlineUsers(), "me_admin": u.IsAdmin(),
+	})
+}
+
+// ---- 好友 ----
+
+func handleFriends(w http.ResponseWriter, r *http.Request, u *User) {
+	friends, err := listFriends(u.ID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	reqs, err := listFriendRequests(u.ID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"friends": friends, "requests": reqs, "admin": u.IsAdmin()})
+}
+
+func friendTarget(w http.ResponseWriter, r *http.Request, u *User) (*User, bool) {
+	var req struct {
+		UserID int64 `json:"user_id"`
+	}
+	if err := readJSON(r, &req); err != nil || req.UserID <= 0 {
+		writeErr(w, 400, "参数错误")
+		return nil, false
+	}
+	if req.UserID == u.ID {
+		writeErr(w, 400, "不能加自己")
+		return nil, false
+	}
+	peer, err := userByID(req.UserID)
+	if err != nil {
+		writeErr(w, 404, "用户不存在")
+		return nil, false
+	}
+	return peer, true
+}
+
+func handleFriendRequest(w http.ResponseWriter, r *http.Request, u *User) {
+	peer, ok := friendTarget(w, r, u)
+	if !ok {
+		return
+	}
+	st, err := requestFriend(u.ID, peer.ID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if b, e := json.Marshal(map[string]any{"t": "friends_changed"}); e == nil {
+		hub.pushTo([]int64{peer.ID}, b)
+		if st == "accepted" {
+			hub.pushTo([]int64{u.ID}, b)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"status": st})
+}
+
+func handleFriendAccept(w http.ResponseWriter, r *http.Request, u *User) {
+	peer, ok := friendTarget(w, r, u)
+	if !ok {
+		return
+	}
+	if err := acceptFriend(u.ID, peer.ID); err != nil {
+		writeErr(w, 404, "没有待处理的申请")
+		return
+	}
+	if b, e := json.Marshal(map[string]any{"t": "friends_changed"}); e == nil {
+		hub.pushTo([]int64{u.ID, peer.ID}, b)
+	}
+	writeJSON(w, 200, map[string]any{"status": "accepted"})
+}
+
+func handleFriendReject(w http.ResponseWriter, r *http.Request, u *User) {
+	peer, ok := friendTarget(w, r, u)
+	if !ok {
+		return
+	}
+	// 只能拒绝"别人申请我的"，不能拿这个接口删好友
+	st, by := friendState(u.ID, peer.ID)
+	if st != "pending" || by == u.ID {
+		writeErr(w, 404, "没有待处理的申请")
+		return
+	}
+	_ = dropFriend(u.ID, peer.ID)
+	if b, e := json.Marshal(map[string]any{"t": "friends_changed"}); e == nil {
+		hub.pushTo([]int64{peer.ID}, b)
+	}
+	writeJSON(w, 200, map[string]any{"status": "rejected"})
+}
+
+func handleFriendRemove(w http.ResponseWriter, r *http.Request, u *User) {
+	peer, ok := friendTarget(w, r, u)
+	if !ok {
+		return
+	}
+	_ = dropFriend(u.ID, peer.ID)
+	if b, e := json.Marshal(map[string]any{"t": "friends_changed"}); e == nil {
+		hub.pushTo([]int64{peer.ID}, b)
+	}
+	writeJSON(w, 200, map[string]any{"status": "removed"})
 }
 
 // ---- 房间 ----
@@ -59,6 +177,11 @@ func handleDMRoom(w http.ResponseWriter, r *http.Request, u *User) {
 		writeJSON(w, 200, map[string]any{"room_id": id, "existing": true})
 		return
 	}
+	// 没有现成房间才校验权限：已有房间说明本来就在聊，不能把人锁在外面
+	if !canDM(u, peer) {
+		writeErr(w, 403, "你们还不是好友，先发好友申请")
+		return
+	}
 	rm, err := createRoom(peer.Nickname, "dm", key, u.ID, []int64{u.ID, peer.ID})
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -85,9 +208,18 @@ func handleGroupRoom(w http.ResponseWriter, r *http.Request, u *User) {
 	}
 	ids := []int64{u.ID}
 	for _, id := range req.Members {
-		if id != 0 && id != u.ID {
-			ids = append(ids, id)
+		if id == 0 || id == u.ID {
+			continue
 		}
+		peer, err := userByID(id)
+		if err != nil {
+			continue
+		}
+		if !u.IsAdmin() && !areFriends(u.ID, peer.ID) {
+			writeErr(w, 403, "只能把好友拉进群："+peer.Nickname)
+			return
+		}
+		ids = append(ids, id)
 	}
 	rm, err := createRoom(req.Name, "group", "", u.ID, ids)
 	if err != nil {

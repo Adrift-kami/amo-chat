@@ -26,6 +26,10 @@ const S = {
   autoScroll: false, // 正在由代码自己滚动：这段期间的 scroll 事件不算"用户翻走了"
   replyTo: 0,        // 正在引用的消息 id
   editing: 0,        // 正在编辑的消息 id
+  friends: [],       // 我的好友
+  requests: [],      // 别人申请加我的
+  meAdmin: false,    // 我是不是管理员
+  sheetKind: '',     // 当前面板种类（好友变化时要重画）
 };
 
 /* ---------------- 工具 ---------------- */
@@ -220,6 +224,8 @@ function enter(d) {
   nv.id = 'myAvatar';
   av.replaceWith(nv);
   showApp();
+  refreshUsers();
+  refreshFriends();
   renderRooms();
   connectWS();
 }
@@ -287,6 +293,10 @@ function handleEvent(d) {
     case 'room_new':
       refreshRooms();
       if (d.kind === 'dm' && d.peer_id) toast('新的私聊');
+      break;
+    case 'friends_changed':
+      refreshFriends();
+      refreshUsers();
       break;
   }
 }
@@ -789,41 +799,172 @@ function openSheet(title, body) {
   b.appendChild(body);
   $('#sheet').classList.remove('hidden');
 }
-$('#sheetClose').onclick = () => $('#sheet').classList.add('hidden');
-$('#sheet').onclick = (e) => { if (e.target.id === 'sheet') $('#sheet').classList.add('hidden'); };
+$('#sheetClose').onclick = () => closeSheet();
+$('#sheet').onclick = (e) => { if (e.target.id === 'sheet') closeSheet(); };
 
-$('#btnNew').onclick = () => {
-  const body = el('div');
-  const others = S.users.filter((u) => u.id !== S.me.id);
-  if (!others.length) {
-    body.appendChild(el('div', 'empty', '还没有别人注册\n把邀请码发给他'));
+function closeSheet() {
+  S.sheetKind = '';
+  $('#sheet').classList.add('hidden');
+}
+
+/* ---------------- 好友 ---------------- */
+
+function updateFriendBadge() {
+  const b = $('#newBadge');
+  if (!b) return;
+  const n = S.requests.length;
+  b.textContent = n > 9 ? '9+' : String(n);
+  b.classList.toggle('hidden', n === 0);
+}
+
+async function refreshFriends() {
+  try {
+    const d = await api('/api/friends');
+    S.friends = d.friends || [];
+    S.requests = d.requests || [];
+    S.meAdmin = !!d.admin;
+    updateFriendBadge();
+    // 正开着面板就顺手刷新，别让人看着旧列表
+    if (S.sheetKind === 'new' && !$('#sheet').classList.contains('hidden')) openNewSheet();
+  } catch (e) { /* 静默：好友列表拉不到不该影响聊天 */ }
+}
+
+async function refreshUsers() {
+  try {
+    const d = await api('/api/users');
+    S.users = d.users || [];
+    if (d.online) S.online = new Set(d.online);
+    S.meAdmin = !!d.me_admin;
+    updateFriendBadge();
+    renderRooms();
+  } catch (e) {}
+}
+
+function pickRow(u, subText) {
+  const row = el('div', 'pick');
+  row.appendChild(makeAvatar(u, 'sm'));
+  const info = el('div', 'pick-info');
+  const nm = el('div', 'pick-name');
+  nm.appendChild(el('span', '', u.nickname));
+  if (u.role === 'admin' || u.is_admin) nm.appendChild(el('span', 'tag', '管理'));
+  info.appendChild(nm);
+  if (subText) info.appendChild(el('div', 'sub', subText));
+  row.appendChild(info);
+  return row;
+}
+
+function miniBtn(text, cls, fn) {
+  const b = el('button', 'mini' + (cls ? ' ' + cls : ''), text);
+  b.onclick = (e) => { e.stopPropagation(); fn(); };
+  return b;
+}
+
+async function startDM(u) {
+  try {
+    const d = await api('/api/rooms/dm', { method: 'POST', body: { user_id: u.id } });
+    closeSheet();
+    await refreshRooms();
+    openRoom(d.room_id);
+  } catch (e) {
+    toast(e.message);
+    // 多半是"还不是好友"：把面板刷成最新状态
+    refreshFriends(); refreshUsers();
   }
-  for (const u of others) {
-    const row = el('div', 'pick');
-    row.appendChild(makeAvatar(u, 'sm'));
-    const info = el('div', 'pick-info');
-    info.appendChild(el('div', 'pick-name', u.nickname));
-    info.appendChild(el('div', 'sub', '@' + u.username));
-    row.appendChild(info);
-    const dot = el('div', 'online' + (S.online.has(u.id) ? ' on' : ''));
-    row.appendChild(dot);
-    row.onclick = async () => {
-      try {
-        const d = await api('/api/rooms/dm', { method: 'POST', body: { user_id: u.id } });
-        $('#sheet').classList.add('hidden');
-        await refreshRooms();
-        openRoom(d.room_id);
-      } catch (e) { toast(e.message); }
-    };
+}
+
+async function addFriend(u) {
+  try {
+    const d = await api('/api/friends/request', { method: 'POST', body: { user_id: u.id } });
+    toast(d.status === 'accepted' ? `你和 ${u.nickname} 已经是好友了` : '好友申请已发出，等对方同意');
+    await refreshFriends();
+    await refreshUsers();
+  } catch (e) { toast(e.message); }
+}
+
+$('#btnNew').onclick = () => openNewSheet();
+
+function openNewSheet() {
+  S.sheetKind = 'new';
+  const body = el('div');
+
+  // 1) 待处理的好友申请
+  if (S.requests.length) {
+    body.appendChild(el('div', 'sheet-sec', `好友请求（${S.requests.length}）`));
+    for (const u of S.requests) {
+      const row = pickRow(u, '想加你为好友');
+      row.appendChild(miniBtn('同意', 'ok', async () => {
+        try {
+          await api('/api/friends/accept', { method: 'POST', body: { user_id: u.id } });
+          toast('你们已经是好友了');
+          await refreshFriends(); await refreshUsers();
+        } catch (e) { toast(e.message); }
+      }));
+      row.appendChild(miniBtn('拒绝', '', async () => {
+        try {
+          await api('/api/friends/reject', { method: 'POST', body: { user_id: u.id } });
+          await refreshFriends(); await refreshUsers();
+        } catch (e) { toast(e.message); }
+      }));
+      body.appendChild(row);
+    }
+  }
+
+  // 2) 好友
+  body.appendChild(el('div', 'sheet-sec', S.friends.length ? `好友（${S.friends.length}）` : '好友'));
+  if (!S.friends.length) {
+    body.appendChild(el('div', 'empty-sm', S.meAdmin
+      ? '还没有好友。你是管理员，下面任何人都能直接聊。'
+      : '还没有好友。在下面找人加好友，同意之后就能聊了。'));
+  }
+  for (const u of S.friends) {
+    const row = pickRow(u, '@' + u.username);
+    row.appendChild(el('div', 'online' + (S.online.has(u.id) ? ' on' : '')));
+    row.onclick = () => startDM(u);
     body.appendChild(row);
   }
+
+  // 3) 其他人
+  // rel==='in' 的人已经在上面"好友请求"里了，这里不再重复出现
+  const rest = S.users.filter((u) => u.id !== S.me.id && u.rel !== 'friend' && u.rel !== 'in');
+  if (rest.length) {
+    body.appendChild(el('div', 'sheet-sec',
+      S.meAdmin ? '其他人（管理员可以直接聊）' : '其他人（加好友之后才能聊）'));
+    for (const u of rest) {
+      const sub = u.rel === 'out' ? '已经申请了，等对方同意'
+        : u.rel === 'in' ? '对方申请加你（在上面处理）'
+          : '@' + u.username;
+      const row = pickRow(u, sub);
+      if (S.meAdmin) {
+        row.appendChild(miniBtn('发消息', 'ok', () => startDM(u)));
+      } else if (u.rel === 'out') {
+        row.appendChild(el('span', 'tag', '已申请'));
+      } else if (u.rel === 'in') {
+        row.appendChild(el('span', 'tag', '待处理'));
+      } else {
+        row.appendChild(miniBtn('加好友', '', () => addFriend(u)));
+      }
+      // 点整行也要有反应，别做成死区
+      row.onclick = () => {
+        if (S.meAdmin) return startDM(u);
+        if (u.rel === 'out') return toast('已经申请过了，等' + u.nickname + '同意');
+        if (u.rel === 'in') return toast('对方申请加你，点上面的『同意』');
+        return toast('还不是好友——先加好友才能聊天');
+      };
+      body.appendChild(row);
+    }
+  }
+
+  if (!rest.length && !S.friends.length && !S.requests.length) {
+    body.appendChild(el('div', 'empty', '还没有别人注册\n把邀请码发给他'));
+  }
+
   const actions = el('div', 'sheet-actions');
   const g = el('button', 'ghost', '建立一个群聊');
   g.onclick = openGroupSheet;
   actions.appendChild(g);
   body.appendChild(actions);
   openSheet('发起聊天', body);
-};
+}
 
 function openGroupSheet() {
   const body = el('div');
@@ -835,7 +976,8 @@ function openGroupSheet() {
   body.appendChild(field);
 
   const chosen = new Set();
-  const others = S.users.filter((u) => u.id !== S.me.id);
+  // 普通用户只能拉好友进群（服务端也会拦），管理员不限
+  const others = S.users.filter((u) => u.id !== S.me.id && (S.meAdmin || u.rel === 'friend'));
   for (const u of others) {
     const row = el('div', 'pick');
     const ck = el('div', 'check');

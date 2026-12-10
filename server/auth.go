@@ -157,6 +157,14 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 空系统里第一个注册的人自动是管理员，不然没人能管
+	if _, err := db.Exec(`UPDATE users SET role='admin'
+		WHERE id=? AND (SELECT COUNT(*) FROM users WHERE role='admin')=0`, u.ID); err == nil {
+		if ru, e := userByID(u.ID); e == nil {
+			u = ru
+		}
+	}
+
 	tk := randomToken()
 	if err := createSession(u.ID, tk); err != nil {
 		writeErr(w, 500, "内部错误")

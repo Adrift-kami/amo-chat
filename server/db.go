@@ -26,8 +26,19 @@ CREATE TABLE IF NOT EXISTS users (
   nickname   TEXT NOT NULL,
   pwd        TEXT NOT NULL,
   avatar     TEXT NOT NULL DEFAULT '',
+  role       TEXT NOT NULL DEFAULT 'user',
   created_at INTEGER NOT NULL
 );
+-- 好友关系：a_id < b_id 保证一对人只有一行，避免正反两条重复
+CREATE TABLE IF NOT EXISTS friends (
+  a_id       INTEGER NOT NULL,
+  b_id       INTEGER NOT NULL,
+  status     TEXT NOT NULL DEFAULT 'pending',  -- pending | accepted
+  req_by     INTEGER NOT NULL,                 -- 谁发起的申请
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (a_id, b_id)
+);
+CREATE INDEX IF NOT EXISTS idx_friends_b ON friends(b_id);
 CREATE TABLE IF NOT EXISTS invites (
   code       TEXT PRIMARY KEY,
   used_by    INTEGER NOT NULL DEFAULT 0,
@@ -76,7 +87,10 @@ type User struct {
 	Username string `json:"username"`
 	Nickname string `json:"nickname"`
 	Avatar   string `json:"avatar"`
+	Role     string `json:"role,omitempty"` // admin | user（空 = user）
 }
+
+func (u *User) IsAdmin() bool { return u != nil && u.Role == "admin" }
 
 type Room struct {
 	ID         int64  `json:"id"`
@@ -164,7 +178,196 @@ func migrate() error {
 		}
 		log.Printf("migrate: messages.%s 已补上", a.col)
 	}
+
+	// users.role
+	haveRole := false
+	urows, err := db.Query(`PRAGMA table_info(users)`)
+	if err != nil {
+		return err
+	}
+	for urows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt any
+		if err := urows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			urows.Close()
+			return err
+		}
+		if name == "role" {
+			haveRole = true
+		}
+	}
+	urows.Close()
+	if !haveRole {
+		if _, err := db.Exec(`ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`); err != nil {
+			return fmt.Errorf("migrate users.role: %w", err)
+		}
+		log.Printf("migrate: users.role 已补上")
+	}
+
+	// 保证系统里至少有一个管理员：一个都没有就把最早注册的那个提上来
+	var admins int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE role='admin'`).Scan(&admins); err == nil && admins == 0 {
+		var first int64
+		if err := db.QueryRow(`SELECT id FROM users ORDER BY id LIMIT 1`).Scan(&first); err == nil {
+			if _, err := db.Exec(`UPDATE users SET role='admin' WHERE id=?`, first); err == nil {
+				log.Printf("migrate: 没有管理员，已把最早的用户 id=%d 提为管理员", first)
+			}
+		}
+	}
 	return nil
+}
+
+// ---- 好友 ----
+
+func pairAB(x, y int64) (int64, int64) {
+	if x < y {
+		return x, y
+	}
+	return y, x
+}
+
+// friendState 返回 "accepted" / "pending" / ""（没关系），以及谁发起的
+func friendState(x, y int64) (string, int64) {
+	a, b := pairAB(x, y)
+	var st string
+	var by int64
+	if err := db.QueryRow(`SELECT status,req_by FROM friends WHERE a_id=? AND b_id=?`, a, b).
+		Scan(&st, &by); err != nil {
+		return "", 0
+	}
+	return st, by
+}
+
+func areFriends(x, y int64) bool {
+	st, _ := friendState(x, y)
+	return st == "accepted"
+}
+
+// myFriendRows 返回 {对方id: friend|in|out}
+func myFriendRows(me int64) map[int64]string {
+	out := map[int64]string{}
+	rows, err := db.Query(`SELECT a_id,b_id,status,req_by FROM friends WHERE a_id=? OR b_id=?`, me, me)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var a, b, by int64
+		var st string
+		if rows.Scan(&a, &b, &st, &by) != nil {
+			continue
+		}
+		other := a
+		if other == me {
+			other = b
+		}
+		switch {
+		case st == "accepted":
+			out[other] = "friend"
+		case by == me:
+			out[other] = "out" // 我申请了，等对方同意
+		default:
+			out[other] = "in" // 对方申请了我，等我处理
+		}
+	}
+	return out
+}
+
+// requestFriend 发好友申请；如果对方已经申请过我，直接成为好友
+func requestFriend(from, to int64) (string, error) {
+	if from == to {
+		return "", errors.New("不能加自己")
+	}
+	st, by := friendState(from, to)
+	switch st {
+	case "accepted":
+		return "accepted", nil
+	case "pending":
+		if by == to {
+			if err := acceptFriend(from, to); err != nil {
+				return "", err
+			}
+			return "accepted", nil
+		}
+		return "pending", nil
+	}
+	a, b := pairAB(from, to)
+	_, err := db.Exec(`INSERT INTO friends(a_id,b_id,status,req_by,created_at) VALUES(?,?,'pending',?,?)`,
+		a, b, from, now())
+	return "pending", err
+}
+
+func acceptFriend(me, other int64) error {
+	a, b := pairAB(me, other)
+	res, err := db.Exec(`UPDATE friends SET status='accepted' WHERE a_id=? AND b_id=? AND status='pending'`, a, b)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errNotFound
+	}
+	return nil
+}
+
+// 拒绝/删除都只是删掉这条关系
+func dropFriend(me, other int64) error {
+	a, b := pairAB(me, other)
+	_, err := db.Exec(`DELETE FROM friends WHERE a_id=? AND b_id=?`, a, b)
+	return err
+}
+
+func listFriends(me int64) ([]User, error) {
+	rows, err := db.Query(`SELECT u.id,u.username,u.nickname,u.avatar,u.role
+		FROM friends f JOIN users u
+		  ON u.id = CASE WHEN f.a_id=? THEN f.b_id ELSE f.a_id END
+		WHERE f.status='accepted' AND (f.a_id=? OR f.b_id=?)
+		ORDER BY u.nickname`, me, me, me)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []User{}
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// listFriendRequests 别人申请加我、还没处理
+func listFriendRequests(me int64) ([]User, error) {
+	rows, err := db.Query(`SELECT u.id,u.username,u.nickname,u.avatar,u.role
+		FROM friends f JOIN users u ON u.id=f.req_by
+		WHERE f.status='pending' AND f.req_by<>? AND (f.a_id=? OR f.b_id=?)
+		ORDER BY f.created_at DESC`, me, me, me)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []User{}
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// canDM：管理员随便聊；普通用户只能聊好友
+func canDM(me *User, peer *User) bool {
+	if me == nil || peer == nil {
+		return false
+	}
+	if me.IsAdmin() {
+		return true // 管理员可以主动找任何人
+	}
+	return areFriends(me.ID, peer.ID)
 }
 
 func openDB(path string) error {
@@ -204,13 +407,13 @@ func createUser(username, nickname, pwdHash string) (*User, error) {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	return &User{ID: id, Username: username, Nickname: nickname}, nil
+	return &User{ID: id, Username: username, Nickname: nickname, Role: "user"}, nil
 }
 
 func userByID(id int64) (*User, error) {
 	u := &User{}
-	err := db.QueryRow(`SELECT id,username,nickname,avatar FROM users WHERE id=?`, id).
-		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar)
+	err := db.QueryRow(`SELECT id,username,nickname,avatar,role FROM users WHERE id=?`, id).
+		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNotFound
 	}
@@ -220,8 +423,8 @@ func userByID(id int64) (*User, error) {
 func userAuthByName(username string) (*User, string, error) {
 	u := &User{}
 	var pwd string
-	err := db.QueryRow(`SELECT id,username,nickname,avatar,pwd FROM users WHERE username=?`, username).
-		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &pwd)
+	err := db.QueryRow(`SELECT id,username,nickname,avatar,role,pwd FROM users WHERE username=?`, username).
+		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role, &pwd)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", errNotFound
 	}
@@ -229,7 +432,7 @@ func userAuthByName(username string) (*User, string, error) {
 }
 
 func allUsers() ([]User, error) {
-	rows, err := db.Query(`SELECT id,username,nickname,avatar FROM users ORDER BY id`)
+	rows, err := db.Query(`SELECT id,username,nickname,avatar,role FROM users ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +440,7 @@ func allUsers() ([]User, error) {
 	out := []User{}
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
@@ -258,9 +461,9 @@ func userByToken(token string) (*User, error) {
 		return nil, errNotFound
 	}
 	u := &User{}
-	err := db.QueryRow(`SELECT u.id,u.username,u.nickname,u.avatar FROM sessions s
+	err := db.QueryRow(`SELECT u.id,u.username,u.nickname,u.avatar,u.role FROM sessions s
 		JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.last_seen >= ?`, token, now()-sessionTTL).
-		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar)
+		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNotFound
 	}
@@ -303,7 +506,7 @@ func isMember(roomID, userID int64) bool {
 }
 
 func roomMembers(roomID int64) ([]User, error) {
-	rows, err := db.Query(`SELECT u.id,u.username,u.nickname,u.avatar FROM members m
+	rows, err := db.Query(`SELECT u.id,u.username,u.nickname,u.avatar,u.role FROM members m
 		JOIN users u ON u.id=m.user_id WHERE m.room_id=? ORDER BY u.id`, roomID)
 	if err != nil {
 		return nil, err
@@ -312,7 +515,7 @@ func roomMembers(roomID int64) ([]User, error) {
 	out := []User{}
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role); err != nil {
 			return nil, err
 		}
 		out = append(out, u)

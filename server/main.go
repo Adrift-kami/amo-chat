@@ -24,6 +24,7 @@ var (
 	inviteOnly = flag.Bool("invite", true, "require an invite code to register")
 	genInvite  = flag.String("gen-invite", "", "create an invite code then exit")
 	webDir     = flag.String("web", "", "serve frontend from this dir instead of the embedded copy")
+	setRole    = flag.String("role", "", "设置用户角色后退出，格式 用户名:admin 或 用户名:user")
 )
 
 var hub *Hub
@@ -38,6 +39,21 @@ func main() {
 		log.Fatalf("open db: %v", err)
 	}
 
+	if *setRole != "" {
+		parts := strings.SplitN(*setRole, ":", 2)
+		if len(parts) != 2 || (parts[1] != "admin" && parts[1] != "user") {
+			log.Fatalf("-role 格式：用户名:admin 或 用户名:user")
+		}
+		res, err := db.Exec(`UPDATE users SET role=? WHERE username=?`, parts[1], parts[0])
+		if err != nil {
+			log.Fatalf("改角色失败: %v", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			log.Fatalf("没有这个用户: %s", parts[0])
+		}
+		log.Printf("%s 的角色已改为 %s", parts[0], parts[1])
+		return
+	}
 	if *genInvite != "" {
 		if err := newInvite(*genInvite); err != nil {
 			log.Fatalf("create invite: %v", err)
@@ -62,6 +78,11 @@ func main() {
 	mux.HandleFunc("POST /api/logout", auth(handleLogout))
 	mux.HandleFunc("GET /api/me", auth(handleMe))
 	mux.HandleFunc("GET /api/users", auth(handleUsers))
+	mux.HandleFunc("GET /api/friends", auth(handleFriends))
+	mux.HandleFunc("POST /api/friends/request", auth(handleFriendRequest))
+	mux.HandleFunc("POST /api/friends/accept", auth(handleFriendAccept))
+	mux.HandleFunc("POST /api/friends/reject", auth(handleFriendReject))
+	mux.HandleFunc("POST /api/friends/remove", auth(handleFriendRemove))
 	mux.HandleFunc("GET /api/rooms", auth(handleRooms))
 	mux.HandleFunc("POST /api/rooms/dm", auth(handleDMRoom))
 	mux.HandleFunc("POST /api/rooms/group", auth(handleGroupRoom))
