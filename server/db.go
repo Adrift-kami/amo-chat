@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS members (
   PRIMARY KEY (room_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS messages (
+  file_name  TEXT NOT NULL DEFAULT '',
+  file_size  INTEGER NOT NULL DEFAULT 0,
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   room_id    INTEGER NOT NULL,
   user_id    INTEGER NOT NULL,
@@ -109,6 +111,7 @@ type Room struct {
 	Kind       string `json:"kind"` // group | dm
 	Owner      int64  `json:"owner"`
 	LastBody   string `json:"last_body"`
+	LastFile   string `json:"last_file,omitempty"` // 最后一条是文件时，带上文件名
 	LastKind   string `json:"last_kind"`
 	LastTs     int64  `json:"last_ts"`
 	Unread     int64  `json:"unread"`
@@ -122,8 +125,10 @@ type Message struct {
 	ID        int64  `json:"id"`
 	Room      int64  `json:"room"`
 	User      int64  `json:"user"`
-	Kind      string `json:"kind"` // text | image | system
+	Kind      string `json:"kind"` // text | image | file | system
 	Body      string `json:"body"`
+	FileName  string `json:"file_name,omitempty"` // kind=file 时的原始文件名
+	FileSize  int64  `json:"file_size,omitempty"` // kind=file 时的大小（字节）
 	Ts        int64  `json:"ts"`
 	Nick      string `json:"nick,omitempty"`
 	Avatar    string `json:"avatar,omitempty"`
@@ -214,6 +219,19 @@ func migrate() error {
 			return fmt.Errorf("migrate users.role: %w", err)
 		}
 		log.Printf("migrate: users.role 已补上")
+	}
+
+	// messages.file_name / file_size（发文件用）
+	for _, col := range []struct{ name, ddl string }{
+		{"file_name", `ALTER TABLE messages ADD COLUMN file_name TEXT NOT NULL DEFAULT ''`},
+		{"file_size", `ALTER TABLE messages ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if !hasColumn("messages", col.name) {
+			if _, err := db.Exec(col.ddl); err != nil {
+				return fmt.Errorf("migrate messages.%s: %w", col.name, err)
+			}
+			log.Printf("migrate: messages.%s 已补上", col.name)
+		}
 	}
 
 	// users.agent_owner / agent_public / deleted
@@ -910,6 +928,7 @@ func findRoomByDMKey(key string) (int64, error) {
 func userRooms(userID int64) ([]Room, error) {
 	q := `SELECT r.id, r.name, r.kind, r.owner,
 	  COALESCE((SELECT m.body  FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),'') AS last_body,
+	  COALESCE((SELECT m.file_name FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),'') AS last_file,
 	  COALESCE((SELECT m.kind  FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),'') AS last_kind,
 	  COALESCE((SELECT m.created_at FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),0) AS last_ts,
 	  (SELECT COUNT(*) FROM messages m WHERE m.room_id=r.id AND m.id > mem.last_read AND m.user_id<>?) AS unread
@@ -923,7 +942,8 @@ func userRooms(userID int64) ([]Room, error) {
 	out := []Room{}
 	for rows.Next() {
 		var r Room
-		if err := rows.Scan(&r.ID, &r.Name, &r.Kind, &r.Owner, &r.LastBody, &r.LastKind, &r.LastTs, &r.Unread); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Kind, &r.Owner, &r.LastBody, &r.LastFile,
+			&r.LastKind, &r.LastTs, &r.Unread); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -955,6 +975,18 @@ func markRead(roomID, userID, lastID int64) {
 }
 
 // ---- 消息 ----
+
+func insertMessageFull(roomID, userID int64, kind, body, fileName string, fileSize int64, replyTo int64) (*Message, error) {
+	ts := now()
+	res, err := db.Exec(`INSERT INTO messages(room_id,user_id,kind,body,file_name,file_size,created_at,reply_to)
+		VALUES(?,?,?,?,?,?,?,?)`, roomID, userID, kind, body, fileName, fileSize, ts, replyTo)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return &Message{ID: id, Room: roomID, User: userID, Kind: kind, Body: body,
+		FileName: fileName, FileSize: fileSize, Ts: ts, ReplyTo: replyTo}, nil
+}
 
 func insertMessage(roomID, userID int64, kind, body string, replyTo int64) (*Message, error) {
 	ts := now()
@@ -1034,7 +1066,7 @@ func searchMessages(userID int64, q string, roomID int64, limit int) ([]SearchHi
 		JOIN rooms r ON r.id=m.room_id
 		JOIN members mem ON mem.room_id=m.room_id AND mem.user_id=?
 		JOIN users u ON u.id=m.user_id
-		WHERE m.revoked=0 AND m.id > mem.join_msg AND m.body LIKE ? ESCAPE '\'`
+		WHERE m.revoked=0 AND m.kind='text' AND m.id > mem.join_msg AND m.body LIKE ? ESCAPE '\'`
 	args := []any{userID, "%" + likeEscape(q) + "%"}
 	if roomID > 0 {
 		sqlStr += ` AND m.room_id=?`
@@ -1058,7 +1090,7 @@ func searchMessages(userID int64, q string, roomID int64, limit int) ([]SearchHi
 	return out, rows.Err()
 }
 
-const msgSelect = `SELECT m.id,m.room_id,m.user_id,m.kind,m.body,m.created_at,
+const msgSelect = `SELECT m.id,m.room_id,m.user_id,m.kind,m.body,m.file_name,m.file_size,m.created_at,
 	m.revoked,m.revoked_at,m.edited_at,m.reply_to,
 	u.nickname,u.avatar,
 	COALESCE(rq.body,''),COALESCE(rqu.nickname,''),COALESCE(rq.kind,''),COALESCE(rq.revoked,0)
@@ -1071,7 +1103,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 	out := []Message{}
 	for rows.Next() {
 		var m Message
-		if err := rows.Scan(&m.ID, &m.Room, &m.User, &m.Kind, &m.Body, &m.Ts,
+		if err := rows.Scan(&m.ID, &m.Room, &m.User, &m.Kind, &m.Body, &m.FileName, &m.FileSize, &m.Ts,
 			&m.Revoked, &m.RevokedAt, &m.EditedAt, &m.ReplyTo,
 			&m.Nick, &m.Avatar, &m.ReplyBody, &m.ReplyNick, &m.ReplyKind, &m.ReplyGone); err != nil {
 			return nil, err

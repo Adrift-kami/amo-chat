@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -180,7 +181,27 @@ func noCache(next http.Handler) http.Handler {
 	})
 }
 
-// filesOnly 只发真实存在的文件：目录请求一律 404，避免 /uploads/202612/ 被列出全部图片。
+// 只有这几种图片允许浏览器就地显示；其他一律当下载，防止 html/svg 之类在站内被执行
+var inlineExt = map[string]bool{
+	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true,
+}
+
+// contentDisposition 生成安全的下载头：ASCII 兜底 + RFC5987 的 UTF-8 文件名
+func contentDisposition(name string) string {
+	name = safeFileName(name)
+	if name == "" {
+		name = "文件"
+	}
+	fallback := strings.Map(func(r rune) rune {
+		if r < 32 || r > 126 || r == '"' || r == '\\' {
+			return '_'
+		}
+		return r
+	}, name)
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, fallback, url.PathEscape(name))
+}
+
+// filesOnly 只发真实存在的文件：目录请求一律 404，避免 /uploads/202612/ 被列出全部文件。
 // 文件名带随机串，知道完整 URL 才能取到。
 func filesOnly(root string) http.Handler {
 	fs := http.FileServer(http.Dir(root))
@@ -195,6 +216,11 @@ func filesOnly(root string) http.Handler {
 			return
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if !inlineExt[strings.ToLower(filepath.Ext(full))] {
+			// 非图片：强制下载 + 用 ?name= 里的原始文件名
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Disposition", contentDisposition(r.URL.Query().Get("name")))
+		}
 		fs.ServeHTTP(w, r)
 	})
 }

@@ -393,26 +393,74 @@ var imageExt = map[string]string{
 	"image/webp": ".webp",
 }
 
+const maxUpload = 50 << 20 // 50MB：图片和文件共用一个上限
+
+// safeFileName 只留给人看的名字：去掉路径、控制字符和 Windows 非法字符，限长。
+func safeFileName(s string) string {
+	s = strings.ReplaceAll(s, "\\", "/")
+	if k := strings.LastIndex(s, "/"); k >= 0 {
+		s = s[k+1:]
+	}
+	s = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 || strings.ContainsRune(`/\\:*?"<>|`, r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if s == "" {
+		s = "文件"
+	}
+	if r := []rune(s); len(r) > 80 {
+		s = string(r[:80])
+	}
+	return s
+}
+
+// safeExt 从原文件名取扩展名，只接受短的字母数字（".tar.gz" 只取 ".gz"）
+func safeExt(name string) string {
+	k := strings.LastIndex(name, ".")
+	if k < 0 {
+		return ""
+	}
+	e := strings.ToLower(name[k:])
+	if len(e) > 8 {
+		return ""
+	}
+	for _, r := range e[1:] {
+		if !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') {
+			return ""
+		}
+	}
+	return e
+}
+
 func handleUpload(w http.ResponseWriter, r *http.Request, u *User) {
-	r.Body = http.MaxBytesReader(w, r.Body, 12<<20)
-	if err := r.ParseMultipartForm(12 << 20); err != nil {
-		writeErr(w, 400, "文件太大（上限 12MB）")
+	r.Body = http.MaxBytesReader(w, r.Body, maxUpload+1<<20)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		writeErr(w, 400, "文件太大（上限 50MB）")
 		return
 	}
-	f, _, err := r.FormFile("file")
+	f, fh, err := r.FormFile("file")
 	if err != nil {
 		writeErr(w, 400, "没有收到文件")
 		return
 	}
 	defer f.Close()
 
+	orig := safeFileName(fh.Filename)
+
+	// 嗅探内容类型：认识的是图片就按图片存（能内嵌显示），其他一律当普通文件
 	head := make([]byte, 512)
 	n, _ := io.ReadFull(f, head)
 	ct := http.DetectContentType(head[:n])
-	ext, ok := imageExt[ct]
-	if !ok {
-		writeErr(w, 415, "只能发图片（jpg/png/gif/webp）")
-		return
+	ext, isImage := imageExt[ct]
+	if !isImage {
+		ext = safeExt(orig)
+		// 内容是文本却叫 .png：不能留图片扩展名，否则静态服务按扩展名当图片内嵌
+		if inlineExt[ext] {
+			ext = ".bin"
+		}
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		writeErr(w, 500, "读取失败")
@@ -434,9 +482,21 @@ func handleUpload(w http.ResponseWriter, r *http.Request, u *User) {
 		return
 	}
 	defer dst.Close()
-	if _, err := io.Copy(dst, io.LimitReader(f, 12<<20)); err != nil {
+	size, err := io.Copy(dst, io.LimitReader(f, maxUpload))
+	if err != nil {
 		writeErr(w, 500, "写入失败")
 		return
 	}
-	writeJSON(w, 200, map[string]string{"url": "/uploads/" + month + "/" + name, "type": ct})
+
+	out := map[string]any{
+		"url":   "/uploads/" + month + "/" + name,
+		"type":  ct,
+		"name":  orig,
+		"size":  size,
+		"image": isImage,
+	}
+	if !isImage {
+		out["type"] = "application/octet-stream"
+	}
+	writeJSON(w, 200, out)
 }

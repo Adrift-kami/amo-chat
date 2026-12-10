@@ -99,15 +99,21 @@
     </div>
 
     <footer class="composer">
-      <button id="btnImg" class="icon-btn" title="发图片">＋</button>
+      <button id="btnAdd" class="add-btn" title="图片或文件">＋</button>
       <textarea id="input" rows="1" placeholder="说点什么…"></textarea>
       <button id="btnSend" class="send-btn">发送</button>
-      <input type="file" id="file" accept="image/*" hidden>
+      <input type="file" id="fileImg" accept="image/*" hidden>
+      <input type="file" id="fileAny" hidden>
     </footer>
   </main>
 </div>
 
 <!-- 新建会话 / 成员 面板 -->
+<div id="addMenu" class="msg-menu hidden">
+  <button data-pick="image"><span class="mi">🖼</span>图片</button>
+  <button data-pick="file"><span class="mi">📎</span>文件</button>
+</div>
+
 <div id="sheet" class="sheet hidden">
   <div class="sheet-card">
     <div class="sheet-head">

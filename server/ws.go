@@ -27,13 +27,15 @@ const (
 )
 
 type wsIn struct {
-	T       string `json:"t"`
-	Room    int64  `json:"room"`
-	Kind    string `json:"kind"`
-	Body    string `json:"body"`
-	Temp    string `json:"temp"`
-	ID      int64  `json:"id"`
-	ReplyTo int64  `json:"reply_to"`
+	T        string `json:"t"`
+	Room     int64  `json:"room"`
+	Kind     string `json:"kind"`
+	Body     string `json:"body"`
+	Temp     string `json:"temp"`
+	ID       int64  `json:"id"`
+	ReplyTo  int64  `json:"reply_to"`
+	FileName string `json:"file_name"`
+	FileSize int64  `json:"file_size"`
 }
 
 type Client struct {
@@ -381,14 +383,14 @@ func (c *Client) onSend(in wsIn) {
 	if kind == "" {
 		kind = "text"
 	}
-	if kind != "text" && kind != "image" {
+	if kind != "text" && kind != "image" && kind != "file" {
 		return
 	}
 	body := strings.TrimSpace(in.Body)
 	if body == "" || utf8.RuneCountInString(body) > maxBodyLen {
 		return
 	}
-	if kind == "image" && !strings.HasPrefix(body, "/uploads/") {
+	if (kind == "image" || kind == "file") && !strings.HasPrefix(body, "/uploads/") {
 		return
 	}
 	// 引用：只能引用同一个房间里真实存在的消息，否则当作没引用
@@ -398,7 +400,17 @@ func (c *Client) onSend(in wsIn) {
 			replyTo = in.ReplyTo
 		}
 	}
-	m, err := insertMessage(in.Room, c.u.ID, kind, body, replyTo)
+	// 文件消息带上原始文件名和大小（文件名要清过，别让奇怪字符进库）
+	var fileName string
+	var fileSize int64
+	if kind == "file" {
+		fileName = safeFileName(in.FileName)
+		fileSize = in.FileSize
+		if fileSize < 0 || fileSize > maxUpload {
+			fileSize = 0
+		}
+	}
+	m, err := insertMessageFull(in.Room, c.u.ID, kind, body, fileName, fileSize, replyTo)
 	if err != nil {
 		log.Printf("insert message: %v", err)
 		return

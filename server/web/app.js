@@ -357,8 +357,12 @@ function onIncoming(m) {
 function bumpRoomPreview(m) {
   const r = S.rooms.find((x) => x.id === m.room);
   if (!r) return;
-  r.last_body = m.revoked ? '消息已撤回' : (m.kind === 'image' ? '[图片]' : m.body);
+  r.last_body = m.revoked ? '消息已撤回'
+    : m.kind === 'image' ? '[图片]'
+      : m.kind === 'file' ? '📎 ' + (m.file_name || '文件')
+        : m.body;
   r.last_kind = m.kind;
+  if (m.kind === 'file') r.last_file = m.file_name || ''; else r.last_file = '';
   r.last_ts = m.ts;
   if (m.room !== S.cur && m.user !== S.me.id) r.unread = (r.unread || 0) + 1;
 }
@@ -445,7 +449,9 @@ function renderRooms() {
 
   for (const r of list) {
     const name = r.kind === 'dm' ? (r.peer_nick || r.name) : r.name;
-    const preview = r.last_kind === 'image' ? '[图片]' : (r.last_body || '');
+    const preview = r.last_kind === 'image' ? '[图片]'
+      : r.last_kind === 'file' ? '📎 ' + (r.last_file || r.last_body || '文件')
+        : (r.last_body || '');
     if (q && !(name || '').toLowerCase().includes(q) && !(preview || '').toLowerCase().includes(q)) continue;
 
     const row = el('div', 'room' + (r.id === S.cur ? ' active' : ''));
@@ -644,9 +650,25 @@ function msgNode(m, prev, animate) {
 
   const quote = (m.reply_to && !m.revoked) ? makeQuote(m) : null;
 
-  const b = el('div', 'bubble' + (m.kind === 'image' ? ' img' : ''));
+  const b = el('div', 'bubble' + (m.kind === 'image' ? ' img' : '') + (m.kind === 'file' ? ' file' : ''));
   if (m.revoked) {
     b.textContent = mine ? '你撤回了一条消息' : `${m.nick || '?'} 撤回了一条消息`;
+  } else if (m.kind === 'file') {
+    if (quote) w.appendChild(quote);
+    const fname = m.file_name || '文件';
+    const a = el('a', 'file-card');
+    a.href = m.body + '?name=' + encodeURIComponent(fname);
+    a.download = fname;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.appendChild(el('span', 'file-ic', '📎'));
+    const info = el('span', 'file-info');
+    info.appendChild(el('span', 'file-name', fname));
+    const sz = fmtSize(m.file_size);
+    if (sz) info.appendChild(el('span', 'file-size', sz));
+    a.appendChild(info);
+    a.appendChild(el('span', 'file-dl', '↓'));
+    b.appendChild(a);
   } else if (m.kind === 'image') {
     // 图片消息：引用放气泡外面（图片气泡里塞引用会很怪）
     if (quote) w.appendChild(quote);
@@ -804,36 +826,81 @@ function doSend() {
   $('#btnSend').disabled = true;
 }
 
-/* 图片 */
-$('#btnImg').onclick = () => $('#file').click();
-$('#file').onchange = async (e) => {
+/* ---------------- 发图片 / 发文件 ---------------- */
+
+const MAX_UPLOAD = 50 * 1024 * 1024;
+
+function fmtSize(n) {
+  if (!n) return '';
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i += 1; }
+  return (i === 0 ? String(v) : v.toFixed(v < 10 ? 1 : 0)) + ' ' + u[i];
+}
+
+function openAddMenu() {
+  const btn = $('#btnAdd');
+  const menu = $('#addMenu');
+  menu.classList.remove('hidden');
+  const r = btn.getBoundingClientRect();
+  const mr = menu.getBoundingClientRect();
+  let top = r.top - mr.height - 8;
+  if (top < 8) top = r.bottom + 8;
+  let left = r.left;
+  if (left + mr.width > window.innerWidth - 8) left = window.innerWidth - mr.width - 8;
+  menu.style.top = Math.round(top) + 'px';
+  menu.style.left = Math.round(Math.max(8, left)) + 'px';
+}
+
+function closeAddMenu() { $('#addMenu').classList.add('hidden'); }
+
+$('#btnAdd').onclick = (e) => {
+  e.stopPropagation();
+  if ($('#addMenu').classList.contains('hidden')) openAddMenu(); else closeAddMenu();
+};
+$('#addMenu').onclick = (e) => {
+  const b = e.target.closest('button[data-pick]');
+  if (!b) return;
+  closeAddMenu();
+  if (b.dataset.pick === 'image') $('#fileImg').click();
+  else $('#fileAny').click();
+};
+document.addEventListener('click', () => closeAddMenu());
+
+$('#fileImg').onchange = (e) => pickAndSend(e, 'image');
+$('#fileAny').onchange = (e) => pickAndSend(e, 'file');
+
+async function pickAndSend(e, want) {
   const f = e.target.files && e.target.files[0];
   e.target.value = '';
   if (!f || !S.cur) return;
-  if (f.size > 12 * 1024 * 1024) { toast('图片超过 12MB'); return; }
+  if (f.size > MAX_UPLOAD) { toast('文件超过 50MB'); return; }
   const roomAtPick = S.cur; // 上传要时间，别传到用户后来切换的会话
   const fd = new FormData();
   fd.append('file', f);
-  toast('上传中…');
+  toast(want === 'image' ? '上传图片…' : '上传文件…');
   try {
     const d = await api('/api/upload', { method: 'POST', body: fd });
-    const room = roomAtPick;
+    // 服务端按真实内容判断是不是图片：改了扩展名的假图片会当文件发
+    const kind = d.image ? 'image' : 'file';
     const temp = 't' + Date.now().toString(36);
     const m = {
-      id: 0, room, user: S.me.id, kind: 'image', body: d.url,
+      id: 0, room: roomAtPick, user: S.me.id, kind, body: d.url,
+      file_name: d.name, file_size: d.size,
       ts: Math.floor(Date.now() / 1000), nick: S.me.nickname, avatar: S.me.avatar, temp,
     };
-    (S.msgs[room] = S.msgs[room] || []).push(m);
+    (S.msgs[roomAtPick] = S.msgs[roomAtPick] || []).push(m);
     appendMsgDom(m);
     scrollBottom();
     bumpRoomPreview(m);
     renderRooms();
-    wsSend({ t: 'send', room, kind: 'image', body: d.url, temp });
+    wsSend({ t: 'send', room: roomAtPick, kind, body: d.url, file_name: d.name, file_size: d.size, temp });
     clearCompose();
   } catch (err) {
     toast(err.message);
   }
-};
+}
 
 /* ---------------- 面板 ---------------- */
 
