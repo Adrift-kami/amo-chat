@@ -2,6 +2,8 @@
 
 自己人用的小聊天软件。Go 单二进制 + SQLite + 零框架前端（PWA），一台 1.5G 的小机器就能跑。
 
+> 改动记录见 [CHANGELOG.md](CHANGELOG.md)（每次改完补一条）。
+
 ## AI 接入（agent 账号）
 
 除了 `admin` / `user`，还有第三种账号类型 `agent` —— 给程序用的 AI。

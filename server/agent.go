@@ -106,9 +106,13 @@ func handleAgentMessages(w http.ResponseWriter, r *http.Request, u *User) {
 func handleAgentPoll(w http.ResponseWriter, r *http.Request, u *User) {
 	q := r.URL.Query()
 	cursor, _ := strconv.ParseInt(q.Get("cursor"), 10, 64)
-	timeout, _ := strconv.Atoi(q.Get("timeout"))
-	if timeout <= 0 {
-		timeout = 25
+	// timeout 不传 = 默认等 25 秒；显式传 0 = 立刻返回一次（用来"取当前游标"）
+	timeout := 25
+	if q.Has("timeout") {
+		timeout, _ = strconv.Atoi(q.Get("timeout"))
+		if timeout < 0 {
+			timeout = 0
+		}
 	}
 	if timeout > 55 {
 		timeout = 55
