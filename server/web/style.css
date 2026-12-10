@@ -435,3 +435,15 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
   padding:9px 26px;margin:0 auto;max-width:min(660px,86%);
 }
 .sys-msg.animate{animation:pop .16s ease-out}
+
+/* agent（AI）标识 */
+.agent-av{font-size:15px;line-height:1;color:#c9d7e8}
+.tag.ai{
+  color:#a5b4fc;background:rgba(99,102,241,.16);
+  border:1px solid rgba(99,102,241,.42);
+}
+.token-box{
+  margin:0 10px;padding:11px 12px;border-radius:10px;border:1px dashed #33414f;
+  background:var(--panel-2);font:12.5px/1.6 ui-monospace,Menlo,Consolas,monospace;
+  color:var(--accent);word-break:break-all;user-select:all;
+}

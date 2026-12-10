@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"flag"
+	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
@@ -24,7 +25,8 @@ var (
 	inviteOnly = flag.Bool("invite", true, "require an invite code to register")
 	genInvite  = flag.String("gen-invite", "", "create an invite code then exit")
 	webDir     = flag.String("web", "", "serve frontend from this dir instead of the embedded copy")
-	setRole    = flag.String("role", "", "设置用户角色后退出，格式 用户名:admin 或 用户名:user")
+	setRole    = flag.String("role", "", "设置用户角色后退出，格式 用户名:admin|user|agent")
+	newAgent   = flag.String("new-agent", "", "建一个 agent 账号并打印 token，然后退出")
 )
 
 var hub *Hub
@@ -39,10 +41,19 @@ func main() {
 		log.Fatalf("open db: %v", err)
 	}
 
+	if *newAgent != "" {
+		ag, tok, err := createAgent(*newAgent)
+		if err != nil {
+			log.Fatalf("创建 agent 失败: %v", err)
+		}
+		log.Printf("agent 已创建：昵称=%s 用户名=%s id=%d", ag.Nickname, ag.Username, ag.ID)
+		fmt.Println(tok)
+		return
+	}
 	if *setRole != "" {
 		parts := strings.SplitN(*setRole, ":", 2)
-		if len(parts) != 2 || (parts[1] != "admin" && parts[1] != "user") {
-			log.Fatalf("-role 格式：用户名:admin 或 用户名:user")
+		if len(parts) != 2 || (parts[1] != "admin" && parts[1] != "user" && parts[1] != "agent") {
+			log.Fatalf("-role 格式：用户名:admin、用户名:user 或 用户名:agent")
 		}
 		res, err := db.Exec(`UPDATE users SET role=? WHERE username=?`, parts[1], parts[0])
 		if err != nil {
@@ -83,6 +94,19 @@ func main() {
 	mux.HandleFunc("POST /api/friends/accept", auth(handleFriendAccept))
 	mux.HandleFunc("POST /api/friends/reject", auth(handleFriendReject))
 	mux.HandleFunc("POST /api/friends/remove", auth(handleFriendRemove))
+
+	// agent（AI）专用接口：用 agent_token 认证
+	mux.HandleFunc("GET /api/agent/me", agentAuth(handleAgentMe))
+	mux.HandleFunc("GET /api/agent/rooms", agentAuth(handleAgentRooms))
+	mux.HandleFunc("GET /api/agent/messages", agentAuth(handleAgentMessages))
+	mux.HandleFunc("GET /api/agent/poll", agentAuth(handleAgentPoll))
+	mux.HandleFunc("POST /api/agent/send", agentAuth(handleAgentSend))
+	mux.HandleFunc("POST /api/agent/read", agentAuth(handleAgentRead))
+
+	// 管理员管 agent 账号
+	mux.HandleFunc("GET /api/admin/agents", auth(adminOnly(handleAdminAgents)))
+	mux.HandleFunc("POST /api/admin/agents", auth(adminOnly(handleAdminAgents)))
+	mux.HandleFunc("POST /api/admin/agents/token", auth(adminOnly(handleAdminAgentToken)))
 	mux.HandleFunc("GET /api/rooms", auth(handleRooms))
 	mux.HandleFunc("POST /api/rooms/dm", auth(handleDMRoom))
 	mux.HandleFunc("POST /api/rooms/group", auth(handleGroupRoom))
@@ -182,7 +206,14 @@ func tokenOf(r *http.Request) string {
 
 func auth(next func(http.ResponseWriter, *http.Request, *User)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		u, err := userByToken(tokenOf(r))
+		tok := tokenOf(r)
+		u, err := userByToken(tok)
+		if err != nil {
+			// agent 用同一个 token 也能走普通接口：AI 只学一套鉴权就够
+			if ag, aerr := userByAgentToken(tok); aerr == nil {
+				u, err = ag, nil
+			}
+		}
 		if err != nil {
 			writeErr(w, http.StatusUnauthorized, "请先登录")
 			return

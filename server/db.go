@@ -26,8 +26,9 @@ CREATE TABLE IF NOT EXISTS users (
   nickname   TEXT NOT NULL,
   pwd        TEXT NOT NULL,
   avatar     TEXT NOT NULL DEFAULT '',
-  role       TEXT NOT NULL DEFAULT 'user',
-  created_at INTEGER NOT NULL
+  role        TEXT NOT NULL DEFAULT 'user',
+  agent_token TEXT NOT NULL DEFAULT '',
+  created_at  INTEGER NOT NULL
 );
 -- 好友关系：a_id < b_id 保证一对人只有一行，避免正反两条重复
 CREATE TABLE IF NOT EXISTS friends (
@@ -88,10 +89,13 @@ type User struct {
 	Username string `json:"username"`
 	Nickname string `json:"nickname"`
 	Avatar   string `json:"avatar"`
-	Role     string `json:"role,omitempty"` // admin | user（空 = user）
+	Role     string `json:"role,omitempty"` // admin | user | agent（空 = user）
+
+	AgentToken string `json:"-"` // 只有 role=agent 才有，用于 HTTP 接口，别发给前端
 }
 
 func (u *User) IsAdmin() bool { return u != nil && u.Role == "admin" }
+func (u *User) IsAgent() bool { return u != nil && u.Role == "agent" }
 
 type Room struct {
 	ID         int64  `json:"id"`
@@ -206,6 +210,14 @@ func migrate() error {
 		log.Printf("migrate: users.role 已补上")
 	}
 
+	// users.agent_token：给 agent 用户走 HTTP 接口用
+	if !hasColumn("users", "agent_token") {
+		if _, err := db.Exec(`ALTER TABLE users ADD COLUMN agent_token TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("migrate users.agent_token: %w", err)
+		}
+		log.Printf("migrate: users.agent_token 已补上")
+	}
+
 	// members.join_msg：中途被拉进群的人，看不到进群之前的聊天记录
 	if !hasColumn("members", "join_msg") {
 		if _, err := db.Exec(`ALTER TABLE members ADD COLUMN join_msg INTEGER NOT NULL DEFAULT 0`); err != nil {
@@ -214,11 +226,12 @@ func migrate() error {
 		log.Printf("migrate: members.join_msg 已补上")
 	}
 
-	// 保证系统里至少有一个管理员：一个都没有就把最早注册的那个提上来
+	// 保证系统里至少有一个管理员：一个都没有就把最早注册的真人用户提上来。
+	// 注意只挑 role='user' 的：agent 账号不能被提成管理员（否则建完 agent 重启就把 AI 提权了）
 	var admins int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE role='admin'`).Scan(&admins); err == nil && admins == 0 {
 		var first int64
-		if err := db.QueryRow(`SELECT id FROM users ORDER BY id LIMIT 1`).Scan(&first); err == nil {
+		if err := db.QueryRow(`SELECT id FROM users WHERE role='user' ORDER BY id LIMIT 1`).Scan(&first); err == nil {
 			if _, err := db.Exec(`UPDATE users SET role='admin' WHERE id=?`, first); err == nil {
 				log.Printf("migrate: 没有管理员，已把最早的用户 id=%d 提为管理员", first)
 			}
@@ -388,15 +401,143 @@ func listFriendRequests(me int64) ([]User, error) {
 	return out, rows.Err()
 }
 
-// canDM：管理员随便聊；普通用户只能聊好友
-func canDM(me *User, peer *User) bool {
+// canContact 是"能不能主动找这个人"的统一规则：
+//   - 管理员：随便找谁
+//   - agent：随便找谁（AI 要能主动回话）
+//   - 对方是 agent：谁都可以直接找（不然用不起来）
+//   - 其他情况：必须是好友
+func canContact(me *User, peer *User) bool {
 	if me == nil || peer == nil {
 		return false
 	}
-	if me.IsAdmin() {
-		return true // 管理员可以主动找任何人
+	if me.IsAdmin() || me.IsAgent() || peer.IsAgent() {
+		return true
 	}
 	return areFriends(me.ID, peer.ID)
+}
+
+// 兼容旧名字
+func canDM(me *User, peer *User) bool { return canContact(me, peer) }
+
+// ---- agent ----
+
+func userByAgentToken(tok string) (*User, error) {
+	if tok == "" {
+		return nil, errNotFound
+	}
+	u := &User{}
+	err := db.QueryRow(`SELECT id,username,nickname,avatar,role,agent_token FROM users
+		WHERE agent_token=? AND role='agent'`, tok).
+		Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role, &u.AgentToken)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errNotFound
+	}
+	return u, err
+}
+
+// createAgent 建一个 agent 账号，返回 token（接口用）
+func createAgent(nickname string) (*User, string, error) {
+	var n int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM users WHERE role='agent'`).Scan(&n)
+	username := ""
+	for i := 1; i <= 200; i++ {
+		cand := "ai" + itoa(int64(n+i))
+		if _, _, err := userAuthByName(cand); err != nil {
+			username = cand
+			break
+		}
+	}
+	if username == "" {
+		return nil, "", errors.New("找不到可用的 agent 用户名")
+	}
+	tok := randomToken()
+	// 密码留空：agent 不能用账号密码登录网页，只能用 token 调接口
+	res, err := db.Exec(`INSERT INTO users(username,nickname,pwd,avatar,role,agent_token,created_at)
+		VALUES(?,?,?,'','agent',?,?)`, username, nickname, "", tok, now())
+	if err != nil {
+		return nil, "", err
+	}
+	id, _ := res.LastInsertId()
+	return &User{ID: id, Username: username, Nickname: nickname, Role: "agent", AgentToken: tok}, tok, nil
+}
+
+// regenerateAgentToken 换一个 token（旧 token 立刻失效）
+func regenerateAgentToken(userID int64) (string, error) {
+	tok := randomToken()
+	res, err := db.Exec(`UPDATE users SET agent_token=? WHERE id=? AND role='agent'`, tok, userID)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return "", errNotFound
+	}
+	return tok, nil
+}
+
+func listAgents() ([]User, error) {
+	rows, err := db.Query(`SELECT id,username,nickname,avatar,role,agent_token FROM users
+		WHERE role='agent' ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []User{}
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role, &u.AgentToken); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// agentFeed 是给 agent 的消息流：只含它所在房间、进群之后、没撤回的消息
+type agentMsg struct {
+	ID       int64  `json:"id"`
+	Room     int64  `json:"room"`
+	RoomName string `json:"room_name"`
+	RoomKind string `json:"room_kind"`
+	User     int64  `json:"user"`
+	Nick     string `json:"nick"`
+	Role     string `json:"role"`
+	Kind     string `json:"kind"`
+	Body     string `json:"body"`
+	Ts       int64  `json:"ts"`
+	Mine     bool   `json:"mine"`
+}
+
+func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := db.Query(`SELECT m.id,m.room_id,COALESCE(r.name,''),r.kind,m.user_id,
+		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at
+		FROM messages m
+		JOIN rooms r ON r.id=m.room_id
+		JOIN members mem ON mem.room_id=m.room_id AND mem.user_id=?
+		JOIN users u ON u.id=m.user_id
+		WHERE m.id>? AND m.id>mem.join_msg AND m.revoked=0
+		ORDER BY m.id ASC LIMIT ?`, userID, after, limit)
+	if err != nil {
+		return nil, after
+	}
+	defer rows.Close()
+	out := []agentMsg{}
+	maxID := after
+	for rows.Next() {
+		var a agentMsg
+		if rows.Scan(&a.ID, &a.Room, &a.RoomName, &a.RoomKind, &a.User, &a.Nick,
+			&a.Role, &a.Kind, &a.Body, &a.Ts) != nil {
+			continue
+		}
+		a.Mine = a.User == userID
+		if a.ID > maxID {
+			maxID = a.ID
+		}
+		out = append(out, a)
+	}
+	return out, maxID
 }
 
 func openDB(path string) error {

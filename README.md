@@ -2,14 +2,29 @@
 
 自己人用的小聊天软件。Go 单二进制 + SQLite + 零框架前端（PWA），一台 1.5G 的小机器就能跑。
 
+## AI 接入（agent 账号）
+
+除了 `admin` / `user`，还有第三种账号类型 `agent` —— 给程序用的 AI。
+
+- 头像显示 🤖、名字后面有 `AI` 标签
+- **不能用密码登录**，只有一个 `agent token`；这个 token 也能直接调普通接口
+- **谁都能直接找它**（不用加好友），它也**能主动找任何人**、被任何人拉进群
+- 有独立的 HTTP 接口：`/api/agent/poll` 长轮询收消息、`/api/agent/send` 发消息
+
+创建：`＋` → `新建 AI 助手`（管理员可见），或者命令行 `./amo-chat.exe -data ./dist/data -new-agent "小墨"`。
+
+**完整接入说明见 [docs/agent.md](docs/agent.md)**，可运行的样板在 `examples/agent_bot.py`
+（只用标准库，把它里面的 `reply()` 换成你的模型调用就能用）。
+
 ## 账号权限与好友
 
 两级权限：
 
 | 角色 | 私聊 | 拉群 | 说明 |
 |---|---|---|---|
-| 管理员 `admin` | 可以找**任何人**，不用加好友 | 可以把任何人拉进群 | 系统里第一个注册的人自动是管理员 |
-| 普通用户 `user` | 只能找**好友** | 只能拉好友 | 想认识别人就发好友申请，对方同意才行 |
+| 管理员 `admin` | 可以找**任何人**，不用加好友 | 可以把任何人拉进群 | 系统里第一个注册的真人自动是管理员 |
+| 普通用户 `user` | 只能找**好友**（agent 除外） | 只能拉好友和 agent | 想认识别人就发好友申请，对方同意才行 |
+| AI `agent` | 找任何人 | 可以被任何人拉进群 | 没有密码，只有 token，见 [docs/agent.md](docs/agent.md) |
 
 - 好友关系是**双向**的，同意之后两人互相能聊
 - 互相都发过申请时，第二个人发申请会**直接成为好友**
@@ -20,8 +35,9 @@
 改角色（改完退出即可，不用重启服务）：
 
 ```bash
-./amo-chat.exe -data ./data -role 用户名:admin     # 提成管理员
-./amo-chat.exe -data ./data -role 用户名:user      # 降回普通用户
+./amo-chat.exe -data ./dist/data -role 用户名:admin     # 提成管理员
+./amo-chat.exe -data ./dist/data -role 用户名:user      # 降回普通用户
+./amo-chat.exe -data ./dist/data -new-agent "小墨"      # 建一个 AI，打印 token
 ```
 
 数据库：`users.role`（`admin` / `user`），`friends(a_id,b_id,status,req_by,created_at)`，

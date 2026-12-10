@@ -215,8 +215,8 @@ func handleGroupRoom(w http.ResponseWriter, r *http.Request, u *User) {
 		if err != nil {
 			continue
 		}
-		if !u.IsAdmin() && !areFriends(u.ID, peer.ID) {
-			writeErr(w, 403, "只能把好友拉进群："+peer.Nickname)
+		if !canContact(u, peer) {
+			writeErr(w, 403, "只能把好友或 AI 拉进群："+peer.Nickname)
 			return
 		}
 		ids = append(ids, id)
@@ -269,9 +269,9 @@ func handleAddMembers(w http.ResponseWriter, r *http.Request, u *User) {
 		if err != nil {
 			continue
 		}
-		// 普通用户只能拉好友，管理员不限
-		if !u.IsAdmin() && !areFriends(u.ID, peer.ID) {
-			writeErr(w, 403, "只能把好友拉进群："+peer.Nickname)
+		// 普通用户只能拉好友或 agent，管理员不限
+		if !canContact(u, peer) {
+			writeErr(w, 403, "只能把好友或 AI 拉进群："+peer.Nickname)
 			return
 		}
 		ids = append(ids, id)

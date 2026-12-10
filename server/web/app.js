@@ -48,6 +48,12 @@ function initial(name) {
 
 function makeAvatar(u, extra = '') {
   const d = el('div', 'avatar ' + extra);
+  if (u && u.role === 'agent') {
+    d.classList.add('agent-av');
+    d.textContent = '🤖';
+    d.style.background = 'linear-gradient(150deg,#2b3a52,#1b2433)';
+    return d;
+  }
   if (u && u.avatar) {
     const img = el('img');
     img.src = u.avatar;
@@ -214,8 +220,18 @@ async function afterLogin(d) {
   }
 })();
 
+/* 把当前账号角色告诉安卓外壳：普通用户不允许改服务器地址 */
+function tellShellRole() {
+  try {
+    if (window.Android && window.Android.setRole && S.me) {
+      window.Android.setRole(S.me.role || 'user');
+    }
+  } catch (e) { /* 网页版没有外壳，忽略 */ }
+}
+
 function enter(d) {
   S.me = d.user;
+  tellShellRole();
   S.rooms = d.rooms || [];
   S.users = d.users || [];
   $('#myName').textContent = S.me.nickname;
@@ -267,6 +283,7 @@ function handleEvent(d) {
   switch (d.t) {
     case 'hello': {
       S.me = d.user;
+      tellShellRole();
       S.rooms = d.rooms || [];
       S.online = new Set(d.online || []);
       renderRooms();
@@ -601,13 +618,21 @@ function msgNode(m, prev, animate) {
   if (animate) wrap.classList.add('animate');
   wrap.dataset.id = m.id || m.temp;
 
-  if (!mine) wrap.appendChild(makeAvatar({ id: m.user, nickname: m.nick, avatar: m.avatar }, 'sm'));
+  if (!mine) {
+    const su = S.users.find((x) => x.id === m.user);
+    wrap.appendChild(makeAvatar({ id: m.user, nickname: m.nick, avatar: m.avatar, role: su && su.role }, 'sm'));
+  }
 
   const w = el('div', 'msg-wrap');
   const meta = el('div', 'msg-meta');
   const room = S.rooms.find((r) => r.id === m.room);
   const isDm = room && room.kind === 'dm';
-  meta.textContent = (mine || isDm) ? fmtTime(m.ts) : `${m.nick || '?'} · ${fmtTime(m.ts)}`;
+  if ((mine || isDm)) {
+    meta.textContent = fmtTime(m.ts);
+  } else {
+    const su = S.users.find((x) => x.id === m.user);
+    meta.textContent = `${m.nick || '?'}${su && su.role === 'agent' ? ' 🤖' : ''} · ${fmtTime(m.ts)}`;
+  }
   w.appendChild(meta);
 
   const quote = (m.reply_to && !m.revoked) ? makeQuote(m) : null;
@@ -859,7 +884,8 @@ function pickRow(u, subText) {
   const info = el('div', 'pick-info');
   const nm = el('div', 'pick-name');
   nm.appendChild(el('span', '', u.nickname));
-  if (u.role === 'admin' || u.is_admin) nm.appendChild(el('span', 'tag', '管理'));
+  if (u.role === 'agent') nm.appendChild(el('span', 'tag ai', 'AI'));
+  else if (u.role === 'admin' || u.is_admin) nm.appendChild(el('span', 'tag', '管理'));
   info.appendChild(nm);
   if (subText) info.appendChild(el('div', 'sub', subText));
   row.appendChild(info);
@@ -947,7 +973,7 @@ function openNewSheet() {
         : u.rel === 'in' ? '对方申请加你（在上面处理）'
           : '@' + u.username;
       const row = pickRow(u, sub);
-      if (S.meAdmin) {
+      if (u.can_chat) {
         row.appendChild(miniBtn('发消息', 'ok', () => startDM(u)));
       } else if (u.rel === 'out') {
         row.appendChild(el('span', 'tag', '已申请'));
@@ -958,7 +984,7 @@ function openNewSheet() {
       }
       // 点整行也要有反应，别做成死区
       row.onclick = () => {
-        if (S.meAdmin) return startDM(u);
+        if (u.can_chat) return startDM(u);
         if (u.rel === 'out') return toast('已经申请过了，等' + u.nickname + '同意');
         if (u.rel === 'in') return toast('对方申请加你，点上面的『同意』');
         return toast('还不是好友——先加好友才能聊天');
@@ -975,8 +1001,66 @@ function openNewSheet() {
   const g = el('button', 'ghost', '建立一个群聊');
   g.onclick = openGroupSheet;
   actions.appendChild(g);
+  if (S.meAdmin) {
+    const ai = el('button', 'ghost', '新建 AI 助手');
+    ai.onclick = openNewAgentSheet;
+    actions.appendChild(ai);
+  }
   body.appendChild(actions);
   openSheet('发起聊天', body);
+}
+
+/* 管理员：在手机上直接建一个 agent 账号，拿 token 去接 AI */
+function openNewAgentSheet() {
+  S.sheetKind = 'agent';
+  const body = el('div');
+  body.appendChild(el('div', 'empty-sm',
+    '创建一个 AI 账号。它和普通账号一样在列表里，谁都能直接找它聊、也能被拉进群；但密码登录不了，只能用 token 调 /api/agent/* 接口。'));
+
+  const field = el('div', 'field');
+  field.appendChild(el('div', '', '昵称'));
+  const inp = document.createElement('input');
+  inp.placeholder = '比如：小墨';
+  inp.maxLength = 20;
+  field.appendChild(inp);
+  body.appendChild(field);
+
+  const actions = el('div', 'sheet-actions');
+  const ok = el('button', 'ghost', '创建');
+  ok.onclick = async () => {
+    const nick = inp.value.trim();
+    if (!nick) return toast('先起个名字');
+    ok.disabled = true;
+    try {
+      const d = await api('/api/admin/agents', { method: 'POST', body: { nickname: nick } });
+      const done = el('div');
+      done.appendChild(el('div', 'sheet-sec', '创建成功'));
+      done.appendChild(el('div', 'empty-sm', `昵称 ${d.nickname} · 用户名 @${d.username}`));
+      done.appendChild(el('div', 'sheet-sec', 'TOKEN（只显示这一次）'));
+      done.appendChild(el('div', 'token-box', d.token));
+      const tip = el('div', 'empty-sm',
+        '把它填到 AI 那边。用法：GET /api/agent/poll?cursor=0&timeout=25 收消息，POST /api/agent/send {room,body} 发消息，请求头带 Authorization: Bearer <token>。');
+      done.appendChild(tip);
+      const row = el('div', 'sheet-actions');
+      const cp = el('button', 'ghost', '复制 token');
+      cp.onclick = async () => {
+        try { await navigator.clipboard.writeText(d.token); toast('已复制'); }
+        catch (e) { toast('复制失败，手动选中吧'); }
+      };
+      const back = el('button', 'ghost', '完成');
+      back.onclick = () => { refreshUsers(); refreshFriends(); openNewSheet(); };
+      row.appendChild(cp); row.appendChild(back);
+      done.appendChild(row);
+      $('#sheetBody').innerHTML = '';
+      $('#sheetBody').appendChild(done);
+      $('#sheetTitle').textContent = '新建 AI 助手';
+      await refreshUsers();
+    } catch (e) { toast(e.message); ok.disabled = false; }
+  };
+  actions.appendChild(ok);
+  body.appendChild(actions);
+  openSheet('新建 AI 助手', body);
+  setTimeout(() => inp.focus(), 60);
 }
 
 function openGroupSheet() {
@@ -990,7 +1074,7 @@ function openGroupSheet() {
 
   const chosen = new Set();
   // 普通用户只能拉好友进群（服务端也会拦），管理员不限
-  const others = S.users.filter((u) => u.id !== S.me.id && (S.meAdmin || u.rel === 'friend'));
+  const others = S.users.filter((u) => u.id !== S.me.id && (u.can_chat || u.role === 'agent'));
   for (const u of others) {
     const row = el('div', 'pick');
     const ck = el('div', 'check');
@@ -1053,7 +1137,7 @@ $('#btnMembers').onclick = async () => {
   // 群聊：可以在聊天中途把人拉进来（普通用户只能拉好友，管理员不限）
   if (r.kind === 'group') {
     const cand = S.users.filter((u) => u.id !== S.me.id && !inRoom.has(u.id)
-      && (S.meAdmin || u.rel === 'friend'));
+      && (u.can_chat || u.role === 'agent'));
     if (cand.length) {
       body.appendChild(el('div', 'sheet-sec',
         S.meAdmin ? '邀请进群（管理员可以拉任何人）' : '邀请进群（只能拉好友）'));
