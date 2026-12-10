@@ -68,13 +68,36 @@ def load_model_cfg(args):
         try:
             if api_base != "https://api.deepseek.com" or api_key:
                 return api_base, api_key, model
-            import yaml  # Hermes 装的东西，通常有
-            cfg = yaml.safe_load(open(cfg_path, encoding="utf-8")) or {}
-            for p in cfg.get("custom_providers") or []:
-                if p.get("name") == "deepseek":
-                    api_base = api_base or p.get("base_url", "")
-                    api_key = api_key or p.get("api_key", "")
-                    break
+            raw = open(cfg_path, encoding="utf-8").read()
+            try:
+                import yaml  # 有就用规范的解析
+                cfg = yaml.safe_load(raw) or {}
+                for p in cfg.get("custom_providers") or []:
+                    if p.get("name") == "deepseek":
+                        api_base = api_base or p.get("base_url", "")
+                        api_key = api_key or p.get("api_key", "")
+                        break
+            except ImportError:
+                # 没装 pyyaml（bat 里的 python 常没有）：只用极简文本扫描，
+                # 找 custom_providers 里 name: deepseek 那一段的 base_url / api_key。
+                # 够用就行，读不到就退回环境变量。
+                seg, grab = "", False
+                for line in raw.splitlines():
+                    s = line.strip()
+                    if s.startswith("- name:") or s.startswith("name:"):
+                        grab = s.split(":", 1)[1].strip().strip("'\"") == "deepseek"
+                        continue
+                    if grab:
+                        for k, field in (("base_url:", "b"), ("api_key:", "k")):
+                            if s.startswith(k):
+                                v = s.split(":", 1)[1].strip().strip("'\"")
+                                if field == "b" and not api_base:
+                                    api_base = v
+                                if field == "k" and not api_key:
+                                    api_key = v
+                                seg += field
+                if not api_key:
+                    print("[warn] 配置里没找到 deepseek 的 api_key")
         except Exception as e:
             print("[warn] 读配置失败:", e)
     return api_base, api_key, model

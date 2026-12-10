@@ -1,16 +1,31 @@
 @echo off
-chcp 65001 >nul
 cd /d %~dp0
 
-rem å¯åŠ¨å¢¨èŠ AI æœºå™¨äººï¼ˆé˜¿å¢¨ï¼‰ã€‚token æ”¾åœ¨ %USERPROFILE%\amo-agent.env é‡Œï¼Œåªæœ‰ä¸€è¡Œã€‚
+rem Ä«ÁÄ AI »úÆ÷ÈË£¨°¢Ä«£©
+rem ËüÖ÷¶¯Á¬¹«Íø·þÎñÆ÷£¬ËùÒÔÄãÔÚÍâÃæÓÃÊÖ»úÒ²ÄÜÍ¨¹ý·þÎñÆ÷¸úËüËµ»°¡£
+rem Ç°Ìá£ºÕâÌ¨µçÄÔ¿ª×Å¡¢ÁªÍø¡£µçÄÔÒ»¹Ø£¬°¢Ä«¾ÍÀëÏß¡£
+
 if not exist "%USERPROFILE%\amo-agent.env" (
-  echo æ‰¾ä¸åˆ° %USERPROFILE%\amo-agent.env
-  echo è¯·æŠŠ agent çš„ token å†™è¿›é‚£ä¸ªæ–‡ä»¶ï¼ˆåªæœ‰ä¸€è¡Œï¼‰
+  echo ÕÒ²»µ½ %USERPROFILE%\amo-agent.env
+  echo Çë°Ñ agent µÄ token Ð´½øÄÇ¸öÎÄ¼þ£¨Ö»ÓÐÒ»ÐÐ£©
   pause
   exit /b 1
 )
 
 set /p TOKEN=<"%USERPROFILE%\amo-agent.env"
-echo å¯åŠ¨æœºå™¨äºº... æ—¥å¿—: dist\agent-bot.log
-python examples\agent_bot_llm.py --base http://127.0.0.1:8443 --token %TOKEN% --name é˜¿å¢¨ --log dist\agent-bot.log
-pause
+set BASE=https://118.31.4.118
+rem ÓÃ¾ø¶ÔÂ·¾¶µ÷ timeout£¬±ÜÃâ±»±ðµÄÍ¬ÃûÃüÁîÇÀ×ß
+set SLEEP=%SystemRoot%\System32\timeout.exe
+
+echo ==========================================
+echo   °¢Ä«Æô¶¯ÖÐ£¬Á¬µÄÊÇ %BASE%
+echo   ÈÕÖ¾£ºdist\agent-bot.log
+echo   ¹ØµôÕâ¸ö´°¿Ú¾ÍÍ£Ö¹£¨°¢Ä«»áÏÔÊ¾ÀëÏß£©
+echo ==========================================
+
+:loop
+python examples\agent_bot_llm.py --base %BASE% --token %TOKEN% --name °¢Ä« --log dist\agent-bot.log
+echo.
+echo »úÆ÷ÈËÍË³öÁË£¬3 Ãëºó×Ô¶¯ÖØÆô£¨°´ Ctrl+C ¿ÉÖÐ¶Ï£©
+"%SLEEP%" /t 3 /nobreak >nul
+goto loop
