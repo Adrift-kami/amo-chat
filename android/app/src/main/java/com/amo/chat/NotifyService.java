@@ -194,6 +194,9 @@ public class NotifyService extends Service {
             worker = new Thread(this::loop, "amo-notify");
             worker.setDaemon(true);
             worker.start();
+            Thread wd = new Thread(this::watchdog, "amo-notify-wd");
+            wd.setDaemon(true);
+            wd.start();
             trace("线程已启动");
         } catch (Throwable t) {
             // 这里一旦抛出去就是崩溃，什么都不留。改成记下来再退。
@@ -409,6 +412,40 @@ public class NotifyService extends Service {
         }
     }
 
+    /**
+     * 看门狗：6 分钟没有"进展"就把连接掐掉，逼主循环重连/退回长轮询。
+     *
+     * 为什么需要：主循环是阻塞式的（读 socket / 读 HTTP）。任何一处卡住，
+     * 线程就再也不动了 —— 服务看着还活着（常驻通知在），但一条消息都收不到。
+     * 这次就是卡在 TLS 握手（startHandshake 没设超时）。除了修那个根因，
+     * 再加一道"卡住就自杀重来"，以后不管卡在哪都能自愈。
+     */
+    private void watchdog() {
+        while (running) {
+            try {
+                Thread.sleep(60000);
+            } catch (InterruptedException ie) {
+                return;
+            }
+            long last = lastOkAt;
+            if (!alive || last <= 0) continue;
+            long idle = System.currentTimeMillis() - last;
+            if (idle > 6 * 60 * 1000L) {
+                trace("看门狗：卡了 " + (idle / 1000) + " 秒，强制重连");
+                lastOkAt = System.currentTimeMillis();   // 先复位，免得反复触发
+                WsClient c = ws;
+                if (c != null) {
+                    try {
+                        c.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                ws = null;
+                connMode = "重连中";
+            }
+        }
+    }
+
     /** 主路径：WebSocket 长连接。正常情况一直挂在这里，断线才抛异常返回。 */
     private void runWs(String token) throws Exception {
         String base = BuildConfig.SERVER_URL;
@@ -417,13 +454,13 @@ public class NotifyService extends Service {
                 + "/ws?token=" + URLEncoder.encode(token, "UTF-8")
                 + "&v=" + BuildConfig.VERSION_CODE;
         WsClient c = new WsClient(wsUrl);
+        ws = c;                       // 先挂上引用：卡住时看门狗能把它关掉
         trace("WS 握手…");
         c.connect(20000);
         trace("WS 已连上");
         // 握手的 20 秒超时是给 connect 用的；连接建立后要改成"空闲这么久才发心跳"，
         // 否则每 20 秒就超时一次 → 每 20 秒一个 ping，比长轮询还费电。
         c.setTimeout(WS_IDLE_MS);
-        ws = c;
         connMode = "WebSocket（长连接）";
         lastOkAt = System.currentTimeMillis();
         lastErr = "";

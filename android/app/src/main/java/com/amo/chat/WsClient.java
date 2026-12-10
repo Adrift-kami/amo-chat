@@ -63,6 +63,11 @@ class WsClient {
             sp.setEndpointIdentificationAlgorithm("HTTPS");   // 校验证书里的 IP/SAN
             s.setSSLParameters(sp);
             s.connect(new InetSocketAddress(host, port), timeoutMs);
+            // ★ 必须在 startHandshake 之前设 SO_TIMEOUT：
+            //   connect 的 timeout 只管 TCP 建连，TLS 握手是之后的读操作。
+            //   不设的话握手可能永远挂着 —— 后台轮询线程就此死掉，
+            //   表现是"服务在跑、通知不来、服务端一条请求都收不到"。
+            s.setSoTimeout(timeoutMs);
             s.startHandshake();
             raw = s;
         } else {
