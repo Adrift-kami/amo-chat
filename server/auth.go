@@ -128,6 +128,11 @@ type registerReq struct {
 }
 
 func handleRegister(w http.ResponseWriter, r *http.Request) {
+	// 自用软件不开放注册：账号由管理员开（-new-user 或管理接口）
+	if !*openReg {
+		writeErr(w, 403, "本站不开放注册，账号由管理员分配")
+		return
+	}
 	// 别让人拿脚本无限次猜邀请码
 	if !registerLimiter.allow(rateKey(r), 10, 10*time.Minute) {
 		writeErr(w, 429, "注册太频繁，过一会儿再试")

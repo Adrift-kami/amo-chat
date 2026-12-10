@@ -27,6 +27,10 @@ var (
 	listenAddr = flag.String("addr", ":8443", "listen address")
 	dataDir    = flag.String("data", "data", "data directory")
 	inviteOnly = flag.Bool("invite", true, "require an invite code to register")
+	// 这类自用软件默认不开放注册：账号一律由管理员开
+	openReg    = flag.Bool("register", false, "允许公开注册（默认关闭，账号由管理员分配）")
+	newUsers   = flag.String("new-user", "", "建账号后退出，格式 用户名:密码:昵称，多个用逗号分隔")
+	delUser    = flag.String("del-user", "", "删除账号（连同其消息/好友/会话）后退出")
 	genInvite  = flag.String("gen-invite", "", "create an invite code then exit")
 	webDir     = flag.String("web", "", "serve frontend from this dir instead of the embedded copy")
 	setRole    = flag.String("role", "", "设置用户角色后退出，格式 用户名:admin|user|agent")
@@ -81,6 +85,33 @@ func main() {
 		fmt.Println(tok)
 		return
 	}
+	if *newUsers != "" {
+		for _, spec := range strings.Split(*newUsers, ",") {
+			spec = strings.TrimSpace(spec)
+			if spec == "" {
+				continue
+			}
+			u, err := createUserByAdmin(spec)
+			if err != nil {
+				log.Fatalf("建号失败: %v", err)
+			}
+			log.Printf("账号已建：用户名=%s 昵称=%s 角色=%s id=%d", u.Username, u.Nickname, u.Role, u.ID)
+		}
+		return
+	}
+	if *delUser != "" {
+		for _, name := range strings.Split(*delUser, ",") {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			if err := deleteUserDeep(name); err != nil {
+				log.Fatalf("删号失败: %v", err)
+			}
+			log.Printf("账号已删（连同消息/会话/好友）：%s", name)
+		}
+		return
+	}
 	if *setRole != "" {
 		parts := strings.SplitN(*setRole, ":", 2)
 		if len(parts) != 2 || (parts[1] != "admin" && parts[1] != "user" && parts[1] != "agent") {
@@ -129,6 +160,7 @@ func main() {
 			"max_file_mb":   *maxFileMB,
 			"file_ttl_hr":   int64((*fileTTL).Hours()),
 			"invite_only":   *inviteOnly,
+			"register":      *openReg,
 			"max_upload_mb": *maxUploads,
 		})
 	})
@@ -173,7 +205,9 @@ func main() {
 	mux.HandleFunc("GET /ws", handleWS)
 
 	up := filepath.Join(*dataDir, "uploads")
-	mux.Handle("/uploads/", cacheable(http.StripPrefix("/uploads/", filesOnly(up))))
+	// 附件必须带身份：/<uploads/...> 是普通用户内容，不能匿名可取。
+	// 浏览器 <img> 走同源 Cookie，脚本走 Authorization: Bearer，都从 tokenOf 取。
+	mux.Handle("/uploads/", authMedia(cacheable(http.StripPrefix("/uploads/", filesOnly(up)))))
 
 	if *webDir != "" {
 		log.Printf("serving frontend from disk: %s", *webDir)
@@ -234,8 +268,8 @@ func main() {
 	if *tlsCert != "" && *tlsKey != "" {
 		mode = "HTTPS"
 	}
-	log.Printf("amo-chat 启动：%s %s  数据=%s  邀请码=%v  连接上限=%d/%d  单IP限速=%d/min  上传总上限=%dMB",
-		mode, *listenAddr, *dataDir, *inviteOnly, *maxConns, *maxConnOne, *ipRPM, *maxUploads)
+	log.Printf("amo-chat 启动：%s %s  数据=%s  开放注册=%v  邀请码=%v  连接上限=%d/%d  单IP限速=%d/min  上传总上限=%dMB",
+		mode, *listenAddr, *dataDir, *openReg, *inviteOnly, *maxConns, *maxConnOne, *ipRPM, *maxUploads)
 
 	if *tlsCert != "" && *tlsKey != "" {
 		err = srv.ServeTLS(ln, *tlsCert, *tlsKey)
@@ -318,11 +352,44 @@ func filesOnly(root string) http.Handler {
 	})
 }
 
+// cacheable 给附件加缓存头。
+// 曾经是一年 immutable —— 但附件只保留 7 天（-file-ttl），
+// 让浏览器和中间层把它当永久资源缓存，等于 7 天后服务端删了、客户端还留着。
+// 现在只允许浏览器私有缓存 1 小时，且不许共享缓存（private）存。
 func cacheable(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		// 同一个 URL 对不同用户的可见性不同，让缓存按凭据分桶
+		w.Header().Add("Vary", "Cookie")
+		w.Header().Add("Vary", "Authorization")
 		next.ServeHTTP(w, r)
 	})
+}
+
+// authMedia 只做身份校验，刻意不复用 auth()：
+// auth() 里挂着 apiLimiter（单账号 600 次/分钟），一个聊天页正文几十张图
+// 会跟接口调用抢同一份预算，图会被卡成 429。附件用自己的口径。
+func authMedia(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := tokenOf(r)
+		if tok == "" {
+			mediaDenied(w)
+			return
+		}
+		if _, err := userByToken(tok); err != nil {
+			if _, aerr := userByAgentToken(tok); aerr != nil {
+				mediaDenied(w)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func mediaDenied(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	http.Error(w, "请先登录", http.StatusUnauthorized)
 }
 
 type ctxKey int

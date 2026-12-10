@@ -214,6 +214,13 @@ async function loadConfig() {
       S.cfg = c;
       const hint = document.getElementById('uploadHint');
       if (hint) hint.textContent = '单个文件最大 ' + MAX_UPLOAD_MB + 'MB';
+      // 不开放注册：藏掉注册页签，留一句说明
+      if (c.register === false) {
+        const tab = document.getElementById('tabRegister');
+        if (tab) tab.classList.add('hidden');
+        const closed = document.getElementById('authClosed');
+        if (closed) closed.classList.remove('hidden');
+      }
     }
   } catch (e) { /* 用默认 50MB */ }
 }
