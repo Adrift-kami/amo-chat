@@ -122,7 +122,6 @@ type Room struct {
 	PeerNick   string `json:"peer_nick,omitempty"`
 	PeerAvatar string `json:"peer_avatar,omitempty"`
 	Members    []User `json:"members,omitempty"`
-	Pinned     int    `json:"pinned,omitempty"` // 我置顶了没
 }
 
 type Message struct {
@@ -949,11 +948,10 @@ func userRooms(userID int64) ([]Room, error) {
 	  COALESCE((SELECT m.file_name FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),'') AS last_file,
 	  COALESCE((SELECT m.kind  FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),'') AS last_kind,
 	  COALESCE((SELECT m.created_at FROM messages m WHERE m.room_id=r.id ORDER BY m.id DESC LIMIT 1),0) AS last_ts,
-	  (SELECT COUNT(*) FROM messages m WHERE m.room_id=r.id AND m.id > mem.last_read AND m.user_id<>?) AS unread,
-	  mem.pinned
+	  (SELECT COUNT(*) FROM messages m WHERE m.room_id=r.id AND m.id > mem.last_read AND m.user_id<>?) AS unread
 	FROM rooms r JOIN members mem ON mem.room_id=r.id AND mem.user_id=?
 	WHERE mem.hidden=0
-	ORDER BY mem.pinned DESC, mem.pinned_at DESC, last_ts DESC, r.id DESC`
+	ORDER BY last_ts DESC, r.id DESC`
 	rows, err := db.Query(q, userID, userID)
 	if err != nil {
 		return nil, err
@@ -963,7 +961,7 @@ func userRooms(userID int64) ([]Room, error) {
 	for rows.Next() {
 		var r Room
 		if err := rows.Scan(&r.ID, &r.Name, &r.Kind, &r.Owner, &r.LastBody, &r.LastFile,
-			&r.LastKind, &r.LastTs, &r.Unread, &r.Pinned); err != nil {
+			&r.LastKind, &r.LastTs, &r.Unread); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -987,17 +985,6 @@ func userRooms(userID int64) ([]Room, error) {
 		out[i].Members = ms
 	}
 	return out, nil
-}
-
-// setPinned 置顶/取消置顶（只是我这边）
-func setPinned(roomID, userID int64, pinned bool) error {
-	v, t := 0, int64(0)
-	if pinned {
-		v, t = 1, now()
-	}
-	_, err := db.Exec(`UPDATE members SET pinned=?, pinned_at=? WHERE room_id=? AND user_id=?`,
-		v, t, roomID, userID)
-	return err
 }
 
 // hideRoom 相当于微信的"删除聊天"：

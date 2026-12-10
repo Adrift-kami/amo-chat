@@ -472,11 +472,9 @@ function renderRooms() {
     const main = el('div', 'room-main');
     const top = el('div', 'room-top');
     const rn = el('div', 'room-name');
-    if (r.pinned) rn.appendChild(el('span', 'pin-ic', '📌'));
     rn.appendChild(document.createTextNode(name || '(无名)'));
     if (r.kind === 'dm' && isAgentId(r.peer_id)) rn.appendChild(aiTag());
     top.appendChild(rn);
-    if (r.pinned) row.classList.add('pinned');
     bindRoomActions(row, r);
     top.appendChild(el('div', 'room-time', r.last_ts ? fmtTime(r.last_ts) : ''));
     main.appendChild(top);
@@ -964,7 +962,6 @@ function openRoomMenu(r, x, y) {
     b.onclick = (e) => { e.stopPropagation(); closeRoomMenu(); fn(); };
     menu.appendChild(b);
   };
-  add(r.pinned ? '📌' : '📍', r.pinned ? '取消置顶' : '置顶聊天', false, () => pinRoom(r, !r.pinned));
   add('🗑', '删除聊天', true, () => deleteRoom(r));
   menu.classList.remove('hidden');
   const mr = menu.getBoundingClientRect();
@@ -973,15 +970,6 @@ function openRoomMenu(r, x, y) {
 }
 
 document.addEventListener('click', () => closeRoomMenu());
-
-async function pinRoom(r, pinned) {
-  try {
-    await api('/api/rooms/pin', { method: 'POST', body: { room_id: r.id, pinned } });
-    r.pinned = pinned ? 1 : 0;
-    renderRooms();
-    toast(pinned ? '已置顶' : '已取消置顶');
-  } catch (e) { toast(e.message); }
-}
 
 async function deleteRoom(r) {
   try {

@@ -491,8 +491,3 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .room-name .tag.ai{font-size:9.5px;padding:0 4px;margin-left:5px;vertical-align:1px}
 #chatName{display:flex;align-items:center;min-width:0}
 #chatName .cn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-
-/* 置顶的会话 */
-.room.pinned{background:rgba(45,212,191,.045)}
-.room.pinned.active{background:var(--accent-soft)}
-.pin-ic{font-size:10.5px;margin-right:4px;opacity:.85;vertical-align:1px}
