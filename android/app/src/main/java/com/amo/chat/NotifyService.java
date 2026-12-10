@@ -187,6 +187,7 @@ public class NotifyService extends Service {
             running = true;
             alive = true;
             trace("onStartCommand");
+            lastOkAt = System.currentTimeMillis();   // 看门狗要有起点，否则永远不触发
             startForegroundCompat();
             trace("startForeground 完成");
             NotifAlarm.schedule(this);          // 看门狗：每 15 分钟确认一次还活着
@@ -253,8 +254,27 @@ public class NotifyService extends Service {
             all = ts + " " + line + "\n" + all;
             if (all.length() > 4000) all = all.substring(0, 4000);
             sp.edit().putString("trace", all).apply();
+            traceNet(line);
         } catch (Throwable ignored) {
         }
+    }
+
+    /**
+     * 把 trace 也发到服务端，这样"卡在哪一步"不用用户截图我也能看到。
+     * 独立线程 + 5 秒超时，卡住也不影响主流程。服务端 /api/feed 会把 query 记进日志。
+     */
+    private void traceNet(final String line) {
+        final String token = sp.getString("token", "");
+        if (token == null || token.isEmpty()) return;
+        new Thread(() -> {
+            try {
+                String q = "/api/feed?cursor=0&timeout=0&v=" + BuildConfig.VERSION_CODE
+                        + "&stage=trace&m=" + URLEncoder.encode(
+                        line.length() > 70 ? line.substring(0, 70) : line, "UTF-8");
+                get(q, token, 5000);
+            } catch (Throwable ignored) {
+            }
+        }, "amo-trace").start();
     }
 
     static String traceText(Context ctx) {
@@ -373,10 +393,10 @@ public class NotifyService extends Service {
                     sp.edit().putLong("cursor", cursor).apply();
                     trace("信标返回 cursor=" + cursor);
                 }
-                if (wsFails >= 3 && coolRounds < 5) {
+                if (wsFails >= 1 && coolRounds < 5) {
                     // WS 反复连不上：先在长轮询上待 5 轮（每轮 240 秒 ≈ 20 分钟）再回去试，
                     // 否则会在"WS 秒失败 → 长轮询 → WS 秒失败"之间疯狂打转。
-                    Log.i(TAG, "长轮询兜底 " + (coolRounds + 1) + "/5 轮");
+                    trace("长轮询兜底 " + (coolRounds + 1) + "/5 轮");
                     runLongPoll(token);
                     coolRounds++;
                     wsFails = 3;
@@ -453,10 +473,28 @@ public class NotifyService extends Service {
                 + base.substring(base.indexOf("://") + 3)
                 + "/ws?token=" + URLEncoder.encode(token, "UTF-8")
                 + "&v=" + BuildConfig.VERSION_CODE;
-        WsClient c = new WsClient(wsUrl);
+        final WsClient c = new WsClient(wsUrl);
         ws = c;                       // 先挂上引用：卡住时看门狗能把它关掉
         trace("WS 握手…");
-        c.connect(20000);
+        // 不能只靠 SO_TIMEOUT：某些 Android TLS 实现在 startHandshake 里不认它，
+        // 会一直等到服务器说话（我们这台是裸 IP、无 SNI 的场景，正好撞上）。
+        // 所以握手放到独立线程，主线程只等 25 秒，超了就把 socket 关掉当失败。
+        final Exception[] herr = new Exception[1];
+        Thread ht = new Thread(() -> {
+            try {
+                c.connect(20000);
+            } catch (Exception e) {
+                herr[0] = e;
+            }
+        }, "amo-ws-handshake");
+        ht.setDaemon(true);
+        ht.start();
+        ht.join(12000);
+        if (ht.isAlive()) {
+            try { c.close(); } catch (Throwable ignored) {}
+            throw new java.io.IOException("握手超时 12 秒（线程还挂着）");
+        }
+        if (herr[0] != null) throw herr[0];
         trace("WS 已连上");
         // 握手的 20 秒超时是给 connect 用的；连接建立后要改成"空闲这么久才发心跳"，
         // 否则每 20 秒就超时一次 → 每 20 秒一个 ping，比长轮询还费电。
