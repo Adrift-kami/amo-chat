@@ -49,8 +49,15 @@ public class NotifyService extends Service {
     static final String CH_MSG = "amo_msg";
     static final int ID_SVC = 10001;
 
-    /** 一次长轮询挂多久（秒）。服务端上限 300。挂得越久越省电。 */
-    static final int HOLD_SEC = 240;
+    /**
+     * 一次长轮询挂多久（秒）。
+     *
+     * 240 秒是省电最优，但这台手机（ColorOS + 未放行电池优化）在息屏后会把
+     * 闲置连接掐掉（日志里是 "Software caused connection abort"，约 3 分钟后出现），
+     * 于是永远等不到消息。实测下来 60 秒是能稳定活到返回的长度。
+     * 放行省电白名单之后可以再调回 240。
+     */
+    static final int HOLD_SEC = 60;
 
     public static volatile boolean inForeground = false;   // 仅用于自检显示
 
@@ -164,7 +171,7 @@ public class NotifyService extends Service {
     private Thread watchdog;
     private volatile boolean running = false;
     private long cursor = -1;
-    private long backoff = 3000;
+    private long backoff = 1500;
     private SharedPreferences sp;
     private volatile HttpURLConnection connNow;
 
@@ -335,7 +342,7 @@ public class NotifyService extends Service {
                     pollCount++;
                     lastOkAt = System.currentTimeMillis();
                     lastErr = "";
-                    backoff = 3000;
+                    backoff = 1500;
                 } catch (Exception e) {
                     String msg = String.valueOf(e.getMessage());
                     lastErr = msg.length() > 160 ? msg.substring(0, 160) : msg;
@@ -350,7 +357,8 @@ public class NotifyService extends Service {
                     } catch (InterruptedException ie) {
                         return;
                     }
-                    backoff = Math.min(backoff * 2, 60000);
+                    // 被系统掐断（abort）时要马上重连，不要退避到一分钟
+                    backoff = Math.min(backoff * 2, 15000);
                 }
             }
         } catch (Throwable t) {
@@ -403,7 +411,7 @@ public class NotifyService extends Service {
             }
             if (!alive || !loopAlive) continue;
             long idle = System.currentTimeMillis() - lastOkAt;
-            if (idle > 8 * 60 * 1000L) {
+            if (idle > 3 * 60 * 1000L) {
                 trace("看门狗：卡了 " + (idle / 1000) + " 秒，断开重连");
                 lastOkAt = System.currentTimeMillis();
                 HttpURLConnection c = connNow;
