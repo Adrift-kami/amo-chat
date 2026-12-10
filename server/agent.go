@@ -35,6 +35,7 @@ func agentAuth(next func(http.ResponseWriter, *http.Request, *User)) http.Handle
 			writeErr(w, http.StatusUnauthorized, "agent token 无效")
 			return
 		}
+		hub.touchAgent(u.ID) // 调接口就算在线（agent 不用 WS）
 		next(w, r, u)
 	}
 }

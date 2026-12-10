@@ -6,6 +6,41 @@
 
 ---
 
+## 0.14 - 2026-12-10
+
+### 修两个反馈 bug
+
+**1. AI 显示离线，但其实在回话**
+
+在线状态原来是按 WebSocket 连接算的（`hub.onlineUsers()` 只看 `clients`），
+而 agent 走的是 HTTP 长轮询，永远连不上 WS —— 所以头像一直是灰的。
+
+- `Hub` 加 `agentSeen map[int64]int64`：agent 每调一次接口就 `touchAgent()` 记一下时间
+- 75 秒内有活动就算在线（poll 是 25 秒一轮，留足余量）；`/api/users`、WS `hello`、
+  `presence` 广播三处都能看到
+- 新增 20 秒一次的 `sweepAgents()`：机器人挂了 75 秒后自动变灰，不会一直假在线
+- 从离线变在线时主动广播 `presence`，不用刷新
+
+**2. 对方发消息时头像和气泡没对齐**
+
+`.msg{align-items:flex-end}` 会让头像贴到气泡**底部**：多行消息时头像跑到最后一行旁边，
+看着像错位。改成：
+
+```css
+.msg{align-items:flex-start}
+.msg:not(.same) > .avatar{margin-top:16px}   /* 往下挪过昵称行，跟气泡首行对齐 */
+```
+
+验证：量了三条消息的 `bubble.top - avatar.top`，改前 `-10.5 / -55.4 / -10.5`（负=头像在下面），
+改后全是 `0`；截图对比确认多行气泡也齐了。
+
+**顺带**：机器人改成带自动重启的守护循环（`while true; do ...; sleep 3; done`），
+服务重启导致它退出时会自己爬起来——之前挂了是安静的，没人知道。
+
+验证：`bot_e2e.py` 6/6（新增"agent 调过接口后算在线"断言）；正式实例 WS hello 确认 `online = [2, 14]`。
+
+---
+
 ## 0.13 - 2026-12-10
 
 ### 代码上传到 GitHub 私有仓库

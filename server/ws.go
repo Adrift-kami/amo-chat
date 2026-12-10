@@ -45,10 +45,14 @@ type Client struct {
 }
 
 type Hub struct {
-	mu      sync.RWMutex
-	clients map[*Client]bool
-	bcast   chan bcastMsg
+	mu        sync.RWMutex
+	clients   map[*Client]bool
+	bcast     chan bcastMsg
+	agentSeen map[int64]int64 // agent 用户 id -> 最近一次调接口的时间戳（agent 不走 WS，靠这个算在线）
 }
+
+// agentOnlineWindow：agent 多久没动静算离线。poll 是 25 秒一轮，留足余量。
+const agentOnlineWindow = 75
 
 // bcastMsg：all=true 才是全员广播。users 为空只代表"没有接收者"，
 // 绝不能理解成全员——否则成员查询失败时会把消息泄给所有人。
@@ -61,8 +65,9 @@ type bcastMsg struct {
 
 func newHub() *Hub {
 	return &Hub{
-		clients: map[*Client]bool{},
-		bcast:   make(chan bcastMsg, 512),
+		clients:   map[*Client]bool{},
+		bcast:     make(chan bcastMsg, 512),
+		agentSeen: map[int64]int64{},
 	}
 }
 
@@ -156,7 +161,45 @@ func (h *Hub) onlineUsers() []int64 {
 			out = append(out, c.u.ID)
 		}
 	}
+	// agent 走 HTTP 不用 WS：最近调过接口就算在线
+	now := time.Now().Unix()
+	for id, ts := range h.agentSeen {
+		if !seen[id] && now-ts <= agentOnlineWindow {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
 	return out
+}
+
+// touchAgent 记一次 agent 活动；从"离线"变成"在线"时广播 presence
+func (h *Hub) touchAgent(uid int64) {
+	now := time.Now().Unix()
+	h.mu.Lock()
+	prev, ok := h.agentSeen[uid]
+	h.agentSeen[uid] = now
+	wasOffline := !ok || now-prev > agentOnlineWindow
+	h.mu.Unlock()
+	if wasOffline {
+		h.sendPresence(uid, true)
+	}
+}
+
+// sweepAgents 定期把没动静的 agent 标成离线（机器人挂了要能看出来）
+func (h *Hub) sweepAgents() {
+	now := time.Now().Unix()
+	gone := []int64{}
+	h.mu.Lock()
+	for id, ts := range h.agentSeen {
+		if now-ts > agentOnlineWindow {
+			delete(h.agentSeen, id)
+			gone = append(gone, id)
+		}
+	}
+	h.mu.Unlock()
+	for _, id := range gone {
+		h.sendPresence(id, false)
+	}
 }
 
 func (h *Hub) sendPresence(uid int64, online bool) {

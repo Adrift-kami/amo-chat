@@ -80,6 +80,14 @@ func main() {
 	}
 
 	hub = newHub()
+	// agent 靠接口活动算在线，没人动就标离线
+	go func() {
+		t := time.NewTicker(20 * time.Second)
+		defer t.Stop()
+		for range t.C {
+			hub.sweepAgents()
+		}
+	}()
 	go hub.run()
 	pruneSessions()
 	go func() {
