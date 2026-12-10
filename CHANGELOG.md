@@ -6,6 +6,26 @@
 
 ---
 
+## 0.13 - 2026-12-10
+
+### 代码上传到 GitHub 私有仓库
+
+- 仓库：`Adrift-kami/amo-chat`（**private**）
+- 推送节奏：一个功能做完 / 一轮改动验证通过 → commit + push，通常一天 1-3 次；
+  中途零碎修补只在本地提交，攒到一起推。每次推送同步补本文件
+- 本机踩到的三个坑（都已解决，记在这里省得重踩）：
+  1. **github.com 直连不通**，git 操作必须走代理：
+     `git config --global http.https://github.com/.proxy http://127.0.0.1:7897`
+     （`api.github.com` 反而能直连）。代理没起时 push 会失败，先开 Clash Verge
+  2. 没有 gh/orbstack 直接用 **GitHub 设备授权流程**（裸 API 换 token）比修 gh 的 TUI 省事；
+     申请 scope 必须带 `read:org`，否则 `gh auth login --with-token` 会拒
+  3. 原生 Python 眼里的 `/tmp` 是 `C:\tmp`，不是 MSYS 的 `$TMPDIR` —— 临时文件跨工具传递时
+     一律写 `C:\tmp\xxx` 或绝对路径
+- 仓库里不含任何密钥：已扫过 19 个提交的历史，无 `sk-` 开头的 key、无密码；
+  `dist/`、`data/`、`*.db`、`*.log`、`*.exe` 都在 `.gitignore` 里
+
+---
+
 ## 0.12 - 2026-12-10
 
 ### AI 机器人接入（阿墨上线）
