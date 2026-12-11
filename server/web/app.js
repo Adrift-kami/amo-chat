@@ -610,7 +610,9 @@ function roomMembers(room) {
 }
 
 function nickSet(room) {
-  return new Set(roomMembers(room).map((u) => u.nickname).filter(Boolean));
+  const s = new Set(roomMembers(room).map((u) => u.nickname).filter(Boolean));
+  s.add('全体成员');   // 不是真人，但要让 @全体成员 跟 @某人 一样高亮
+  return s;
 }
 
 const RE_WORD = /[\p{L}\p{N}_@]/u;
@@ -621,6 +623,7 @@ function escapeRe(x) {
 
 function mentionsMe(text) {
   if (!S.me || typeof text !== 'string' || !S.me.nickname) return false;
+  if (text.includes('@全体成员')) return true;   // 全体成员也算点到我了
   const re = new RegExp('(^|[^\\p{L}\\p{N}_@])@' + escapeRe(S.me.nickname) + '(?![\\p{L}\\p{N}_@])', 'u');
   return re.test(text);
 }
@@ -1942,7 +1945,10 @@ function checkMention() {
   const m = input.value.slice(0, pos).match(/(^|[^\w@])@([^\s@]{0,12})$/);
   if (!m) { hideMention(); return; }
   const q = m[2].toLowerCase();
-  const list = roomMembers(S.cur).filter((u) => u.id !== S.me.id && (!q || u.nickname.toLowerCase().includes(q)));
+  const ALL = { id: 0, nickname: '全体成员' };
+  let list = roomMembers(S.cur).filter((u) => u.id !== S.me.id && (!q || u.nickname.toLowerCase().includes(q)));
+  // 「全体成员」排最前面：输入 @ 或 @全/all 时都能选中
+  if (!q || '全体成员'.includes(q) || 'all'.includes(q)) list = [ALL, ...list];
   if (!list.length) { hideMention(); return; }
   const same = mpList.length === list.length && mpList.every((u, i) => u.id === list[i].id);
   if (!same) mpIdx = 0;
@@ -1957,7 +1963,7 @@ function insertMention(i) {
   if (!u) { hideMention(); return; }
   const pos = input.selectionStart;
   // 重新定位这句话里最后一个 @，别用可能已经过期的 mpAt（方向键会移动光标）
-  const mm = input.value.slice(0, pos).match(/(^|[\s，。、；：！？,.;:!?~()（）\[\]【】])@([^\s@]{0,12})$/);
+  const mm = input.value.slice(0, pos).match(/(^|[^\w@])@([^\s@]{0,12})$/);
   if (!mm) { hideMention(); return; }
   const at = pos - mm[2].length - 1;
   const before = input.value.slice(0, at);

@@ -137,6 +137,13 @@ func handleAgentContext(w http.ResponseWriter, r *http.Request, u *User) {
 	if limit <= 0 || limit > 50 {
 		limit = 15
 	}
+	// after：调用方自己划的"从这里往后"起点（bridge 的 /new 指令用它清空上下文）。
+	// 和 join_msg 取较大值 —— 两个边界都是"不能往前看"的意思。
+	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
+	base := joinMsg(roomID, u.ID)
+	if after > base {
+		base = after
+	}
 	rm, err := roomByID(roomID)
 	if err != nil {
 		writeErr(w, 404, "没有这个房间")
@@ -145,7 +152,7 @@ func handleAgentContext(w http.ResponseWriter, r *http.Request, u *User) {
 	members := roomMemberBrief(roomID)
 	// 按这个 AI 自己的入群边界取历史：它看不到进群之前别人聊了什么，
 	// 跟普通用户一个规则（渗透测试 0.41 报的中危就是这条没加）。
-	msgs := recentMessages(roomID, limit, joinMsg(roomID, u.ID))
+	msgs := recentMessages(roomID, limit, base)
 
 	var sb strings.Builder
 	if rm.Kind == "group" {
@@ -190,7 +197,35 @@ func handleAgentContext(w http.ResponseWriter, r *http.Request, u *User) {
 			sb.WriteString("（你入群之前的消息你看不到，这里暂时没有可参考的对话。）\n")
 		}
 	} else {
-		sb.WriteString("你是「" + u.Nickname + "」，正在和「" + rm.Name + "」私聊。\n")
+		// 私聊房间的 name 是"对方视角"的（对 kami 来说这个房间叫「阿墨台」），
+		// 但对 AI 自己来说对方是 kami —— 所以从成员里取非自己的那个，不然会出现
+		// 「你正在和「阿墨台」私聊」这种自己跟自己聊的怪句子。
+		peer := ""
+		for _, mm := range members {
+			if fmt.Sprint(mm["id"]) != fmt.Sprint(u.ID) {
+				peer = cleanName(fmt.Sprint(mm["nick"]))
+			}
+		}
+		if peer == "" {
+			peer = cleanName(rm.Name)
+		}
+		sb.WriteString("你是「" + cleanName(u.Nickname) + "」，正在和「" + peer + "」私聊。\n")
+		// 私聊同样要带历史：上下文由服务端存（messages 表），每次现查，
+		// 不依赖 agent CLI 自己的 session —— 那东西按 cwd 认，会串房间、还会无限膨胀。
+		if len(msgs) > 0 {
+			sb.WriteString("最近的对话（由旧到新；标「你」的是你自己说的）：\n")
+			for _, m := range msgs {
+				who := cleanName(m.Nick)
+				if m.User == u.ID {
+					who = "你"
+				}
+				body := m.Body
+				if rs := []rune(body); len(rs) > 120 {
+					body = string(rs[:120]) + "…"
+				}
+				sb.WriteString("  " + who + "：" + body + "\n")
+			}
+		}
 	}
 
 	writeJSON(w, 200, map[string]any{

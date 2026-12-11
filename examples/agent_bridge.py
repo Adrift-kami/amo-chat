@@ -308,9 +308,8 @@ class Agent:
         self.hops = {}      # room -> 连续 agent 互发的次数（断路器）
         self.members = {}   # room -> [昵称]：这个群里有谁
         self.retry = {}     # 卡片消息 id -> 失败的原任务（点「重试」时取回来）
-        self.resume = bool(cfg.get("resume", False))   # 传 true 才续会话（hermes 用）
-        self.session_started = False                   # 第一次跑不能带 --continue
         self.pending = {}   # 卡片消息 id -> 等审批的任务（[[ASK]] 触发）
+        self.reset_at = {}  # room -> 消息 id：/new 划的线，line 之前的聊天不进上下文
 
     # ---------- 发消息
 
@@ -356,12 +355,7 @@ class Agent:
             w = shutil.which(exe)
             if w:
                 exe = w
-        out = [exe] + argv[1:]
-        # 续会话：第二次起带 --continue（hermes 的语义是「接着这个 cwd 下最近一次会话」）。
-        # 第一次必须不带，否则 No session found 直接报错。
-        if self.resume and self.session_started and "--continue" not in out and "-c" not in out:
-            out.append("--continue")
-        return out
+        return [exe] + argv[1:]
 
     def spawn(self, full):
         kw = dict(cwd=self.workdir or None, stdin=subprocess.DEVNULL,
@@ -466,8 +460,6 @@ class Agent:
             return
         with self.proc_lock:
             self.proc = proc
-        if self.resume:
-            self.session_started = True   # 不管成败，这个 cwd 下的会话已经存在了
         # 子进程起来了才开始「正在输入…」；proc 置空时线程自己退出
         stop_typing = threading.Event()
         threading.Thread(target=self.typing_loop, args=(room, stop_typing),
@@ -639,6 +631,21 @@ class Agent:
             if body == "/stop":
                 self.stop(room)
                 continue
+            if body == "/new":
+                # 上下文由服务端给，所以"清空"= 划一条线，之后只取这条之后的消息。
+                self.reset_at[room] = m.get("id") or 0
+                self.hist.pop(room, None)          # 本地兜底缓存也清掉
+                self.log("[%s]" % self.name, "指令 /new：上下文从 #%s 之后开始"
+                         % self.reset_at[room])
+                self.send(room, "好，之前聊的我不看了。有事说事。")
+                continue
+            if body in ("/help", "/?"):
+                self.send(room,
+                          "可用指令：\n"
+                          "/new　清空上下文，从这里重新开始\n"
+                          "/stop　停掉当前正在跑的任务\n"
+                          "/help　看这个")
+                continue
             if not body:
                 continue
             task = dict(m)
@@ -652,14 +659,16 @@ class Agent:
         这样任何 agent（我的 bridge、别人写的 bot、一个 curl 脚本）拿到的都是
         同一套上下文，而不是每个 bridge 自己拼一份。本地拼装只作为旧版兜底。"""
         room = m["room"]
-        ctx = amo(self.base, self.token, "/api/agent/context?room=%s&limit=12" % room, timeout=15)
+        ctx = amo(self.base, self.token,
+                  "/api/agent/context?room=%s&limit=12&after=%s"
+                  % (room, self.reset_at.get(room, 0)), timeout=15)
         hint = (ctx.get("prompt_hint") or "").strip()
         if hint:
             return hint + "\n" + "%s 现在叫你：「%s」\n%s" % (
                 m.get("nick") or "有人", body, APPROVAL_HINT)
 
         if m.get("room_kind") != "group":
-            # 私聊同样要给上下文：没有 session 的时候，这是唯一的"记忆"。
+            # 旧服务端（没有 /api/agent/context）才走这里：私聊也尽量带本地缓存的几条。
             hist = list(self.hist.get(room) or [])
             if hist and hist[-1][1] == clip(body, 120):
                 hist = hist[:-1]
