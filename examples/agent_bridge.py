@@ -295,7 +295,7 @@ class Agent:
         self.owner_id = owner_id
         self.log = log
 
-        self.tags = ["@" + self.name]
+        self.tags = ["@" + self.name, "@全体成员", "@所有人"]
         self.nick = self.name
 
         self.q = queue.Queue(maxsize=6)   # 有界：连发太多时宁可拒，也别无限堆
@@ -627,7 +627,12 @@ class Agent:
                         break
                 if not hit:
                     continue          # 没被 @ 就不吭声
-                body = body.replace(hit, "").strip(" ，,：:、\n")
+                # 「@全体成员」是"叫到群里每个 AI"，不是叫某一个人的名字 ——
+                # 从正文里摘掉会丢掉"这是对全体说的"这层意思，所以换成标注保留下来。
+                if hit in ("@全体成员", "@所有人"):
+                    body = body.replace(hit, "（对群里全体说）", 1).strip(" ，,：:、\n")
+                else:
+                    body = body.replace(hit, "").strip(" ，,：:、\n")
             if body == "/stop":
                 self.stop(room)
                 continue

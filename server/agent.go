@@ -179,6 +179,7 @@ func handleAgentContext(w http.ResponseWriter, r *http.Request, u *User) {
 		if len(names) > 0 {
 			sb.WriteString("群里还有：" + strings.Join(names, "、") + "。\n")
 			sb.WriteString("要谁接手就用 @昵称 叫它；不需要就别乱 @，会真的触发对方。\n")
+			sb.WriteString("有事要叫所有人（包括别的 AI），用 @全体成员。\n")
 		}
 		if len(msgs) > 0 {
 			sb.WriteString("最近的聊天（由旧到新；标「你」的是你自己说的）：\n")
