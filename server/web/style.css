@@ -163,7 +163,7 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .chat-title{min-width:0}
 #chatName{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .msgs{
-  flex:1;overflow-y:auto;padding:20px max(22px, calc((100% - 920px) / 2)) 12px;scrollbar-width:thin;
+  flex:1;overflow-y:auto;overflow-x:hidden;padding:20px max(22px, calc((100% - 920px) / 2)) 12px;scrollbar-width:thin;
   display:flex;flex-direction:column
 }
 /* 消息少的时候贴底，而不是飘在顶上 */
@@ -187,7 +187,7 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
   -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;
   background:var(--panel-2);border-radius:16px;padding:9px 13px;font-size:14.5px;line-height:1.55;
   box-shadow:0 1px 2px rgba(0,0,0,.22);
-  word-break:break-word;white-space:pre-wrap;max-width:100%
+  word-break:break-word;overflow-wrap:anywhere;white-space:pre-wrap;max-width:100%
 }
 .msg.me .bubble{background:linear-gradient(145deg,#0f766e,#178d7f);color:#f0fffc}
 .bubble.img{padding:0;background:transparent;line-height:0;border-radius:13px;overflow:hidden}
@@ -198,26 +198,79 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .msg-wrap{display:flex;flex-direction:column;min-width:0}
 .typing{padding:0 max(24px, calc((100% - 920px) / 2)) 6px;font-size:12px;color:var(--muted);height:20px}
 .composer{
-  display:flex;align-items:flex-end;gap:10px;padding:12px max(20px, calc((100% - 920px) / 2)) calc(12px + env(safe-area-inset-bottom));
-  border-top:1px solid var(--line);background:rgba(17,24,33,.92);backdrop-filter:blur(12px)
+  display:flex;align-items:flex-end;gap:8px;padding:12px max(20px, calc((100% - 920px) / 2)) calc(12px + env(safe-area-inset-bottom));
+  /* 保持 fixed 表情面板以视口定位，避免 backdrop-filter 建立包含块。 */
+  border-top:1px solid var(--line);background:rgba(17,24,33,.92)
 }
 .composer textarea{
-  flex:1;background:var(--bg);border:1px solid var(--line);border-radius:14px;
-  padding:11px 14px;font-size:14.5px;resize:none;max-height:132px;line-height:1.5
+  flex:1;min-width:0;background:var(--bg);border:1px solid var(--line);border-radius:11px;
+  padding:8px 12px;font-size:14.5px;resize:none;max-height:132px;line-height:1.5
 }
 .composer textarea:focus{border-color:rgba(45,212,191,.45)}
 .send-btn{
   background:linear-gradient(145deg,#0f766e,#2dd4bf);color:#04211d;font-weight:650;
-  padding:0 18px;border-radius:12px;font-size:14px;flex:0 0 auto;height:46px
+  padding:0 14px;border-radius:11px;font-size:13.5px;flex:0 0 auto;height:38px
 }
-/* 左下角「＋」：和输入框等高，看着才是一排的 */
+/* 右下角图标：比输入框略小、贴底对齐，别抢输入框的地方 */
 .add-btn{
-  flex:0 0 46px;width:46px;height:46px;border-radius:14px;
-  display:grid;place-items:center;font-size:22px;line-height:1;
+  flex:0 0 38px;width:38px;height:38px;border-radius:11px;
+  display:grid;place-items:center;font-size:19px;line-height:1;
   color:var(--muted);background:var(--panel-2);border:1px solid var(--line);
   transition:.15s
 }
 .add-btn:hover,.add-btn:active{color:var(--text);border-color:#31414f}
+
+/* 表情浮层：脱离布局，不挤动输入框；高度和位置由 composer 实际位置计算。 */
+#btnEmoji[aria-expanded="true"]{color:var(--accent);background:var(--accent-soft);border-color:var(--accent)}
+.emoji-panel{
+  position:fixed;z-index:30;width:360px;padding:10px;display:grid;
+  grid-template-rows:auto minmax(0,1fr);gap:8px;overflow:hidden;
+  border:1px solid var(--line);border-radius:var(--radius);
+  background:var(--panel);color:var(--text);box-shadow:0 16px 40px rgba(0,0,0,.45);
+  animation:emoji-in .16s ease-out
+}
+.emoji-tabs{display:flex;gap:2px;min-width:0;overflow-x:auto;scrollbar-width:thin}
+.emoji-tab{
+  flex:0 0 auto;padding:7px 8px;border-radius:8px;font-size:12px;
+  white-space:nowrap;color:var(--muted);transition:background .15s,color .15s
+}
+.emoji-tab:hover{background:var(--panel-2);color:var(--text)}
+.emoji-tab.active{background:var(--accent-soft);color:var(--accent)}
+.emoji-grid{
+  display:grid;grid-template-columns:repeat(auto-fill,38px);justify-content:space-between;
+  gap:4px;min-height:0;max-height:208px;overflow-y:auto;overscroll-behavior:contain;
+  scrollbar-width:thin
+}
+.emoji-item{
+  width:38px;height:38px;padding:0;display:grid;place-items:center;
+  font-size:24px;line-height:1;border-radius:9px;touch-action:manipulation
+}
+.emoji-item:hover,.emoji-item:active{background:var(--panel-2)}
+.emoji-item:focus-visible,.emoji-tab:focus-visible,#btnEmoji:focus-visible{
+  outline:2px solid var(--accent);outline-offset:-2px
+}
+@keyframes emoji-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@media (max-width:600px){
+  .emoji-panel{width:calc(100vw - 16px);max-width:360px;padding:8px}
+  .composer{gap:6px}
+  .composer .add-btn{flex-basis:38px;width:38px;height:38px}
+  .composer .send-btn{padding:0 12px}
+  .emoji-tab{padding:7px}
+}
+@media (prefers-reduced-motion:reduce){.emoji-panel{animation:none}}
+
+/* 选择卡 / 审批卡：气泡下面一排按钮，点了就发一条带引用的普通消息 */
+.choice-bar{display:flex;flex-wrap:wrap;gap:8px;margin-top:7px;padding-left:2px;max-width:100%}
+.choice-btn{
+  height:32px;padding:0 14px;border-radius:9px;font-size:13px;line-height:1;
+  color:var(--accent);background:var(--accent-soft);
+  border:1px solid rgba(45,212,191,.35);cursor:pointer;transition:.15s
+}
+.choice-btn:hover{background:rgba(45,212,191,.18)}
+.choice-btn:active{transform:scale(.97)}
+.choice-btn.on{color:#04211d;background:var(--accent);border-color:var(--accent);font-weight:600}
+.choice-btn:disabled{opacity:.5;cursor:default;transform:none}
+.choice-hint{flex-basis:100%;font-size:11.5px;color:var(--muted);margin-top:-2px}
 
 /* 文件消息卡片 */
 .bubble.file{background:transparent;padding:0;box-shadow:none}

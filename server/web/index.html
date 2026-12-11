@@ -101,14 +101,19 @@
     </div>
 
     <footer class="composer">
-      <button id="btnAdd" class="add-btn" title="图片或文件">＋</button>
       <textarea id="input" rows="1" placeholder="说点什么…"></textarea>
-      <button id="btnSend" class="send-btn">发送</button>
+      <button id="btnEmoji" class="add-btn" title="表情" aria-label="表情" aria-controls="emojiPanel" aria-expanded="false">😀</button>
+      <button id="btnAdd" class="add-btn" title="图片或文件">＋</button>
+      <button id="btnSend" class="send-btn hidden">发送</button>
       <input type="file" id="fileImg" accept="image/*" hidden>
       <input type="file" id="fileAny" hidden>
     </footer>
   </main>
 </div>
+
+<!-- 表情面板必须挂在 .chat 外面：移动端 .chat 带 transform（translateX 100%），
+     会给 position:fixed 造出包含块，面板就跟着被推出屏幕外看不见了。 -->
+<div id="emojiPanel" class="emoji-panel hidden" role="region" aria-label="表情面板"></div>
 
 <!-- 新建会话 / 成员 面板 -->
 <div id="roomMenu" class="msg-menu hidden"></div>

@@ -1,0 +1,26 @@
+{
+  "base": "http://127.0.0.1:9443",
+  "owner_id": 1,
+  "log": "tmp-test/bridge.log",
+  "agents": [
+    {
+      "token": "<agent token>",
+      "name": "codex",
+      "workdir": "C:/Users/Administrator/Desktop/amo-chat",
+      "timeout": 900,
+      "ack": true,
+      "cmd": ["codex", "exec", "--json", "--skip-git-repo-check",
+              "--dangerously-bypass-approvals-and-sandbox",
+              "-C", "{workdir}", "{prompt}"]
+    },
+    {
+      "token": "<agent token>",
+      "name": "claude",
+      "workdir": "C:/Users/Administrator/Desktop/amo-chat",
+      "timeout": 900,
+      "ack": true,
+      "cmd": ["claude", "-p", "--output-format", "json",
+              "--dangerously-skip-permissions", "{prompt}"]
+    }
+  ]
+}

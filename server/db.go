@@ -148,6 +148,10 @@ type Message struct {
 	ReplyNick string `json:"reply_nick,omitempty"`
 	ReplyKind string `json:"reply_kind,omitempty"`
 	ReplyGone int    `json:"reply_gone,omitempty"`
+	// Meta 结构化附件信息（JSON 字符串）：选择卡片、审批卡都放这里
+	// 例：{"type":"choice","options":[{"id":"go","label":"继续"}]}
+	// 空字符串 = 普通消息。前端只有 meta 非空且 type 认识时才渲染额外 UI。
+	Meta string `json:"meta,omitempty"`
 }
 
 // SearchHit 是搜索命中的一条消息（带房间信息，方便前端跳转）
@@ -191,6 +195,7 @@ func migrate() error {
 		{"edited_at", `ALTER TABLE messages ADD COLUMN edited_at INTEGER NOT NULL DEFAULT 0`},
 		{"reply_to", `ALTER TABLE messages ADD COLUMN reply_to INTEGER NOT NULL DEFAULT 0`},
 		{"file_expired", `ALTER TABLE messages ADD COLUMN file_expired INTEGER NOT NULL DEFAULT 0`},
+		{"meta", `ALTER TABLE messages ADD COLUMN meta TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, a := range alter {
 		if have[a.col] {
@@ -639,6 +644,7 @@ type agentMsg struct {
 	Body     string `json:"body"`
 	Ts       int64  `json:"ts"`
 	Mine     bool   `json:"mine"`
+	ReplyTo  int64  `json:"reply_to"`   // 引用的是哪条（卡片按钮点击会带）
 }
 
 func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
@@ -646,7 +652,7 @@ func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
 		limit = 100
 	}
 	rows, err := db.Query(`SELECT m.id,m.room_id,COALESCE(r.name,''),r.kind,m.user_id,
-		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at
+		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at,m.reply_to
 		FROM messages m
 		JOIN rooms r ON r.id=m.room_id
 		JOIN members mem ON mem.room_id=m.room_id AND mem.user_id=?
@@ -662,7 +668,7 @@ func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
 	for rows.Next() {
 		var a agentMsg
 		if rows.Scan(&a.ID, &a.Room, &a.RoomName, &a.RoomKind, &a.User, &a.Nick,
-			&a.Role, &a.Kind, &a.Body, &a.Ts) != nil {
+			&a.Role, &a.Kind, &a.Body, &a.Ts, &a.ReplyTo) != nil {
 			continue
 		}
 		a.Mine = a.User == userID
@@ -672,6 +678,40 @@ func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
 		out = append(out, a)
 	}
 	return out, maxID
+}
+
+// recentMessages 取某房间最近 n 条文本消息，按时间正序返回。
+// 和 agentFeed 的区别：那个是「游标之后的新消息」，这个是「进来之前的旧消息」，
+// 给 agent 补上下文用（它看不到入群前的聊天，得靠这个）。
+func recentMessages(roomID int64, n int) []agentMsg {
+	if n <= 0 || n > 50 {
+		n = 15
+	}
+	rows, err := db.Query(`SELECT m.id,m.room_id,COALESCE(r.name,''),r.kind,m.user_id,
+		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at,m.reply_to
+		FROM messages m
+		JOIN rooms r ON r.id=m.room_id
+		JOIN users u ON u.id=m.user_id
+		WHERE m.room_id=? AND m.kind='text' AND m.revoked=0
+		ORDER BY m.id DESC LIMIT ?`, roomID, n)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	tmp := []agentMsg{}
+	for rows.Next() {
+		var a agentMsg
+		if rows.Scan(&a.ID, &a.Room, &a.RoomName, &a.RoomKind, &a.User, &a.Nick,
+			&a.Role, &a.Kind, &a.Body, &a.Ts, &a.ReplyTo) != nil {
+			continue
+		}
+		tmp = append(tmp, a)
+	}
+	out := make([]agentMsg, 0, len(tmp))
+	for i := len(tmp) - 1; i >= 0; i-- { // 翻成正序：旧的在前
+		out = append(out, tmp[i])
+	}
+	return out
 }
 
 // backupDB 不停服热备份：VACUUM INTO 生成一个完整、已合并 WAL 的单文件库
@@ -1038,9 +1078,14 @@ func insertMessageFull(roomID, userID int64, kind, body, fileName string, fileSi
 }
 
 func insertMessage(roomID, userID int64, kind, body string, replyTo int64) (*Message, error) {
+	return insertMessageMeta(roomID, userID, kind, body, replyTo, "")
+}
+
+// insertMessageMeta 带结构化 meta 的消息（选择卡/审批卡）。meta 传空串等价于普通消息。
+func insertMessageMeta(roomID, userID int64, kind, body string, replyTo int64, meta string) (*Message, error) {
 	ts := now()
-	res, err := db.Exec(`INSERT INTO messages(room_id,user_id,kind,body,created_at,reply_to) VALUES(?,?,?,?,?,?)`,
-		roomID, userID, kind, body, ts, replyTo)
+	res, err := db.Exec(`INSERT INTO messages(room_id,user_id,kind,body,created_at,reply_to,meta) VALUES(?,?,?,?,?,?,?)`,
+		roomID, userID, kind, body, ts, replyTo, meta)
 	if err != nil {
 		return nil, err
 	}
@@ -1140,7 +1185,7 @@ func searchMessages(userID int64, q string, roomID int64, limit int) ([]SearchHi
 }
 
 const msgSelect = `SELECT m.id,m.room_id,m.user_id,m.kind,m.body,m.file_name,m.file_size,m.created_at,
-	m.revoked,m.revoked_at,m.edited_at,m.reply_to,m.file_expired,
+	m.revoked,m.revoked_at,m.edited_at,m.reply_to,m.file_expired,m.meta,
 	u.nickname,u.avatar,
 	COALESCE(rq.body,''),COALESCE(rqu.nickname,''),COALESCE(rq.kind,''),COALESCE(rq.revoked,0)
 	FROM messages m JOIN users u ON u.id=m.user_id
@@ -1153,7 +1198,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 	for rows.Next() {
 		var m Message
 		if err := rows.Scan(&m.ID, &m.Room, &m.User, &m.Kind, &m.Body, &m.FileName, &m.FileSize, &m.Ts,
-			&m.Revoked, &m.RevokedAt, &m.EditedAt, &m.ReplyTo, &m.FileExpired,
+			&m.Revoked, &m.RevokedAt, &m.EditedAt, &m.ReplyTo, &m.FileExpired, &m.Meta,
 			&m.Nick, &m.Avatar, &m.ReplyBody, &m.ReplyNick, &m.ReplyKind, &m.ReplyGone); err != nil {
 			return nil, err
 		}

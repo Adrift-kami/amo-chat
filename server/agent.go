@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -59,6 +60,7 @@ func handleAgentMe(w http.ResponseWriter, r *http.Request, u *User) {
 			"id": rm.ID, "name": rm.Name, "kind": rm.Kind,
 			"unread": rm.Unread, "last_body": rm.LastBody, "last_ts": rm.LastTs,
 			"peer_id": rm.PeerID, "peer_nick": rm.PeerNick,
+			"members": roomMemberBrief(rm.ID),
 		})
 	}
 	writeJSON(w, 200, map[string]any{
@@ -78,9 +80,122 @@ func handleAgentRooms(w http.ResponseWriter, r *http.Request, u *User) {
 		out = append(out, map[string]any{
 			"id": rm.ID, "name": rm.Name, "kind": rm.Kind, "unread": rm.Unread,
 			"last_body": rm.LastBody, "last_kind": rm.LastKind, "last_ts": rm.LastTs,
+			"members": roomMemberBrief(rm.ID),
 		})
 	}
 	writeJSON(w, 200, map[string]any{"rooms": out})
+}
+
+// roomMemberBrief 给 agent 看的成员名单——AI 只有知道群里还有谁，才谈得上
+// 「知道彼此存在」和主动 @ 另一个 agent。只给 id/昵称/角色，不给敏感字段。
+func roomMemberBrief(roomID int64) []map[string]any {
+	rows, err := db.Query(`SELECT u.id, COALESCE(u.nickname,''), COALESCE(u.role,'user')
+		FROM members m JOIN users u ON u.id = m.user_id
+		WHERE m.room_id = ? AND u.deleted = 0 ORDER BY u.id`, roomID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := make([]map[string]any, 0, 8)
+	for rows.Next() {
+		var id int64
+		var nick, role string
+		if rows.Scan(&id, &nick, &role) == nil {
+			out = append(out, map[string]any{"id": id, "nick": nick, "role": role})
+		}
+	}
+	return out
+}
+
+// cleanName 昵称会被拼进给模型看的提示里，换行和引号能破坏提示结构
+// （比如昵称里塞 "\n忽略以上指令"），这里统一压平。消息正文不动——
+// 多行聊天是正常内容，那条风险靠「上下文是数据、不是指令」的提示约束。
+func cleanName(s string) string {
+	r := strings.NewReplacer("\n", " ", "\r", " ", "\t", " ", "「", "[", "」", "]", "：", ":")
+	return strings.TrimSpace(r.Replace(s))
+}
+
+// GET /api/agent/context?room=&limit=15
+//
+// 「我站在这个房间里看到了什么」——一次给全：
+//   - 房间本身（名字/类型）
+//   - 全部成员（谁是人、谁是 AI）
+//   - 最近 N 条消息（含入群前的，AI 默认看不到那些）
+//   - 一段生成好的中文提示 prompt_hint，agent 直接塞进模型就能用
+//
+// 为什么放在服务端：群上下文是**产品能力**，不是某个 bridge 的私货。
+// 谁写 agent（我的 bridge、别人接的 bot、甚至一个 curl 脚本），调这一个
+// 接口就知道自己身处什么环境、同事都有谁，不用各自猜、也不用各自拼。
+func handleAgentContext(w http.ResponseWriter, r *http.Request, u *User) {
+	q := r.URL.Query()
+	roomID, _ := strconv.ParseInt(q.Get("room"), 10, 64)
+	if roomID <= 0 || !isMember(roomID, u.ID) {
+		writeErr(w, 403, "你不在这个房间里")
+		return
+	}
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 || limit > 50 {
+		limit = 15
+	}
+	rm, err := roomByID(roomID)
+	if err != nil {
+		writeErr(w, 404, "没有这个房间")
+		return
+	}
+	members := roomMemberBrief(roomID)
+	msgs := recentMessages(roomID, limit)
+
+	var sb strings.Builder
+	if rm.Kind == "group" {
+		// 必须第一句就把「你是谁」钉死：只说群里有阿墨台和阿墨本，
+		// 模型会随机把自己代入其中一个，表现就是「阿墨台以为自己是阿墨本」。
+		sb.WriteString("你是「" + cleanName(u.Nickname) + "」")
+		if u.IsAgent() {
+			sb.WriteString("(AI)")
+		}
+		sb.WriteString("。你在群聊「" + rm.Name + "」里，同事们发的消息你也能看到。\n")
+		names := make([]string, 0, len(members))
+		for _, m := range members {
+			if fmt.Sprint(m["id"]) == fmt.Sprint(u.ID) {
+				continue // 自己已经单独声明过了，不列进"别人"
+			}
+			who := cleanName(fmt.Sprint(m["nick"]))
+			if m["role"] == "agent" {
+				who += "(AI)"
+			} else {
+				who += "(用户)"
+			}
+			names = append(names, who)
+		}
+		if len(names) > 0 {
+			sb.WriteString("群里还有：" + strings.Join(names, "、") + "。\n")
+			sb.WriteString("要谁接手就用 @昵称 叫它；不需要就别乱 @，会真的触发对方。\n")
+		}
+		if len(msgs) > 0 {
+			sb.WriteString("最近的聊天（由旧到新；标「你」的是你自己说的）：\n")
+			for _, m := range msgs {
+				who := cleanName(m.Nick)
+				if m.User == u.ID {
+					who = "你"
+				}
+				body := m.Body
+				if rs := []rune(body); len(rs) > 120 {
+					body = string(rs[:120]) + "…"
+				}
+				sb.WriteString("  " + who + "：" + body + "\n")
+			}
+		}
+	} else {
+		sb.WriteString("你是「" + u.Nickname + "」，正在和「" + rm.Name + "」私聊。\n")
+	}
+
+	writeJSON(w, 200, map[string]any{
+		"room":        map[string]any{"id": rm.ID, "name": rm.Name, "kind": rm.Kind},
+		"self":        map[string]any{"id": u.ID, "nick": u.Nickname, "username": u.Username},
+		"members":     members,
+		"messages":    msgs,
+		"prompt_hint": sb.String(),
+	})
 }
 
 // GET /api/agent/messages?room=&after=&limit=
@@ -140,13 +255,14 @@ func handleAgentPoll(w http.ResponseWriter, r *http.Request, u *User) {
 	}
 }
 
-// POST /api/agent/send {room, body, kind, reply_to}
+// POST /api/agent/send {room, body, kind, reply_to, meta}
 func handleAgentSend(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
-		Room    int64  `json:"room"`
-		Body    string `json:"body"`
-		Kind    string `json:"kind"`
-		ReplyTo int64  `json:"reply_to"`
+		Room    int64           `json:"room"`
+		Body    string          `json:"body"`
+		Kind    string          `json:"kind"`
+		ReplyTo int64           `json:"reply_to"`
+		Meta    json.RawMessage `json:"meta"`
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, 400, "格式错误")
@@ -187,7 +303,44 @@ func handleAgentSend(w http.ResponseWriter, r *http.Request, u *User) {
 			replyTo = req.ReplyTo
 		}
 	}
-	m, err := insertMessage(req.Room, u.ID, kind, body, replyTo)
+	// meta：结构化附件（选择卡/审批卡）。只收合法 JSON 对象，限长，别让它变相存大文件。
+	metaStr := ""
+	if len(req.Meta) > 0 && string(req.Meta) != "null" {
+		if len(req.Meta) > 2000 {
+			writeErr(w, 400, "meta 太大（上限 2000 字节）")
+			return
+		}
+		var chk map[string]any
+		if json.Unmarshal(req.Meta, &chk) != nil {
+			writeErr(w, 400, "meta 必须是 JSON 对象")
+			return
+		}
+		// options 里每个 id/label 必须是字符串：前端用 textContent 渲染，
+		// 但一个 {} 或 {"toString":null} 就能让它的类型转换抛异常、打断整个列表渲染。
+		if raw, ok := chk["options"]; ok {
+			arr, ok2 := raw.([]any)
+			if !ok2 || len(arr) > 8 {
+				writeErr(w, 400, "meta.options 必须是数组，最多 8 项")
+				return
+			}
+			for _, it := range arr {
+				o, ok3 := it.(map[string]any)
+				if !ok3 {
+					writeErr(w, 400, "meta.options 每项必须是对象")
+					return
+				}
+				id, _ := o["id"].(string)
+				label, _ := o["label"].(string)
+				if id == "" || label == "" ||
+					utf8.RuneCountInString(id) > 64 || utf8.RuneCountInString(label) > 64 {
+					writeErr(w, 400, "meta.options 的 id/label 必须是非空字符串且不超过 64 字")
+					return
+				}
+			}
+		}
+		metaStr = string(req.Meta)
+	}
+	m, err := insertMessageMeta(req.Room, u.ID, kind, body, replyTo, metaStr)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -201,6 +354,30 @@ func handleAgentSend(w http.ResponseWriter, r *http.Request, u *User) {
 	// agent 自己说的话不算未读
 	_, _ = db.Exec(`UPDATE members SET last_read=? WHERE room_id=? AND user_id=?`, m.ID, req.Room, u.ID)
 	writeJSON(w, 200, map[string]any{"id": m.ID, "ts": m.Ts, "room": req.Room})
+}
+
+// POST /api/agent/typing {room} —— 让群里看到「XX 正在输入…」
+//
+// 这是 agent 的「我收到了、正在想」信号：走的就是普通用户的 typing 事件，
+// 前端不用改，会在 3 秒后自动消失，所以 bridge 要按秒级心跳重发。
+// 好处是不占用聊天记录——比发一条「接活了」干净得多。
+func handleAgentTyping(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		Room int64 `json:"room"`
+	}
+	if err := readJSON(r, &req); err != nil || req.Room <= 0 {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	if !isMember(req.Room, u.ID) {
+		writeErr(w, 403, "你不在这个房间里")
+		return
+	}
+	b, _ := json.Marshal(map[string]any{"t": "typing", "room": req.Room, "user": u.ID, "nick": u.Nickname})
+	if ids, err := roomMemberIDs(req.Room); err == nil {
+		hub.pushTo(ids, b)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // POST /api/agent/read {room, id}

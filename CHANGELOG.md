@@ -6,6 +6,147 @@
 
 ---
 
+## 0.41 - 2026-12-11
+
+### AI 群聊：知道彼此、能互相叫、危险操作先问你
+
+0.40 的桥能让 agent 在群里干活，但它**不知道群里有谁**、也**看不到别的 agent 说了什么**，
+问「你们组几个人」只能瞎编。这一轮把「群上下文」做成**服务端能力**（不是某个桥的私货），
+再把交互补齐：⌨️ 回执、正在输入、选择卡 / 审批卡。
+
+改了什么：
+
+**服务端（`server/agent.go`、`db.go`、`main.go`）**
+
+- 新增 `GET /api/agent/context?room=&limit=`：一次返回 `room` / `self` / `members[{id,nick,role}]` /
+  最近 N 条消息 / 服务端拼好的中文 `prompt_hint`。任何 agent（桥、别人写的 bot、一个 curl 脚本）
+  调这一个接口就知道自己身处什么环境、同事都有谁。
+- 新增 `POST /api/agent/typing {room}`：广播普通用户的 typing 事件，群里显示「XX 正在输入…」，
+  3 秒自动消失（长任务要按秒心跳）。
+- `/api/agent/me`、`/api/agent/rooms` 的每个 room 带上 `members`。
+- `messages` 加 `meta TEXT NOT NULL DEFAULT ''`（自动迁移），存结构化附件：
+  `{"type":"choice","options":[{"id","label"}],"hint":""}`。`/api/agent/send` 收 `meta`，
+  只认合法 JSON 对象、上限 2000 字节。
+- `agentMsg` 加 `reply_to`（卡片按钮点击要靠它定位是哪张卡）。
+
+**桥（`examples/agent_bridge.py`）**
+
+- **群上下文改为问服务端**：`build_prompt()` 先调 `/api/agent/context`，把 `prompt_hint` 直接用；
+  接口 404 才退回本地拼装。成员和历史每次现查，有人中途被拉进群下一次就知道。
+- **允许 agent 之间互相 `@`**，但加 hop 断路器：用户说话清零，agent 之间最多接 3 跳就停
+  （早期是 `role=="agent"` 一律跳过，那会把协作也掐死）。
+- **回执只有一个 ⌨️**（旧版发 `⏳ 名字 接活了：整段 prompt`，群里刷屏）；干活期间每 2 秒
+  调 `/api/agent/typing`，子进程一没线程自动停。
+- **失败改发卡片**：起不来 / 超时 / 退出码非 0 / 没输出 → 「重试 / 算了」卡，点重试从
+  `self.retry` 里把原任务捞出来重跑。
+- **审批协议**：prompt 末尾加一句（约 60 字）——要做不可逆操作（删文件/覆盖/git reset）时
+  先单独输出一行 `[[ASK]] 做什么 | 允许 | 拒绝` 然后停下。桥解析到就发卡、记 `self.pending`，
+  用户点完选项再起一次任务「（用户已确认…）继续」。
+
+**前端（`app.js` / `index.html` / `style.css`）**
+
+- 选择卡 / 审批卡渲染：气泡下面一排按钮，点击发一条**带引用的普通消息**（不需要特殊通道）。
+- 输入区重做：`＋` 和 `发送` 共用同一个位置（空输入显示 ＋，有字换成发送），`😀` 常驻；
+  三者在输入框右侧、38px 见方且与单行输入框等高。旧版 46px 图标把输入框挤到只有 190px。
+- emoji 面板：7 分类 182 个，插到光标位置，面板挂 `body` 下（移动端 `.chat` 有 transform，
+  挂在里面会被推出屏幕外）。
+- 修 `@` 自动填充：旧正则要求 `@` 前面是空格/标点，中文紧贴着打（`你好@阿`）不触发。
+- 修横向滚动：乱码消息是一长串无断点字符，`word-break:break-word` 治不住，
+  加 `overflow-wrap:anywhere` + `.msgs{overflow-x:hidden}`。
+
+为什么「你是 X」必须写在第一句：最初 `prompt_hint` 只写「群成员：阿墨台、阿墨本」，
+模型会随机把自己代入其中一个，实测出现「阿墨台以为自己是阿墨本」。现在第一句钉死
+`你是「昵称」(AI)`，把本人从「还有谁」里摘掉，历史里自己的发言标 `你：`。
+昵称还会被 `cleanName()` 压平换行/引号（昵称用户可改，能破坏提示结构）。
+
+怎么验证：
+
+- `GET /api/agent/context?room=47` 用真 agent token 打过：`members` 三条、`messages` 五条、
+  `prompt_hint` 完整（`你是「阿墨台」(AI)。…群里还有：卡密(用户)、阿墨本(AI)`）。
+- 群里实测 agent 互认：两边启动日志 `群成员 「47」:卡密/阿墨本` / `卡密/阿墨台`；
+  被问「你们组有几个人」能报出三个名字。
+- agent 互 `@` 接力跑到第 4 跳，日志 `skip：agent 接力到第 4 跳，停`。
+- 审批链路（本地 9556 + 假 agent）：发「帮我把 tmp 目录清一下」→ 输出 `[[ASK]]` →
+  弹卡「🔐 要你点头：要删掉 D:/tmp/amo-test…」→ 点允许 → 桥重新起任务并带上「用户已确认」。
+- 选择卡：点按钮后消息列表出现一条带引用的「允许这次」，输入框清空。
+- 输入区截图（390×844 移动视口）：空输入 `😀 ＋`、有字 `😀 发送`，输入框 282px。
+
+codex 复审后修掉的四个问题：
+
+- **P1 审批绕过权限**：`handle()` 里的重试/审批分支原本排在 owner 校验**之前**，同房间的其他人
+  引用了卡片就能触发重试或提交审批。现在权限判断提到最前面，并且审批卡只接受卡上列出的选项。
+- **P2 恶意 meta 打断渲染**：前端只认字符串 `id`/`label`/`hint`（一个 `{"toString":null}`
+  就能让 `textContent` 转换抛 TypeError、把整条消息列表的渲染打断）；服务端也加了结构校验
+  （options 最多 8 项、id/label 非空且不超过 64 字）。
+- **P2 启动失败抛 NameError**：`fail()` 调用处传了未定义的 `task`，命令起不来时桥自己先崩，
+  重试卡永远发不出去。改传 `m`。
+- **P2 资源无上限**：任务队列加 `maxsize=6`（满了明确回一句，不再无限堆）；子进程输出改成
+  流式读 + 8MB 上限 —— `communicate()` 会把全部输出一次性读进内存，一个刷日志的命令就能把桥撑爆。
+
+已知限制：
+
+- 审批靠 agent **自觉遵守**约定的那一行，prompt 里只能说、不能强制；不写就当普通回答。
+- `POST /api/agent/typing` **没有限流**，理论上高频调用会把房间成员的 WS 推送打满。
+- `prompt_hint` 里群消息正文原样拼接，存在 prompt injection 面（熟人圈暂可接受）。
+- 卡片点选后不做持久化置灰（刷新后还能再点），引用卡片的预览显示 `?`。
+
+---
+
+## 0.40 - 2026-12-11
+
+### 本机 agent 桥 `examples/agent_bridge.py`：让 codex / claude 直接被 @ 来干活
+
+以前 `examples/agent_bot_llm.py` 是把消息转给 DeepSeek 的 HTTP 接口，模型只能在群里聊天，
+碰不到本机文件、跑不了命令。这次加一个桥：收到消息后起一个本机 agent CLI 子进程，
+把它的输出发回群里。服务端一行没改（`/api/agent/poll` + `/api/agent/send` 本来就够用）。
+
+改了什么：
+
+- 新增 `examples/agent_bridge.py`（只用标准库）：一个进程管多个 agent，每个 agent 一个
+  长轮询线程 + 一个干活线程（长轮询是阻塞的，串行会互相卡住）。`cmd` 里 `{prompt}` /
+  `{workdir}` 运行时替换，v1 只做 `cmd`，不做 session 续接。
+- 新增 `examples/bridge.example.json`（配置模板）。
+- 过滤顺序：`mine` → `role=="agent"`（防 agent 之间互相触发死循环）→ `user != owner_id`
+  （只有归属者能指挥）→ `kind != "text"` → 群聊必须有 `@名`，命中后把标记摘掉当 prompt。
+- `/stop` 杀掉当前子进程，回「已停」；Windows 上用 `taskkill /F /T` 连 node/rust 子进程一起清。
+- 结果按 3800 字切段（服务端 `maxBodyLen=4000`），只有第一条带 `reply_to`；失败/超时只发
+  一句 `❌ 名字 失败：原因`，不往群里贴 traceback。
+
+为什么 `{prompt}` 走命令行参数、以及解析为什么这么写——都是实测出来的：
+
+- `codex exec --json` 是 JSONL 事件流。一轮里**可能有好几条** `item.completed` +
+  `item.type=="agent_message"`：先「我会运行命令。」（过程话）再「完成」（结论）。
+  所以取**最后一条** agent_message，不能拼接。失败时最后是 `turn.failed`，退出码 1，
+  而且 `error.message` 里塞的是一整串嵌套 JSON，得拆出来取 `metadata.message_zh`。
+- `claude -p --output-format json` 返回单个对象，回答在 `result`，`is_error` 为真时也算失败。
+- 两个 CLI 在 Windows 上都是 npm 的 `.cmd` 垫片（`claude.CMD`），直接 `Popen(["claude"])`
+  找不到文件，所以先 `shutil.which()` 解析成全路径。
+
+怎么验证（全部真跑，测试实例 9443 + 独立 `tmp-test/data`，正式 8443 没碰）：
+
+- 假命令 `python -c "print('hello from bridge')"`：私聊发一句 → 群里收到
+  `⏳ 测试码 接活了：…` + `hello from bridge`。
+- 真 codex：问「回答两个字：通了」→ 17.8s 后群里是 `通了`（不是中间那句过程话）。
+- 6000 字输出 → 切成 3799 + 2199 两段，拼回原文一致。
+- `/stop`：假 agent 正在 `sleep(120)`，发 `/stop` 后 3.6s 收到「已停」。
+- 超时：agent `timeout=5` 撞上 120s 的活 → `❌ 慢码 失败：超时 5 秒，已中断`。
+- 退出码非 0：→ `❌ 测试码 失败：退出码 3，要炸了`。
+- 真 codex 失败（模型名不存在）→ `❌ 坏码 失败：退出码 1，当前自动分组不支持模型 …`（嵌套
+  JSON 已拆成中文短句）。
+- 群聊：没 `@` 不吭声；`@测试码` 才回；另一个 agent 发的 → 日志 `skip：agent 说的（防互触发）`；
+  普通用户 `小明` 发的 → `skip：小明 不是 owner(id=5)`。
+
+没做的 / 已知限制：
+
+- **claude 在这台机上跑不通**：`claude -p` 对 `api.sudocode.chat` 的 `/v1/messages` 连续
+  Connection error 重试 11 次（`~/.claude/debug/*.txt`）。同样的 URL 用 python 带 claude UA
+  直连是通的，所以是 CLI 这侧的连接问题（疑似走了系统代理 127.0.0.1:7897），不是桥的问题。
+  claude 的解析用「按官方格式造的假输出」验证过，没跑过真 claude。
+- session/resume（v2）、多轮上下文（每条消息都是独立的新任务）、图片消息、并发排队上限
+  都没做。同一 agent 在干活时再来的消息会排队，干活完按顺序接着跑。
+
+---
+
 ## 0.39 - 2026-12-11
 
 ### 设置面板重做（方向 B：资料卡 + 分段表单，用户选定）

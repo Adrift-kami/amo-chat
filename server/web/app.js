@@ -751,9 +751,63 @@ function msgNode(m, prev, animate) {
     if (m.edited_at) b.appendChild(el('span', 'edited', '（已编辑）'));
   }
   w.appendChild(b);
+
+  // 结构化消息：气泡下面一排按钮（选择卡 / 审批卡共用）
+  if (!m.revoked) {
+    const mj = parseMeta(m.meta);
+    if (mj && mj.type === 'choice' && Array.isArray(mj.options) && mj.options.length) {
+      w.appendChild(makeChoiceBar(m, mj));
+    }
+  }
+
   wrap.appendChild(w);
   bindMsgActions(wrap, b, m);
   return wrap;
+}
+
+/* ---------------- 选择卡 / 审批卡 ----------------
+   服务端在 messages.meta 里存 JSON：
+     {"type":"choice","options":[{"id":"go","label":"继续"}],"hint":"..."}
+   点了按钮就走普通发消息，带 reply_to 指回这张卡 —— 所以对方（人或 agent）
+   收到的是一条正常文本，不需要任何特殊通道。 */
+
+function parseMeta(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    const o = JSON.parse(raw);
+    return (o && typeof o === 'object' && !Array.isArray(o)) ? o : null;
+  } catch (e) { return null; }
+}
+
+function makeChoiceBar(m, mj) {
+  const bar = el('div', 'choice-bar');
+  const picked = typeof mj.picked === 'string' ? mj.picked : '';
+  mj.options.forEach((op) => {
+    if (!op || typeof op !== 'object') return;
+    // 只认字符串：meta 是服务端存的结构化数据，但 label 里塞个 {"toString":null}
+    // 就能让 textContent 转换抛 TypeError、把整条消息列表的渲染打断（codex 审出来的 P2）。
+    const id = (typeof op.id === 'string') ? op.id : '';
+    if (!id) return;
+    const label = (typeof op.label === 'string' && op.label) ? op.label : id;
+    const btn = el('button', 'choice-btn' + (picked === id ? ' on' : ''), label);
+    btn.type = 'button';
+    btn.disabled = !!picked;          // 已经选过就把整排冻住
+    btn.onclick = () => pickChoice(m, op);
+    bar.appendChild(btn);
+  });
+  if (typeof mj.hint === 'string' && mj.hint) {
+    bar.appendChild(el('div', 'choice-hint', mj.hint));
+  }
+  return bar;
+}
+
+function pickChoice(m, op) {
+  if (S.cur !== m.room) { toast('先切回那个会话再选'); return; }
+  if (!S.ws || S.ws.readyState !== 1) { toast('还没连上服务器'); return; }
+  input.value = op.label || op.id;
+  autosize();
+  setReply(m);                        // 带上引用，对方能看出这是对哪张卡的回复
+  doSend();
 }
 
 /* 右键 / 长按打开消息操作菜单 */
@@ -807,13 +861,126 @@ function appendMsgDom(m) {
 
 const input = $('#input');
 
+/* ---------------- 表情面板 ---------------- */
+
+// 用空格分隔，保留爱心、手势等包含多个 Unicode 码位的完整表情。
+const EMOJI_GROUPS = [
+  ['常用', '😀 😂 🤣 😊 🥰 😍 😘 😎 🤔 😭 😅 🙏 👍 👏 🎉 🔥 💯 ✨ ❤️ 💪 🤗 😋 😴 🤝 👀 ✅'],
+  ['笑脸', '😃 😄 😁 😆 😉 🙂 🙃 😇 🤩 🥳 😏 😌 😔 😢 😤 😡 🤯 😱 😳 🥺 🤭 🤫 🫠 🫡 🤓 🥲'],
+  ['手势', '👋 🤚 🖐️ ✋ 🖖 🫱 🫲 🫳 🫴 👌 🤌 🤏 ✌️ 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ 👎 ✊ 👊'],
+  ['爱心', '🩷 🧡 💛 💚 💙 🩵 💜 🤎 🖤 🩶 🤍 💔 ❤️‍🔥 ❤️‍🩹 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 💌 💋 🫶'],
+  ['动物', '🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🐔 🐧 🐦 🐤 🦆 🦉 🦋 🐢 🐬 🐳 🦄'],
+  ['食物', '🍎 🍊 🍋 🍌 🍉 🍇 🍓 🫐 🍒 🍑 🥭 🍍 🥝 🍅 🥑 🌽 🍞 🥐 🍔 🍟 🍕 🍜 🍣 🍰 🍦 ☕'],
+  ['符号', '⭐ 🌟 💫 ⚡ ☀️ 🌙 🌈 ☁️ ❄️ ☔ 🎵 🎶 💬 💤 ❗ ❓ ⁉️ ⭕ ❌ ⚠️ 🚫 ♻️ ➕ ➖ ➡️ 🏆'],
+].map(([name, emojis]) => ({ name, emojis: emojis.split(' ') }));
+
+const emojiPanel = $('#emojiPanel');
+const btnEmoji = $('#btnEmoji');
+const composer = input.closest('.composer');
+const emojiTabs = el('div', 'emoji-tabs');
+emojiTabs.setAttribute('role', 'tablist');
+emojiTabs.setAttribute('aria-label', '表情分类');
+const emojiGrid = el('div', 'emoji-grid');
+emojiGrid.id = 'emojiGrid';
+emojiGrid.setAttribute('role', 'tabpanel');
+emojiPanel.append(emojiTabs, emojiGrid);
+
+function selectEmojiGroup(index) {
+  for (const [i, tab] of Array.from(emojiTabs.children).entries()) {
+    tab.classList.toggle('active', i === index);
+    tab.setAttribute('aria-selected', String(i === index));
+  }
+  emojiGrid.setAttribute('aria-labelledby', 'emojiTab' + index);
+  emojiGrid.replaceChildren();
+  for (const emoji of EMOJI_GROUPS[index].emojis) {
+    const button = el('button', 'emoji-item', emoji);
+    button.type = 'button';
+    button.setAttribute('aria-label', '插入 ' + emoji);
+    button.onclick = () => {
+      const start = input.selectionStart;
+      const end = input.selectionEnd;
+      input.setRangeText(emoji, start, end, 'end');
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(start + emoji.length, start + emoji.length);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    emojiGrid.appendChild(button);
+  }
+  emojiGrid.scrollTop = 0;
+}
+
+EMOJI_GROUPS.forEach((group, index) => {
+  const tab = el('button', 'emoji-tab', group.name);
+  tab.type = 'button';
+  tab.id = 'emojiTab' + index;
+  tab.setAttribute('role', 'tab');
+  tab.setAttribute('aria-controls', 'emojiGrid');
+  tab.onclick = () => selectEmojiGroup(index);
+  emojiTabs.appendChild(tab);
+});
+selectEmojiGroup(0);
+
+function positionEmojiPanel() {
+  if (emojiPanel.classList.contains('hidden')) return;
+  const rect = composer.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const left = viewport ? viewport.offsetLeft : 0;
+  const top = viewport ? viewport.offsetTop : 0;
+  const width = viewport ? viewport.width : window.innerWidth;
+  emojiPanel.style.width = Math.min(360, width - 16, rect.width - 16) + 'px';
+  emojiPanel.style.maxHeight = Math.max(0, rect.top - top - 16) + 'px';
+  emojiPanel.style.left = Math.max(left + 8,
+    Math.min(btnEmoji.getBoundingClientRect().left, left + width - emojiPanel.offsetWidth - 8)) + 'px';
+  emojiPanel.style.top = Math.max(top + 8, rect.top - emojiPanel.offsetHeight - 8) + 'px';
+}
+
+function closeEmojiPanel() {
+  emojiPanel.classList.add('hidden');
+  btnEmoji.setAttribute('aria-expanded', 'false');
+}
+
+// 鼠标点按钮时保留 textarea 的选区；触摸滚动仍走浏览器的默认行为。
+btnEmoji.addEventListener('mousedown', (e) => e.preventDefault());
+emojiPanel.addEventListener('mousedown', (e) => {
+  if (e.target.closest('button')) e.preventDefault();
+});
+btnEmoji.onclick = () => {
+  if (!emojiPanel.classList.contains('hidden')) { closeEmojiPanel(); return; }
+  closeAddMenu();
+  hideMention();
+  emojiPanel.classList.remove('hidden');
+  btnEmoji.setAttribute('aria-expanded', 'true');
+  positionEmojiPanel();
+};
+// 只由明确的面板外点击关闭，不监听 blur，避免焦点切换引起循环。
+document.addEventListener('click', (e) => {
+  if (!emojiPanel.contains(e.target) && !btnEmoji.contains(e.target)) closeEmojiPanel();
+}, true);
+window.addEventListener('resize', positionEmojiPanel);
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', positionEmojiPanel);
+  window.visualViewport.addEventListener('scroll', positionEmojiPanel);
+}
+new ResizeObserver(positionEmojiPanel).observe(composer);
+
 function autosize() {
   input.style.height = 'auto';
   input.style.height = Math.min(132, input.scrollHeight) + 'px';
 }
+
+/* 空输入时右边只露「＋」和表情，有字了就换成「发送」——跟微信一个思路，
+   好处是三个 36px 的按钮不用同时挤在右边。 */
+function syncComposer() {
+  const has = !!input.value.trim();
+  const send = $('#btnSend');
+  const add = $('#btnAdd');
+  if (!send || !add) return;
+  send.classList.toggle('hidden', !has);
+  add.classList.toggle('hidden', has);
+}
 input.addEventListener('input', () => {
   autosize();
-  $('#btnSend').disabled = !input.value.trim();
+  syncComposer();
   if (S.cur) wsSend({ t: 'typing', room: S.cur });
   checkMention();
 });
@@ -883,7 +1050,7 @@ function doSend() {
   autosize();
   hideMention();
   clearCompose();
-  $('#btnSend').disabled = true;
+  syncComposer();
 }
 
 /* ---------------- 发图片 / 发文件 ---------------- */
@@ -1770,7 +1937,9 @@ function checkMention() {
   const room = S.rooms.find((x) => x.id === S.cur);
   if (!room || room.kind !== 'group') { hideMention(); return; }
   const pos = input.selectionStart;
-  const m = input.value.slice(0, pos).match(/(^|[\s，。、；：！？,.;:!?~()（）\[\]【】])@([^\s@]{0,12})$/);
+  // 只要 @ 前面不是字母/数字/@ 就算触发：中文紧贴着打（「你好@阿」）也得弹出来。
+  // 旧写法要求前面是空白或标点，中文场景下等于只有开头能用。
+  const m = input.value.slice(0, pos).match(/(^|[^\w@])@([^\s@]{0,12})$/);
   if (!m) { hideMention(); return; }
   const q = m[2].toLowerCase();
   const list = roomMembers(S.cur).filter((u) => u.id !== S.me.id && (!q || u.nickname.toLowerCase().includes(q)));
@@ -2253,6 +2422,7 @@ function softKeyboardOpen() {
 }
 
 window.amoBack = function () {
+  if (!emojiPanel.classList.contains('hidden')) { closeEmojiPanel(); return 'handled'; }
   // 最高优先级：键盘开着就先收键盘（不然按返回会把会话关掉，人还在打字）
   if (softKeyboardOpen()) {
     if (document.activeElement && document.activeElement.blur) document.activeElement.blur();

@@ -1,0 +1,805 @@
+#!/usr/bin/env python3
+"""
+墨聊 · 本机 agent 桥。
+
+把「调模型 API」换成「起本机 agent CLI 子进程」：codex / claude 这类命令行 agent
+直接以 agent 账号的身份在群里干活，你在墨聊里 @ 它一下就行。
+
+    python examples/agent_bridge.py --config examples/bridge.example.json
+
+一个进程管多个 agent：每个 agent 一个长轮询线程 + 一个干活线程。配置见
+`examples/bridge.example.json`，`cmd` 里 `{prompt}` / `{workdir}` 是占位符。
+
+过滤顺序（任何一条命中就跳过）：
+    mine == true            → 自己发的
+    role == "agent"         → 别的 AI 发的（防 agent 之间互相触发死循环）
+    user != owner_id        → 只有归属者能指挥
+    kind != "text"          → 图片等不管
+    群聊且 body 里没有 @名  → 没叫它就不吭声
+
+命令：
+    /stop                   → 杀掉这个 agent 当前在跑的子进程（群里写 "@codex /stop"）
+
+只用标准库。
+"""
+
+import argparse
+import collections
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+# pythonw.exe 下 sys.stdout / sys.stderr 是 None，print 会直接崩（常驻跑用 pythonw 不留黑窗口，
+# 所以这里兜一下；日志本来就有自己的文件句柄，不受影响）。
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+# 审批协议：agent 要做不可逆操作时，单独输出一行 `[[ASK]] 做什么 | 允许 | 拒绝`。
+# 约定极短，只为省 token —— 这段话会拼进每次任务的 prompt 末尾。
+ASK_RE = re.compile(r"\[\[ASK\]\]\s*(.+)")
+APPROVAL_HINT = ("（要做不可逆操作——删文件/覆盖/git reset——先单独输出一行："
+                 "[[ASK]] 要做什么 | 允许 | 拒绝，然后停下等我确认；其余情况别写这行。）")
+
+SPLIT = 3800       # 服务端 maxBodyLen = 4000 字符（rune），切分留点余量
+POLL_TIMEOUT = 25  # 长轮询挂多久（服务端上限 55）
+
+
+def nowstr():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------------------------------------------------------------- 日志
+
+
+class Log:
+    """时间 + 标签 + 内容，写文件同时打 stdout。多线程下加锁。"""
+
+    def __init__(self, path):
+        self.lock = threading.Lock()
+        self.f = None
+        if path:
+            d = os.path.dirname(os.path.abspath(path))
+            if d and not os.path.isdir(d):
+                os.makedirs(d, exist_ok=True)
+            self.f = open(path, "a", encoding="utf-8")
+
+    def __call__(self, tag, msg):
+        line = "[%s] %s %s" % (nowstr(), tag, msg)
+        with self.lock:
+            print(line, flush=True)
+            if self.f:
+                try:
+                    self.f.write(line + "\n")
+                    self.f.flush()
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------- 墨聊接口
+
+
+def amo(base, token, path, body=None, timeout=70):
+    headers = {"Authorization": "Bearer " + token}
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(base + path, data=data, headers=headers,
+                                 method="POST" if data else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return json.loads(raw or b"{}")
+        except Exception:
+            return {"error": "HTTP %d %s" % (e.code, raw[:120].decode("utf-8", "replace"))}
+    except Exception as e:
+        return {"error": "%s: %s" % (type(e).__name__, e)}
+
+
+# ---------------------------------------------------------------- 文本工具
+
+
+def clip(s, n):
+    """取前 n 个字（按 unicode 字符算，不切坏 emoji）。"""
+    s = " ".join((s or "").split())
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def tidy_reason(s, n=60):
+    """把 CLI 塞在 message 里的嵌套 JSON 拆开——codex 挂的时候 message 是一整串 JSON，
+    直接贴到群里没法看。优先取中文那句。"""
+    s = (s or "").strip()
+    if s.startswith("{"):
+        try:
+            d = json.loads(s)
+            e = d.get("error") if isinstance(d.get("error"), dict) else d
+            md = e.get("metadata") if isinstance(e.get("metadata"), dict) else {}
+            s = md.get("message_zh") or e.get("message") or s
+        except Exception:
+            pass
+    return clip(s, n)
+
+
+def split_body(text, limit=SPLIT):
+    """按字符切段，尽量在换行处断开，避免把句子拦腰砍断。"""
+    text = text.replace("\r\n", "\n").strip()
+    if not text:
+        return []
+    if len(text) <= limit:
+        return [text]
+    out, buf = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:            # 单行超长：硬切
+            if buf:
+                out.append(buf)
+                buf = ""
+            out.append(line[:limit])
+            line = line[limit:]
+        if not buf:
+            buf = line
+        elif len(buf) + 1 + len(line) <= limit:
+            buf += "\n" + line
+        else:
+            out.append(buf)
+            buf = line
+        while len(buf) >= limit:            # buf 自己就能成段
+            out.append(buf[:limit])
+            buf = buf[limit:]
+    if buf:
+        out.append(buf)
+    return [p for p in out if p.strip()]
+
+
+def kill_tree(proc):
+    """连子进程一起杀。Windows 上 Popen.kill 只死 cmd.exe，node/rust 子进程会留下。"""
+    if proc is None or proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            return
+        except Exception:
+            pass
+    elif hasattr(os, "killpg"):
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 输出解析
+#
+# 两台 CLI 的输出格式都是实测出来的，不是查文档猜的（本机 codex 1.x / claude 2.x）：
+#
+# codex exec --json   JSONL 事件流，一行一个事件：
+#   {"type":"thread.started",...}
+#   {"type":"item.completed","item":{"type":"error","message":"配置警告"}}
+#   {"type":"item.completed","item":{"type":"agent_message","text":"我会运行命令。"}}
+#   {"type":"item.completed","item":{"type":"command_execution",...}}
+#   {"type":"item.completed","item":{"type":"agent_message","text":"完成"}}
+#   {"type":"turn.completed","usage":{...}}
+# → 一轮里可能有好几条 agent_message（中间的过程话 + 最后结论），取最后一条。
+
+
+def parse_codex(raw):
+    """返回 (回答, 错误信息列表)。"""
+    answer, errs = None, []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue                      # "Reading additional input from stdin..." 之类的杂行
+        try:
+            ev = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        t = ev.get("type")
+        if t == "item.completed":
+            it = ev.get("item") or {}
+            if it.get("type") == "agent_message":
+                txt = (it.get("text") or "").strip()
+                if txt:
+                    answer = txt
+        elif t in ("turn.failed", "error"):
+            m = ev.get("message") or (ev.get("error") or {}).get("message")
+            if m:
+                errs.append(str(m))
+    return answer, errs
+
+
+def parse_claude(raw):
+    """claude -p --output-format json 返回一个 JSON 对象，回答在 result 字段。"""
+    s = raw.strip()
+    if not s:
+        return None, []
+    cands = [s]
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            cands.append(line)
+    for c in cands:
+        try:
+            d = json.loads(c)
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if d.get("is_error"):
+            return None, [str(d.get("result") or d.get("subtype") or "is_error")]
+        r = d.get("result")
+        if isinstance(r, str) and r.strip():
+            return r.strip(), []
+        msg = d.get("message")
+        if isinstance(msg, dict):        # 兜底：{"type":"assistant","message":{"content":[{"type":"text","text":...}]}}
+            parts = [b.get("text") for b in (msg.get("content") or []) if isinstance(b, dict)]
+            txt = "\n".join([p for p in parts if isinstance(p, str)]).strip()
+            if txt:
+                return txt, []
+    return None, []
+
+
+def parse_auto(raw):
+    """先按 claude（单个 JSON 对象）试，再按 codex（JSONL 事件流）试，都不行就原样返回。"""
+    ans, errs = parse_claude(raw)
+    if ans:
+        return ans, errs
+    ans2, errs2 = parse_codex(raw)
+    if ans2:
+        return ans2, errs2
+    # 不是 JSON：当成纯文本 CLI（比如自己写的 shell / python 脚本），去掉行首多余空行
+    txt = raw.strip()
+    return (txt or None), errs + errs2
+
+
+PARSERS = {"codex": parse_codex, "claude": parse_claude, "auto": parse_auto,
+           "raw": lambda raw: (raw.strip() or None, [])}
+
+
+# ---------------------------------------------------------------- 一个 agent
+
+
+class Agent:
+    def __init__(self, cfg, base, owner_id, log):
+        self.name = str(cfg.get("name") or "agent").strip()
+        self.token = str(cfg.get("token") or "").strip()
+        self.workdir = cfg.get("workdir") or os.getcwd()
+        self.timeout = float(cfg.get("timeout") or 600)
+        # ack：false / null 不发；字符串当自定义回执；默认只发一个 ⌨️
+        # （以前发「⏳ 接活了：整段 prompt」太吵，群里一眼全是这行）
+        a = cfg.get("ack", True)
+        self.ack = a
+        self.cmd = list(cfg.get("cmd") or [])
+        self.parser = PARSERS.get(str(cfg.get("parse") or "auto").lower(), parse_auto)
+        self.base = base
+        self.owner_id = owner_id
+        self.log = log
+
+        self.tags = ["@" + self.name]
+        self.nick = self.name
+
+        self.q = queue.Queue(maxsize=6)   # 有界：连发太多时宁可拒，也别无限堆
+        self.proc = None
+        self.proc_lock = threading.Lock()
+        self.seen = collections.deque(maxlen=2000)   # 按顺序丢老的，避免 reconnect 后重复处理
+        self.seen_set = set()
+        self.seen_lock = threading.Lock()
+        self.hist = {}      # room -> deque[(nick, body)]：群里刚才聊了什么
+        self.hops = {}      # room -> 连续 agent 互发的次数（断路器）
+        self.members = {}   # room -> [昵称]：这个群里有谁
+        self.retry = {}     # 卡片消息 id -> 失败的原任务（点「重试」时取回来）
+        self.pending = {}   # 卡片消息 id -> 等审批的任务（[[ASK]] 触发）
+
+    # ---------- 发消息
+
+    def send(self, room, body, reply_to=0):
+        r = amo(self.base, self.token, "/api/agent/send",
+                {"room": room, "body": body, "reply_to": reply_to or 0})
+        if r.get("error"):
+            self.log("[%s]" % self.name, "发送失败：%s" % r["error"])
+            return 0
+        return r.get("id") or 0
+
+    def send_long(self, room, text, reply_to=0):
+        """按 3800 字切段，分多条发，只有第一条带 reply_to。"""
+        parts = split_body(text) or ["（没有内容）"]
+        first = 0
+        for i, p in enumerate(parts):
+            mid = self.send(room, p, reply_to if i == 0 else 0)
+            if i == 0:
+                first = mid
+            if len(parts) > 1:
+                self.log("[%s]" % self.name, "分段 %d/%d (%d 字)" % (i + 1, len(parts), len(p)))
+        return first
+
+    def send_choice(self, room, body, options, hint="", reply_to=0):
+        """发一张选择卡（前端渲染成气泡下面一排按钮）。options=[{id,label}]"""
+        meta = {"type": "choice", "options": options}
+        if hint:
+            meta["hint"] = hint
+        r = amo(self.base, self.token, "/api/agent/send",
+                {"room": room, "body": body, "reply_to": reply_to or 0, "meta": meta})
+        if r.get("error"):
+            self.log("[%s]" % self.name, "发卡片失败：%s" % r["error"])
+            return 0
+        return r.get("id") or 0
+
+    # ---------- 子进程
+
+    def build_argv(self, prompt):
+        argv = [str(a).replace("{prompt}", prompt).replace("{workdir}", self.workdir)
+                for a in self.cmd]
+        exe = argv[0]
+        if os.path.basename(exe) == exe:      # 没写全路径：自己找一下（Windows 上 claude 是 .CMD）
+            w = shutil.which(exe)
+            if w:
+                exe = w
+        return [exe] + argv[1:]
+
+    def spawn(self, full):
+        kw = dict(cwd=self.workdir or None, stdin=subprocess.DEVNULL,
+                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if os.name != "nt":
+            kw["start_new_session"] = True
+        try:
+            return subprocess.Popen(full, **kw)
+        except OSError:
+            # Windows 上 .cmd/.bat 偶尔起不来，退回 cmd.exe /c
+            if os.name == "nt" and full[0].lower().endswith((".cmd", ".bat")):
+                return subprocess.Popen(["cmd.exe", "/c"] + full, **kw)
+            raise
+
+    def send_typing(self, room):
+        """让群里看到「XX 正在输入…」。服务端 3 秒后自动消失，所以要按秒心跳。"""
+        amo(self.base, self.token, "/api/agent/typing", {"room": room}, timeout=10)
+
+    def typing_loop(self, room, stop_ev):
+        # 子进程没了就自动收工，不用在每个失败分支里手动 set
+        while not stop_ev.is_set():
+            with self.proc_lock:
+                running = self.proc is not None
+            if not running:
+                return
+            self.send_typing(room)
+            stop_ev.wait(2.0)
+
+    def stop(self, room):
+        with self.proc_lock:
+            proc = self.proc
+        if proc is None or proc.poll() is not None:
+            self.log("[%s]" % self.name, "收到 /stop，但没有在跑的活")
+            self.send(room, "现在没有在跑的任务")
+            return
+        self.log("[%s]" % self.name, "收到 /stop，杀 pid=%s" % proc.pid)
+        kill_tree(proc)
+        self.send(room, "已停")
+
+    # ---------- 干活
+
+    def enqueue(self, task, room):
+        """有界入队：队伍满了就明说，别让消息悄无声息地堆在那里等两小时。"""
+        try:
+            self.q.put_nowait(task)
+        except queue.Full:
+            self.log("[%s]" % self.name, "队列已满（%d），丢弃一条" % self.q.maxsize)
+            self.send(room, "⚠️ %s 手上的活排满了，这条没接。等它忙完再叫一次。"
+                      % self.name)
+
+    def collect(self, proc, limit=8 * 1024 * 1024):
+        """边读边计数：子进程输出超过 8MB 就掐断。
+        communicate() 会把全部输出一次性读进内存，一个刷日志的命令就能把桥撑死。"""
+        buf = []
+        total = 0
+        try:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    buf.append("\n…（输出超过 8MB，已截断）".encode("utf-8"))
+                    kill_tree(proc)
+                    break
+                buf.append(chunk)
+        except Exception as e:
+            buf.append(("\n…（读输出出错：%s）" % e).encode("utf-8"))
+        return b"".join(buf)
+
+    def fail(self, room, task, reason, reply_to=0):
+        """失败时不只报错，给一张「重试 / 算了」的卡——卡片回复走正常消息通道，
+        所以用户点完 bridge 会收到一条带 reply_to 的文本，靠 self.retry 找回来。"""
+        self.log("[%s]" % self.name, "失败：%s" % reason)
+        body = "❌ %s 失败：%s" % (self.name, reason)
+        cid = self.send_choice(room, body,
+                               [{"id": "retry", "label": "重试"},
+                                {"id": "drop", "label": "算了"}],
+                               hint="点「重试」会用同样的话再跑一次", reply_to=reply_to)
+        if cid:
+            self.retry[cid] = task
+            # 只留最近 20 张，别无限涨
+            while len(self.retry) > 20:
+                self.retry.pop(next(iter(self.retry)))
+
+    def run_task(self, m):
+        room = m["room"]
+        prompt = m["_prompt"]
+        where = describe(m)
+        self.log("[%s]" % self.name, "→ %s 开跑：%s" % (where, clip(prompt, 60)))
+        if self.ack not in (False, None, ""):
+            txt = self.ack if isinstance(self.ack, str) else "⌨️"
+            self.send(room, txt)
+
+        full = self.build_argv(prompt)
+        t0 = time.time()
+        try:
+            proc = self.spawn(full)
+        except Exception as e:
+            self.log("[%s]" % self.name, "起不来：%s: %s" % (type(e).__name__, e))
+            self.fail(room, m, "命令起不来（%s）" % type(e).__name__, m.get("id") or 0)
+            return
+        with self.proc_lock:
+            self.proc = proc
+        # 子进程起来了才开始「正在输入…」；proc 置空时线程自己退出
+        stop_typing = threading.Event()
+        threading.Thread(target=self.typing_loop, args=(room, stop_typing),
+                         daemon=True, name="typing-" + self.name).start()
+        # 流式读 + 8MB 上限：communicate() 会把全部输出读进内存，
+        # 一个刷日志的命令就能把桥撑爆。
+        timed_out = False
+        result = {}
+
+        def _read():
+            result["out"] = self.collect(proc)
+
+        th = threading.Thread(target=_read, daemon=True, name="read-" + self.name)
+        th.start()
+        try:
+            proc.wait(timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            kill_tree(proc)
+            try:
+                proc.wait(timeout=10)
+            except Exception:
+                pass
+        th.join(10)
+        with self.proc_lock:
+            self.proc = None
+        out = result.get("out") or b""
+        cost = time.time() - t0
+        raw = (out or b"").decode("utf-8", "replace")
+
+        if timed_out:
+            self.fail(room, m, "超时 %d 秒，已中断" % self.timeout, m.get("id") or 0)
+            return
+
+        answer, errs = self.parser(raw)
+        # 非 0 退出码一律报失败：这种 CLI 失败时也可能吐出半截文字，不能当答案发
+        if proc.returncode != 0:
+            tail_lines = (answer or raw.strip()).splitlines()
+            tail = tail_lines[-1] if tail_lines else ""
+            reason = tidy_reason(errs[-1] if errs else tail) or "无输出"
+            self.fail(room, m, "退出码 %s，%s" % (proc.returncode, reason), m.get("id") or 0)
+            return
+        if not answer:
+            reason = tidy_reason(errs[-1] if errs else (raw.strip() or "无输出"))
+            self.fail(room, m, "没拿到回答（%s）" % reason, m.get("id") or 0)
+            return
+
+        # 审批协议：输出里有 [[ASK]] 就不直接执行，先让人点头
+        ask = ASK_RE.search(answer)
+        if ask:
+            parts = [x.strip() for x in ask.group(1).split("|") if x.strip()]
+            desc = parts[0] if parts else "需要你确认"
+            opts = parts[1:5] or ["允许", "拒绝"]
+            before = answer[:ask.start()].strip()
+            if before:
+                self.send_long(room, before, m.get("id") or 0)
+            cid = self.send_choice(room, "🔐 要你点头：" + clip(desc, 120),
+                                   [{"id": o, "label": o} for o in opts],
+                                   hint="批准后我接着做", reply_to=m.get("id") or 0)
+            if cid:
+                self.pending[cid] = {"room": room, "room_name": m.get("room_name") or "",
+                                     "desc": desc, "task": m, "opts": list(opts)}
+                while len(self.pending) > 20:
+                    self.pending.pop(next(iter(self.pending)))
+            self.log("[%s]" % self.name, "→ 发起审批：%s（%d 选项）" % (clip(desc, 40), len(opts)))
+            return
+
+        self.send_long(room, answer, m.get("id") or 0)
+        self.log("[%s]" % self.name, "← %s 用时 %.1fs，%d 字" % (where, cost, len(answer)))
+
+    def worker(self):
+        while True:
+            task = self.q.get()
+            if task is None:
+                return
+            try:
+                self.run_task(task)
+            except Exception as e:
+                self.log("[%s]" % self.name, "内部错误 %s: %s" % (type(e).__name__, e))
+
+    # ---------- 过滤 + 分发
+
+    def handle(self, msgs):
+        for m in msgs:
+            mid = m.get("id")
+            with self.seen_lock:
+                if mid in self.seen_set:
+                    continue
+                if len(self.seen) == self.seen.maxlen:      # deque 满了，老的会被挤掉
+                    self.seen_set.discard(self.seen[0])
+                self.seen.append(mid)
+                self.seen_set.add(mid)
+
+            if m.get("mine"):
+                continue
+            if m.get("kind") != "text":
+                continue
+            raw_body = (m.get("body") or "").strip()
+            if not raw_body:
+                continue
+
+            room = m["room"]
+            nick = m.get("nick") or "?"
+            role = m.get("role") or "user"
+
+            # 权限先行：普通用户只有 owner 能指挥。这一段必须排在卡片分支之前 ——
+            # 否则同房间的其他人引用一下卡片就能触发重试/审批（codex 审出来的 P1）。
+            if role != "agent" and m.get("user") != self.owner_id:
+                self.log("[%s]" % self.name, "skip %s：%s 不是 owner(id=%s)"
+                         % (describe(m), nick, m.get("user")))
+                continue
+
+            # 卡片回复（要排在长度过滤之前：「重试」只有两个字）
+            rt = m.get("reply_to") or 0
+            if rt and rt in self.retry:
+                if raw_body in ("重试", "retry"):
+                    original = self.retry.pop(rt)
+                    self.log("[%s]" % self.name, "卡片：重试 %s" % describe(m))
+                    self.enqueue(original, m["room"])
+                elif raw_body in ("算了", "drop"):
+                    self.retry.pop(rt, None)
+                    self.log("[%s]" % self.name, "卡片：算了 %s" % describe(m))
+                continue
+
+            if rt and rt in self.pending:
+                p = self.pending[rt]
+                opts = p.get("opts") or []
+                if raw_body not in opts:
+                    self.log("[%s]" % self.name, "审批：%s 不在选项里，忽略" % clip(raw_body, 20))
+                    continue
+                self.pending.pop(rt, None)
+                nt = {"id": 0, "room": p["room"], "room_name": p.get("room_name") or "",
+                      "room_kind": "group", "nick": "系统",
+                      "_prompt": "（用户已确认「%s」→ %s）继续。" % (clip(p["desc"], 60), raw_body)}
+                self.log("[%s]" % self.name, "审批：%s → %s"
+                         % (clip(p["desc"], 30), raw_body))
+                self.enqueue(nt, p["room"])
+                continue
+
+            if len(raw_body) <= 2:
+                continue      # 「⌨️」这种回执不进上下文，避免污染
+
+            # 谁说的都进本房间历史——含别的 agent。不带这段，AI 根本不知道
+            # 群里还有谁、刚才聊过什么，表现就是「不知道彼此存在」。
+            h = self.hist.setdefault(room, collections.deque(maxlen=12))
+            h.append((nick, clip(raw_body, 120)))
+
+            # hop 断路器：用户一说话就清零；agent 之间互相叫，最多接 3 跳
+            if role == "agent":
+                self.hops[room] = self.hops.get(room, 0) + 1
+                if self.hops[room] > 3:
+                    self.log("[%s]" % self.name,
+                             "skip %s：agent 接力到第 %d 跳，停" % (describe(m), self.hops[room]))
+                    continue
+            else:
+                self.hops[room] = 0
+
+            is_group = m.get("room_kind") == "group"
+            body = raw_body
+            if is_group:
+                hit = None
+                for tag in self.tags:
+                    if tag in body:
+                        hit = tag
+                        break
+                if not hit:
+                    continue          # 没被 @ 就不吭声
+                body = body.replace(hit, "").strip(" ，,：:、\n")
+            if body == "/stop":
+                self.stop(room)
+                continue
+            if not body:
+                continue
+            task = dict(m)
+            task["_prompt"] = self.build_prompt(m, body)
+            self.log("[%s]" % self.name, "收 %s %s: %s"
+                     % (describe(m), nick, clip(body, 80)))
+            self.enqueue(task, room)
+
+    def build_prompt(self, m, body):
+        """群上下文优先问服务端 /api/agent/context —— 成员和历史由服务端给，
+        这样任何 agent（我的 bridge、别人写的 bot、一个 curl 脚本）拿到的都是
+        同一套上下文，而不是每个 bridge 自己拼一份。本地拼装只作为旧版兜底。"""
+        room = m["room"]
+        ctx = amo(self.base, self.token, "/api/agent/context?room=%s&limit=12" % room, timeout=15)
+        hint = (ctx.get("prompt_hint") or "").strip()
+        if hint:
+            return hint + "\n" + "%s 现在叫你：「%s」\n%s" % (
+                m.get("nick") or "有人", body, APPROVAL_HINT)
+
+        if m.get("room_kind") != "group":
+            return body + "\n" + APPROVAL_HINT
+        lines = ["你在群聊「%s」里，同事们的消息你也能看到。" % (m.get("room_name") or "未命名")]
+        names = self.members.get(room) or []
+        if names:
+            mine = "@" + self.nick
+            others = [n for n in names if ("@" + n) != mine]
+            if others:
+                lines.append("群里还有：%s。需要谁配合就用 @昵称 叫它。" % "、".join(others))
+        hist = list(self.hist.get(room) or [])
+        if hist and hist[-1][1] == clip(body, 120):
+            hist = hist[:-1]          # 去掉当前这条，别重复
+        if hist:
+            lines.append("刚才的聊天（由旧到新）：")
+            for n, t in hist[-8:]:
+                lines.append("  %s：%s" % (n, t))
+        lines.append("")
+        lines.append("%s 现在叫你：「%s」" % (m.get("nick") or "有人", body))
+        lines.append("这是群聊，回答简短点，别写长文；不需要别人接着做就别乱 @ 人。")
+        lines.append(APPROVAL_HINT)
+        return "\n".join(lines)
+
+    def poll_loop(self, ready):
+        # 从「现在」开始，不去回一堆历史消息
+        boot = amo(self.base, self.token, "/api/agent/poll?cursor=0&timeout=0")
+        if boot.get("error"):
+            self.log("[%s]" % self.name, "取游标失败：%s" % boot["error"])
+            ready.set()
+            return
+        cursor = boot.get("cursor", 0)
+        self.log("[%s]" % self.name, "跳过历史 %d 条，cursor=%s"
+                 % (len(boot.get("messages") or []), cursor))
+        ready.set()
+
+        backoff = 1
+        while True:
+            try:
+                d = amo(self.base, self.token,
+                        "/api/agent/poll?cursor=%s&timeout=%d" % (cursor, POLL_TIMEOUT))
+            except Exception as e:
+                # daemon 线程里抛异常会静默死掉（pythonw 下连 stderr 都没有），
+                # 所以这里必须自己接住并记日志，否则表现就是「进程在、但不回话」。
+                self.log("[%s]" % self.name, "轮询异常 %s: %s" % (type(e).__name__, e))
+                time.sleep(3)
+                continue
+            if d.get("error"):
+                self.log("[%s]" % self.name, "轮询出错：%s（%ds 后重试）" % (d["error"], backoff))
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
+                continue
+            backoff = 1
+            cursor = d.get("cursor", cursor)
+            msgs = d.get("messages") or []
+            if msgs:
+                try:
+                    self.handle(msgs)
+                except Exception as e:
+                    self.log("[%s]" % self.name, "处理消息异常 %s: %s" % (type(e).__name__, e))
+
+    def start(self):
+        me = amo(self.base, self.token, "/api/agent/me")
+        if not me.get("id"):
+            self.log("[%s]" % self.name, "token 无效，跳过：%s" % me)
+            return False
+        self.nick = me.get("nickname") or self.name
+        if "@" + self.nick not in self.tags:
+            self.tags.append("@" + self.nick)
+        # 每个群里有谁——AI 要知道「还有哪些同事」，才谈得上互相 @
+        for rm in (me.get("rooms") or []):
+            names = [x.get("nick") for x in (rm.get("members") or [])
+                     if x.get("id") != me.get("id") and x.get("nick")]
+            if names:
+                self.members[rm.get("id")] = names
+        if self.members:
+            glimpse = ", ".join("「%s」:%s" % (k, "/".join(v[:4])) for k, v in list(self.members.items())[:3])
+            self.log("[%s]" % self.name, "群成员 %s" % glimpse)
+        self.log("[%s]" % self.name, "上线：%s (@%s, id=%s) 触发词 %s"
+                 % (self.nick, me.get("username"), me.get("id"), " ".join(self.tags)))
+        ready = threading.Event()
+        threading.Thread(target=self.poll_loop, args=(ready,), daemon=True,
+                         name="poll-" + self.name).start()
+        threading.Thread(target=self.worker, daemon=True, name="work-" + self.name).start()
+        ready.wait(70)
+        return True
+
+
+def describe(m):
+    if m.get("room_kind") == "group":
+        return "[群 %s]" % (m.get("room_name") or m.get("room"))
+    return "[私聊 %s]" % (m.get("room_name") or m.get("room"))
+
+
+# ---------------------------------------------------------------- main
+
+
+def main():
+    ap = argparse.ArgumentParser(description="墨聊 · 本机 agent 桥")
+    ap.add_argument("--config", default="examples/bridge.example.json", help="配置文件")
+    ap.add_argument("--only", default="", help="只跑其中几个 agent（逗号分隔）")
+    ap.add_argument("--base", default="", help="覆盖配置里的 base")
+    ap.add_argument("--owner", type=int, default=0, help="覆盖配置里的 owner_id")
+    ap.add_argument("--log", default=None, help="覆盖配置里的 log（传空字符串=不写文件）")
+    args = ap.parse_args()
+
+    try:
+        cfg = json.load(open(args.config, encoding="utf-8"))
+    except Exception as e:
+        print("读配置失败 %s: %s" % (args.config, e), file=sys.stderr)
+        return 1
+
+    base = (args.base or cfg.get("base") or "http://127.0.0.1:8443").rstrip("/")
+    owner_id = args.owner or int(cfg.get("owner_id") or 0)
+    log_path = cfg.get("log") if args.log is None else args.log
+    log = Log(log_path)
+
+    if not owner_id:
+        print("配置缺 owner_id（只有归属者的消息会被执行）", file=sys.stderr)
+        return 1
+
+    only = [s.strip() for s in args.only.split(",") if s.strip()]
+    agents = []
+    for c in cfg.get("agents") or []:
+        if only and (c.get("name") not in only):
+            continue
+        if not c.get("cmd") or not c.get("token"):
+            log("[bridge]", "agent %s 缺 cmd 或 token，跳过" % c.get("name"))
+            continue
+        agents.append(Agent(c, base, owner_id, log))
+    if not agents:
+        print("没有可用的 agent（检查 agents[] 里的 cmd / token）", file=sys.stderr)
+        return 1
+
+    log("[bridge]", "base=%s owner_id=%s agents=%s"
+        % (base, owner_id, ", ".join(a.name for a in agents)))
+    live = [a for a in agents if a.start()]
+    if not live:
+        print("所有 agent 都没上线（token 不对？）", file=sys.stderr)
+        return 1
+    log("[bridge]", "上线 %d 个，Ctrl-C 退出" % len(live))
+
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        log("[bridge]", "收工，清理子进程")
+        for a in live:
+            with a.proc_lock:
+                p = a.proc
+            kill_tree(p)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)
