@@ -683,7 +683,11 @@ func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
 // recentMessages 取某房间最近 n 条文本消息，按时间正序返回。
 // 和 agentFeed 的区别：那个是「游标之后的新消息」，这个是「进来之前的旧消息」，
 // 给 agent 补上下文用（它看不到入群前的聊天，得靠这个）。
-func recentMessages(roomID int64, n int) []agentMsg {
+//
+// afterID 是成员加入时的 join_msg 边界：**必须带上**，否则新拉进群的 AI 能读到
+// 它入群之前别人聊的内容 —— 普通用户受 join_msg 限制、AI 不受，就是越权（渗透测试
+// 在 0.41 上报的中危）。传 0 表示不限制，只给"从最初就在群里"的人用。
+func recentMessages(roomID int64, n int, afterID int64) []agentMsg {
 	if n <= 0 || n > 50 {
 		n = 15
 	}
@@ -692,8 +696,8 @@ func recentMessages(roomID int64, n int) []agentMsg {
 		FROM messages m
 		JOIN rooms r ON r.id=m.room_id
 		JOIN users u ON u.id=m.user_id
-		WHERE m.room_id=? AND m.kind='text' AND m.revoked=0
-		ORDER BY m.id DESC LIMIT ?`, roomID, n)
+		WHERE m.room_id=? AND m.kind='text' AND m.revoked=0 AND m.id>?
+		ORDER BY m.id DESC LIMIT ?`, roomID, afterID, n)
 	if err != nil {
 		return nil
 	}

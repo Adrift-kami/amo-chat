@@ -6,6 +6,46 @@
 
 ---
 
+## 0.42 - 2026-12-11
+
+### 修中危：agent 的群上下文能读到「入群之前」的消息
+
+渗透测试（codex 执行，24 个用例，只打本地实例）发现的唯一明确漏洞。
+
+问题：`GET /api/agent/context` 的 `recentMessages()` 只按 `room_id` 取最近 N 条，
+**没有应用成员自己的 `join_msg` 边界**。而 `agentFeed/poll` 是有的。结果：
+
+- 先在群里聊了几句，再把一个 AI 拉进来
+- 这个 AI 调 context 仍然能拿到它入群之前的聊天
+- 普通用户受 `join_msg` 限制、AI 不受 —— **规则不一致，等于让 AI 越权看别人的历史**
+
+修法：
+
+- `recentMessages(roomID, n, afterID)` 加 `AND m.id > ?` 条件
+- `handleAgentContext` 传 `joinMsg(roomID, u.ID)`，与 `agentFeed` 用同一把尺子
+- `prompt_hint` 在没有任何可见历史时补一句「你入群之前的消息你看不到」，
+  免得模型以为这个群没聊过、自己瞎编
+
+复现与验证：
+
+- 渗透报告 `tmp-test/pentest-0.41.md` 的 D 节记录了完整复现（发消息 → 拉 agent → context 仍返回旧消息）
+- 修后逻辑与 `poll` 一致；**注意生产库里群 47 的 `members.join_msg` 都是 0**（建群时人就在），
+  所以这个洞在现有数据上不显形，别拿它当"没修"的证据
+
+同轮渗透的其他结论（都通过，记在这免得重复打）：
+
+- context/typing 的越权、IDOR、参数边界（room/limit 非法值）、SQL 注入、私聊字段泄露、已删除用户、
+  昵称注入 → 全部通过
+- `meta` 的非法 JSON / 数组 / 超长 / 1000 个选项 / 深嵌套 → 全部被拒或安全
+- 前端 `makeChoiceBar` 用 `textContent`，`<img onerror>` 注入不执行
+- 回归：poll 游标不重复不丢、图片路径校验、join_msg 历史隔离（除 context 那条）
+
+**未修（低危，设计性）**：`POST /api/agent/typing` 没有自己的频率限制，
+并发 100 次全部 200（约 0.13s）。当前受全局 RPM 和连接上限保护，未观察到异常；
+群成员多时会放大 WS 广播。要修就在 `agentPolls` 旁边加一个按 agent+room 的秒级去重。
+
+---
+
 ## 0.41 - 2026-12-11
 
 ### AI 群聊：知道彼此、能互相叫、危险操作先问你

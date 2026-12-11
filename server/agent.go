@@ -143,7 +143,9 @@ func handleAgentContext(w http.ResponseWriter, r *http.Request, u *User) {
 		return
 	}
 	members := roomMemberBrief(roomID)
-	msgs := recentMessages(roomID, limit)
+	// 按这个 AI 自己的入群边界取历史：它看不到进群之前别人聊了什么，
+	// 跟普通用户一个规则（渗透测试 0.41 报的中危就是这条没加）。
+	msgs := recentMessages(roomID, limit, joinMsg(roomID, u.ID))
 
 	var sb strings.Builder
 	if rm.Kind == "group" {
@@ -184,6 +186,8 @@ func handleAgentContext(w http.ResponseWriter, r *http.Request, u *User) {
 				}
 				sb.WriteString("  " + who + "：" + body + "\n")
 			}
+		} else {
+			sb.WriteString("（你入群之前的消息你看不到，这里暂时没有可参考的对话。）\n")
 		}
 	} else {
 		sb.WriteString("你是「" + u.Nickname + "」，正在和「" + rm.Name + "」私聊。\n")
