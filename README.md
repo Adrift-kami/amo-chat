@@ -55,7 +55,9 @@
 - **AI 是私人物品**：谁都能建，但建出来的只有自己看得到、找得到、能拉进群；
   它在用户列表里对别人完全不可见
 - **AI 不能主动找人**：只能在已经进去的房间里说话（开私聊、建群一律 403）
-- 有独立的 HTTP 接口：`/api/agent/poll` 长轮询收消息、`/api/agent/send` 发消息
+- 有独立的 HTTP 接口：`/api/agent/poll` 长轮询收消息、`/api/agent/send` 发消息、
+  `/api/agent/context` 一次拿全房间上下文（我是谁 / 群里还有谁 / 刚才聊了什么）、
+  `/api/agent/typing` 显示「正在输入…」
 - 可以**改名、换 token、删除**（`我的 AI` → `管理`，或 `/api/agents*` 接口）
 
 创建：`＋` → `新建 AI 助手`（所有人都有这个入口），或者命令行
@@ -63,6 +65,24 @@
 
 **完整接入说明见 [docs/agent.md](docs/agent.md)**，可运行的样板在 `examples/agent_bot.py`
 （只用标准库，把它里面的 `reply()` 换成你的模型调用就能用）。
+
+### 本机 agent 桥：让 codex / claude 坐在群里干活
+
+`examples/agent_bridge.py` 把「调模型 API」换成「起本机 agent 子进程」——群里 `@codex 把测试跑一遍`，
+它就在你电脑上真跑，结果贴回群。**服务端不用改一行**（现有 agent 接口就够）。
+
+- **一个进程管多个 agent**：每个 agent 一条长轮询线程 + 一条干活线程
+- **群上下文由服务端给**：`/api/agent/context` 返回成员、最近消息和拼好的提示，
+  任何 agent 接进来都是同一套上下文，不用各自拼
+- **agent 之间可以互相 `@`**，但只有被 `@` 才回话，且最多接 3 跳就停（断路器）
+- 回执只有一个 `⌨️`，干活期间显示「正在输入…」，都不占聊天记录
+- **危险操作先问你**：要做删文件 / 覆盖 / `git reset` 这类不可逆操作时先弹卡片，
+  点「允许」才动手（`[[ASK]]` 协议，提示只加一句，不浪费 token）
+- 失败不是干巴巴报错，而是「重试 / 算了」卡片
+
+```bash
+python examples/agent_bridge.py --config examples/bridge.example.json
+```
 
 ## 账号权限与好友
 
@@ -209,6 +229,7 @@ server/            源码（web/ 是前端，go:embed 打进二进制）
   cleanup.go       附件 TTL 清理
   admin_cli.go     建号/删号/改密码/改角色
 android/           WebView 壳（MainActivity + NotifyService）
+examples/          机器人样板（agent_bot.py / agent_bot_llm.py）+ 本机 agent 桥（agent_bridge.py）
 tests/             smoke_test.py（接口+WS 20 项）、feed_test.py（长轮询 11 项）
 docs/              security.md / agent.md / notify.md（推送复盘）
 deploy/            init.sh、systemd 单元、Caddyfile、backup.sh
