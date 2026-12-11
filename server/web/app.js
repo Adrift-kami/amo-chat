@@ -1006,8 +1006,19 @@ input.addEventListener('keydown', (e) => {
     doSend();
   }
 });
-input.addEventListener('blur', () => setTimeout(hideMention, 140));
+// 只由明确的面板外点击关闭；blur 后要确认焦点真的没回来 ——
+// 手机输入法每敲一下就 blur/focus 一次，无条件隐藏会让候选"永远弹不出来"。
+input.addEventListener('blur', () => setTimeout(() => {
+  if (document.activeElement !== input) hideMention();
+}, 140));
 input.addEventListener('click', checkMention);
+// 兜底：点面板外面就关。比 blur 可靠 —— 手机上输入法收起/弹出时 activeElement 不一定是 input。
+document.addEventListener('click', (e) => {
+  const pop = $('#mentionPop');
+  if (!pop || pop.classList.contains('hidden')) return;
+  if (pop.contains(e.target) || e.target === input) return;
+  hideMention();
+}, true);
 $('#btnSend').onclick = doSend;
 
 function doSend() {
