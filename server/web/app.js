@@ -1101,11 +1101,18 @@ function downloadFile(m) {
 
 /* ---------------- 面板 ---------------- */
 
-function openSheet(title, body) {
+// foot 可选：给面板加一个常驻底栏（不随内容滚动），用来放主行动按钮。
+function openSheet(title, body, foot) {
   $('#sheetTitle').textContent = title;
   const b = $('#sheetBody');
   b.innerHTML = '';
   b.appendChild(body);
+  if (body.classList.contains('set-body')) b.classList.add('set-body');
+  else b.classList.remove('set-body');
+  const f = $('#sheetFoot');
+  f.innerHTML = '';
+  if (foot) { f.appendChild(foot); f.classList.remove('hidden'); }
+  else f.classList.add('hidden');
   $('#sheet').classList.remove('hidden');
 }
 $('#sheetClose').onclick = () => closeSheet();
@@ -1114,6 +1121,9 @@ $('#sheet').onclick = (e) => { if (e.target.id === 'sheet') closeSheet(); };
 function closeSheet() {
   S.sheetKind = '';
   $('#sheet').classList.add('hidden');
+  $('#sheetFoot').innerHTML = '';
+  $('#sheetFoot').classList.add('hidden');
+  $('#sheetBody').classList.remove('set-body');
 }
 
 /* ---------------- 好友 ---------------- */
@@ -2065,29 +2075,38 @@ function shrinkImage(file, max) {
 
 function openSettings() {
   closeMeMenu();
-  const body = el('div');
+  const body = el('div', 'set-body');
   let avatar = S.me.avatar || '';
 
-  // --- 头像 ---
-  const head = el('div', 'set-head');
+  // --- 资料头：头像 + 名字 + 账号 ---
+  const idBox = el('div', 'set-id');
   let av = makeAvatar({ ...S.me, avatar }, 'xl');
-  head.appendChild(av);
-  const pick = el('div', 'set-pick');
-  const btnPick = el('button', 'ghost', '换一张');
-  pick.appendChild(btnPick);
-  pick.appendChild(el('div', 'set-hint', '会先缩到 256px 再上传，省流量'));
+  idBox.appendChild(av);
+  const idText = el('div', 'set-id-text');
+  const idName = el('div', 'set-id-name', S.me.nickname || '—');
+  idText.appendChild(idName);
+  idText.appendChild(el('div', 'set-id-handle', '@' + (S.me.username || '')));
+  idBox.appendChild(idText);
+  body.appendChild(idBox);
+
+  // --- 头像操作 ---
+  const acts = el('div', 'set-actions');
+  const btnPick = el('button', 'set-soft', '换头像');
+  acts.appendChild(btnPick);
+  let btnClear = null;
   if (avatar) {
-    const btnClear = el('button', 'ghost', '用回首字母');
+    btnClear = el('button', 'set-ghost', '用回首字母');
     btnClear.onclick = () => {
       avatar = '';
       const nv = makeAvatar({ ...S.me, avatar: '' }, 'xl');
       av.replaceWith(nv);
       av = nv;
+      btnClear.classList.add('hidden');
     };
-    pick.appendChild(btnClear);
+    acts.appendChild(btnClear);
   }
-  head.appendChild(pick);
-  body.appendChild(head);
+  body.appendChild(acts);
+  body.appendChild(el('div', 'set-sec', '基本资料'));
 
   const fileIn = document.createElement('input');
   fileIn.type = 'file';
@@ -2111,6 +2130,18 @@ function openSettings() {
       const nv = makeAvatar({ ...S.me, avatar }, 'xl');
       av.replaceWith(nv);
       av = nv;
+      if (btnClear) btnClear.classList.remove('hidden');
+      else {
+        btnClear = el('button', 'set-ghost', '用回首字母');
+        btnClear.onclick = () => {
+          avatar = '';
+          const nv2 = makeAvatar({ ...S.me, avatar: '' }, 'xl');
+          av.replaceWith(nv2);
+          av = nv2;
+          btnClear.classList.add('hidden');
+        };
+        acts.appendChild(btnClear);
+      }
       toast('已选好，记得点保存');
     } catch (err) {
       toast(err.message || '上传失败');
@@ -2118,29 +2149,43 @@ function openSettings() {
   };
 
   // --- 昵称 ---
-  const nf = el('div', 'field');
-  nf.appendChild(el('div', '', '昵称'));
+  const fNick = el('div', 'set-field');
+  const lbNick = document.createElement('label');
+  lbNick.className = 'set-label';
+  lbNick.textContent = '昵称';
+  fNick.appendChild(lbNick);
   const nickInp = document.createElement('input');
+  nickInp.className = 'set-input';
   nickInp.value = S.me.nickname || '';
   nickInp.maxLength = 20;
-  nickInp.placeholder = '别人看到的名字';
-  nf.appendChild(nickInp);
-  body.appendChild(nf);
+  nickInp.placeholder = '输入昵称';
+  // 边打边在资料头预览
+  nickInp.oninput = () => { idName.textContent = nickInp.value.trim() || '—'; };
+  fNick.appendChild(nickInp);
+  fNick.appendChild(el('div', 'set-hint', '2-20 个字，随时可以改'));
+  body.appendChild(fNick);
 
   // --- 账号（只读）---
+  const fAcct = el('div', 'set-field');
+  const lbAcct = document.createElement('label');
+  lbAcct.className = 'set-label';
+  lbAcct.textContent = '账号';
+  fAcct.appendChild(lbAcct);
   const acct = el('div', 'set-account');
-  acct.appendChild(el('span', '', '账号'));
   acct.appendChild(el('span', 'val', '@' + (S.me.username || '')));
-  body.appendChild(acct);
-  body.appendChild(el('div', 'set-note',
-    '账号是登录用的，不能改；昵称只是显示名，随时可以换。'));
+  acct.appendChild(el('span', 'set-lock', '⌾'));
+  fAcct.appendChild(acct);
+  body.appendChild(fAcct);
 
-  // --- 保存 ---
-  const actions = el('div', 'sheet-actions');
-  const save = el('button', 'ghost ok', '保存');
+  body.appendChild(el('div', 'set-note',
+    '账号是登录用的，不能改；昵称只是显示名。头像会先缩到 256px 再上传，省流量。'));
+
+  // --- 底栏保存 ---
+  const foot = el('div', 'sheet-actions');
+  const save = el('button', 'primary', '保存');
   save.onclick = async () => {
     const nick = nickInp.value.trim();
-    if (!nick) { toast('昵称不能为空'); return; }
+    if (!nick) { toast('昵称不能为空'); nickInp.focus(); return; }
     save.disabled = true;
     try {
       const d = await api('/api/profile', { method: 'POST', body: { nickname: nick, avatar } });
@@ -2164,11 +2209,9 @@ function openSettings() {
       save.disabled = false;
     }
   };
-  actions.appendChild(save);
-  body.appendChild(actions);
+  foot.appendChild(save);
 
-  openSheet('设置', body);
-  setTimeout(() => nickInp.focus(), 120);
+  openSheet('设置', body, foot);
 }
 
 $('#mmSettings').onclick = openSettings;

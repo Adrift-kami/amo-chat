@@ -85,17 +85,36 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .avatar.xl{width:72px;height:72px;flex-basis:72px;font-size:26px}
 
 /* 设置面板 */
-.set-head{display:flex;align-items:center;gap:16px;padding:4px 2px 18px}
-.set-pick{display:flex;flex-direction:column;gap:7px;align-items:flex-start}
-.set-pick .ghost{flex:0 0 auto;padding:8px 16px;border-radius:10px}
-.set-hint{font-size:11.5px;opacity:.45;line-height:1.6}
-.set-account{
-  display:flex;justify-content:space-between;align-items:center;
-  padding:11px 13px;border-radius:11px;border:1px solid var(--line);
-  background:rgba(148,163,184,.06);font-size:13.5px
-}
-.set-account .val{opacity:.5;font-variant-numeric:tabular-nums}
-.set-note{margin-top:8px;font-size:11.5px;opacity:.4;line-height:1.6}
+.sheet-body.set-body{padding:20px 18px 18px}
+.sheet-foot{padding:12px 16px calc(14px + env(safe-area-inset-bottom));border-top:1px solid var(--line);background:rgba(17,24,33,.96)}
+.sheet-foot .sheet-actions{padding:0}
+.sheet-foot .primary{width:100%;height:44px;border-radius:12px;margin:0;font-size:14.5px;box-shadow:0 10px 24px rgba(45,212,191,.16)}
+.set-id{display:flex;align-items:center;gap:16px;padding:6px 2px 0}
+.set-id .avatar{width:64px;height:64px;flex:0 0 64px;font-size:23px;
+  box-shadow:0 0 0 1px rgba(45,212,191,.3),0 0 0 5px rgba(45,212,191,.06),0 12px 30px rgba(0,0,0,.45)}
+.set-id-text{min-width:0}
+.set-id-name{font-size:18px;font-weight:600;letter-spacing:.2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.set-id-handle{margin-top:4px;font-size:12.5px;color:var(--muted)}
+.set-actions{display:flex;align-items:center;gap:8px;margin:14px 2px 24px}
+.set-soft{padding:8px 15px;border-radius:10px;font-size:12.5px;font-weight:550;
+  background:var(--accent-soft);border:1px solid rgba(45,212,191,.34);color:#8ff0e2;transition:background .15s}
+.set-soft:hover{background:rgba(45,212,191,.2)}
+.set-ghost{padding:8px 13px;border-radius:10px;font-size:12.5px;color:var(--muted);
+  border:1px solid transparent;transition:.15s}
+.set-ghost:hover{color:var(--text);border-color:var(--line)}
+.set-sec{margin:0 2px 12px;font-size:11px;letter-spacing:.16em;color:rgba(135,151,168,.8)}
+.set-field{margin:0 2px 18px}
+.set-label{display:block;margin-bottom:8px;font-size:12.5px;color:var(--muted)}
+.set-input{width:100%;height:44px;background:var(--bg);border:1px solid var(--line);
+  border-radius:11px;padding:0 13px;color:var(--text);font-size:14.5px;transition:.15s}
+.set-input:focus{border-color:rgba(45,212,191,.6);box-shadow:0 0 0 3px rgba(45,212,191,.12)}
+.set-hint{margin-top:8px;font-size:11.5px;color:rgba(135,151,168,.72);line-height:1.6}
+.set-account{position:relative;display:flex;align-items:center;height:44px;padding:0 38px 0 13px;
+  border:1px solid var(--line);border-radius:11px;background:rgba(148,163,184,.05);font-size:14px}
+.set-account .val{color:rgba(232,238,244,.68);font-variant-numeric:tabular-nums;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.set-lock{position:absolute;right:12px;top:50%;transform:translateY(-50%);font-size:13px;color:rgba(135,151,168,.55)}
+.set-note{margin:2px;font-size:11.5px;color:rgba(135,151,168,.66);line-height:1.7}
 
 .icon-btn{
   width:34px;height:34px;border-radius:10px;display:grid;place-items:center;

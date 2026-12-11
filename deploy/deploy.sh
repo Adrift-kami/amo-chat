@@ -23,6 +23,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 export GOPROXY=https://goproxy.cn,direct GOTOOLCHAIN=local CGO_ENABLED=0
+export GOOS=linux GOARCH=amd64
 echo "==> 编译 linux/amd64"
 (cd server && go build -ldflags "-s -w" -o ../dist/amo-chat-linux .)
 ls -la dist/amo-chat-linux
