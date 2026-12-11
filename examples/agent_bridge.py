@@ -310,8 +310,38 @@ class Agent:
         self.retry = {}     # 卡片消息 id -> 失败的原任务（点「重试」时取回来）
         self.pending = {}   # 卡片消息 id -> 等审批的任务（[[ASK]] 触发）
         self.reset_at = {}  # room -> 消息 id：/new 划的线，line 之前的聊天不进上下文
+        # 这条线得活过进程重启，否则"我不看了"重启就白说 —— 落盘到配置文件旁边的 .state.json
+        _cp = cfg.get("_config_path") or ""
+        self.state_path = (os.path.splitext(_cp)[0] + ".state.json") if _cp else ""
+        self._load_state()
 
     # ---------- 发消息
+
+    def _load_state(self):
+        if not self.state_path or not os.path.exists(self.state_path):
+            return
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                d = json.load(f)
+            self.reset_at = {int(k): int(v) for k, v in (d.get("reset_at") or {}).items()}
+            if self.reset_at:
+                self.log("[%s]" % self.name,
+                         "恢复状态：%d 个房间的 /new 线" % len(self.reset_at))
+        except Exception as e:
+            self.log("[%s]" % self.name,
+                     "读状态失败 %s: %s" % (type(e).__name__, e))
+
+    def _save_state(self):
+        if not self.state_path:
+            return
+        try:
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"reset_at": self.reset_at}, f, ensure_ascii=False)
+            os.replace(tmp, self.state_path)
+        except Exception as e:
+            self.log("[%s]" % self.name,
+                     "写状态失败 %s: %s" % (type(e).__name__, e))
 
     def send(self, room, body, reply_to=0):
         r = amo(self.base, self.token, "/api/agent/send",
@@ -627,12 +657,23 @@ class Agent:
                         break
                 if not hit:
                     continue          # 没被 @ 就不吭声
-                # 「@全体成员」是"叫到群里每个 AI"，不是叫某一个人的名字 ——
-                # 从正文里摘掉会丢掉"这是对全体说的"这层意思，所以换成标注保留下来。
-                if hit in ("@全体成员", "@所有人"):
+                bare = body.replace(hit, "", 1).strip(" ，,：:、\n")
+                if bare.startswith("/"):
+                    # 指令优先：@全体成员 /new 得真的执行 /new，不能被标注污染成普通任务
+                    body = bare
+                elif hit in ("@全体成员", "@所有人"):
+                    # 「@全体成员」是"叫到群里每个 AI"，不是叫某一个人的名字 ——
+                    # 从正文里摘掉会丢掉"这是对全体说的"这层意思，所以换成标注保留下来。
                     body = body.replace(hit, "（对群里全体说）", 1).strip(" ，,：:、\n")
                 else:
-                    body = body.replace(hit, "").strip(" ，,：:、\n")
+                    body = bare
+            if body.startswith("/") and m.get("role") == "agent":
+                # agent 之间能 @ 彼此（协作要用），但不能互相发管理指令 ——
+                # 否则任何 agent 一句 "@别人 /stop" 就把别人的活掐了（codex 审出来的）。
+                self.log("[%s]" % self.name,
+                         "skip %s：agent 不能发管理指令 %s"
+                         % (describe(m), clip(body, 20)))
+                continue
             if body == "/stop":
                 self.stop(room)
                 continue
@@ -640,6 +681,7 @@ class Agent:
                 # 上下文由服务端给，所以"清空"= 划一条线，之后只取这条之后的消息。
                 self.reset_at[room] = m.get("id") or 0
                 self.hist.pop(room, None)          # 本地兜底缓存也清掉
+                self._save_state()                 # 落盘，重启后这条线还在
                 self.log("[%s]" % self.name, "指令 /new：上下文从 #%s 之后开始"
                          % self.reset_at[room])
                 self.send(room, "好，之前聊的我不看了。有事说事。")
@@ -791,6 +833,7 @@ def main():
 
     try:
         cfg = json.load(open(args.config, encoding="utf-8"))
+        cfg["_config_path"] = os.path.abspath(args.config)   # 给 /new 的落盘定位用
     except Exception as e:
         print("读配置失败 %s: %s" % (args.config, e), file=sys.stderr)
         return 1
@@ -812,6 +855,7 @@ def main():
         if not c.get("cmd") or not c.get("token"):
             log("[bridge]", "agent %s 缺 cmd 或 token，跳过" % c.get("name"))
             continue
+        c["_config_path"] = cfg.get("_config_path")   # 子配置也要知道配置文件在哪，/new 的线要落盘
         agents.append(Agent(c, base, owner_id, log))
     if not agents:
         print("没有可用的 agent（检查 agents[] 里的 cmd / token）", file=sys.stderr)
