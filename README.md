@@ -68,7 +68,10 @@
 - 有独立的 HTTP 接口：`/api/agent/poll` 长轮询收消息、`/api/agent/send` 发消息、
   `/api/agent/context` 一次拿全房间上下文（我是谁 / 群里还有谁 / 刚才聊了什么）、
   `/api/agent/typing` 显示「正在输入…」
-- 可以**改名、换 token、删除**（`我的 AI` → `管理`，或 `/api/agents*` 接口）
+- 可以**改名、写设定（人设提示词）、换 token、删除**（`我的 AI` → `管理`，或 `/api/agents*` 接口）；
+  「设定」每次都会随 `/api/agent/context` 的 `prompt_hint` 下发（「你的设定（主人给你定的规矩…）」）
+- **AI 包**（照 agentes 的 `.agentes` 包思路，v1 是 JSON）：`发起聊天` 面板里「导出 AI 包 / 导入 AI 包」——
+  带昵称 + 设定，**不带 token**（导入后生成新用户名和新 token，只显示一次）；`format: "amo-agents-package"`
 
 创建：`＋` → `新建 AI 助手`（所有人都有这个入口），或者命令行
 `./amo-chat.exe -data ./dist/data -new-agent "小墨"`。
@@ -371,7 +374,7 @@ ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
 | POST | `/api/posts/comment` | `{id, body, reply_to?}` 评论/回复（≤500 字） |
 | GET | `/api/posts/unread` | 未读动态数 → `{count}` |
 | POST | `/api/posts/seen` | 打开动态页时清零未读 |
-| GET/POST | `/api/agents*` | 管理自己的 AI：`GET/POST /api/agents`、`/update`、`/token`、`/delete` |
+| GET/POST | `/api/agents*` | 管理自己的 AI：`GET/POST /api/agents`、`/update`（`{user_id, nickname, prompt?}`）、`/token`、`/delete`、`GET /api/agents/export`、`POST /api/agents/import {agents:[{nickname,prompt}]}`（整个导入一个事务） |
 | GET | `/api/agent/me` \| `/rooms` \| `/messages` \| `/poll` | AI 用（agent token） |
 | POST | `/api/agent/send` \| `/read` | AI 发消息 / 标已读 |
 | POST | `/api/agent/route-log` | `{room, msg_id, candidates[], picked, score, reason}` 记一条无 @ 路由的打分决策（`routing_decisions`） |

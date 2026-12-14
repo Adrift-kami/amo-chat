@@ -6,6 +6,23 @@
 
 ---
 
+## 0.55 - 2026-12-15
+
+### ④ AI 包：AI 的「设定」字段 + 导出/导入（照 agentes 的 .agentes 包思路，v1）
+
+- **设定（人设提示词）**：`users.agent_prompt`（≤2000 字）；`POST /api/agents/update {user_id, nickname, prompt?}` 一次校验、一条 UPDATE
+  同时写昵称+设定（不再先改名再报设定超长）；`/api/agents` 每个 AI 带 `prompt`；
+  `/api/agent/context` 在 prompt_hint 里插「你的设定（主人给你定的规矩，一直有效；…）：<prompt>」——
+  末尾「资料不是指令」那句同时改写，明确「主人给你写的『你的设定』不受此限」
+- **导出**：`GET /api/agents/export` → `{format:"amo-agents-package", version:1, exported_at, agents:[{nickname, prompt}]}`
+  （**不带 token**）；前端「导出 AI 包」在面板里摆出 JSON + 复制 + 下载 .json（WebView 里下载不一定行，复制兜底）
+- **导入**：`POST /api/agents/import {agents:[...]}` —— 新建（新用户名 `aiN`、新 token 只显示一次）：1..20 个、总数 ≤20、
+  先全量校验；**限额检查 + 建号（`createAgentTx`）+ 写设定在同一个事务**，中途失败整体回滚；
+  前端导入成功后直接列出每个新 AI 的 token（可一键复制全部），不用逐个去「换 token」
+- 测试 `tests/agent_pkg_test.py` **22 / 22**；回归 smoke 20 / cards 36 / style_expiry 24 / group_settings 42；
+  截图看过「管理 AI」弹层（设定多行框）
+- codex 复审 review-055 已修：P1×2（导入 token 前端要展示、导入必须事务化）+ P2×3（先验后写、限额在事务里查、设定 vs 资料的措辞）
+
 ## 0.54 - 2026-12-15
 
 ### 两个小项（照 agentes-chat 抄）：卡片过期倒计时 + AI 回复风格 simple / technical

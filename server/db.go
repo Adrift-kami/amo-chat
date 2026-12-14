@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS users (
   agent_public INTEGER NOT NULL DEFAULT 0,   -- 0 私有（默认）/ 1 对所有人开放
   deleted      INTEGER NOT NULL DEFAULT 0,   -- 软删除
   agent_style  TEXT NOT NULL DEFAULT '',     -- AI 回复风格：''/simple 白话（默认） | technical 技术化（照 agentes-chat 0147）
+  agent_prompt TEXT NOT NULL DEFAULT '',     -- AI 的人设 / 设定（agent 自己的固定提示词；/api/agent/context 注入）
   created_at   INTEGER NOT NULL
 );
 -- 好友关系：a_id < b_id 保证一对人只有一行，避免正反两条重复
@@ -164,6 +165,7 @@ type User struct {
 	AgentToken  string `json:"-"`                      // 只有 role=agent 才有，用于 HTTP 接口，别发给前端
 	AgentOwner  int64  `json:"agent_owner,omitempty"`  // agent 的归属者：只有他能看到/使用
 	AgentPublic int    `json:"agent_public,omitempty"` // 0=只有归属者可用（默认），1=公开
+	AgentPrompt string `json:"-"`                      // AI 的设定（人设提示词），由 agentBrief 单独发给归属者
 	Deleted     int    `json:"-"`                      // 软删除：从所有列表消失，保留历史消息
 }
 
@@ -390,6 +392,7 @@ func migrate() error {
 		{"members", "is_admin", `ALTER TABLE members ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`},
 		{"cards", "expires_at", `ALTER TABLE cards ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
 		{"users", "agent_style", `ALTER TABLE users ADD COLUMN agent_style TEXT NOT NULL DEFAULT ''`},
+		{"users", "agent_prompt", `ALTER TABLE users ADD COLUMN agent_prompt TEXT NOT NULL DEFAULT ''`},
 	} {
 		if !hasColumn(c.table, c.col) {
 			if _, err := db.Exec(c.ddl); err != nil {
@@ -652,9 +655,38 @@ func createAgent(owner int64, nickname string) (*User, string, error) {
 		AgentToken: tok, AgentOwner: owner}, tok, nil
 }
 
+// createAgentTx 事务里建一个 agent（导入 AI 包用：用户名扫描、插入、设定写入同一个事务，
+// 中途失败整体回滚，也不会和并发导入抢到同一个用户名）。事务里必须只用 tx.*，不能碰 db.*（SetMaxOpenConns(1)）。
+func createAgentTx(tx *sql.Tx, owner int64, nickname string) (*User, string, error) {
+	var n int
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM users WHERE role='agent' AND deleted=0`).Scan(&n)
+	username := ""
+	for i := 1; i <= 200; i++ {
+		cand := "ai" + itoa(int64(n+i))
+		var c int
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM users WHERE username=?`, cand).Scan(&c)
+		if c == 0 {
+			username = cand
+			break
+		}
+	}
+	if username == "" {
+		return nil, "", errors.New("找不到可用的 agent 用户名")
+	}
+	tok := randomToken()
+	res, err := tx.Exec(`INSERT INTO users(username,nickname,pwd,avatar,role,agent_token,agent_owner,agent_public,created_at)
+		VALUES(?,?,?,'','agent',?,?,0,?)`, username, nickname, "", tok, owner, now())
+	if err != nil {
+		return nil, "", err
+	}
+	id, _ := res.LastInsertId()
+	return &User{ID: id, Username: username, Nickname: nickname, Role: "agent",
+		AgentToken: tok, AgentOwner: owner}, tok, nil
+}
+
 // myAgents 我建的 AI（软删除的不算）
 func myAgents(owner int64) ([]User, error) {
-	rows, err := db.Query(`SELECT id,username,nickname,avatar,role,agent_token,agent_owner,agent_public,created_at
+	rows, err := db.Query(`SELECT id,username,nickname,avatar,role,agent_token,agent_owner,agent_public,agent_prompt,created_at
 		FROM users WHERE role='agent' AND deleted=0 AND agent_owner=? ORDER BY id`, owner)
 	if err != nil {
 		return nil, err
@@ -665,12 +697,19 @@ func myAgents(owner int64) ([]User, error) {
 		var u User
 		var created int64
 		if err := rows.Scan(&u.ID, &u.Username, &u.Nickname, &u.Avatar, &u.Role,
-			&u.AgentToken, &u.AgentOwner, &u.AgentPublic, &created); err != nil {
+			&u.AgentToken, &u.AgentOwner, &u.AgentPublic, &u.AgentPrompt, &created); err != nil {
 			return nil, err
 		}
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// agentPromptOf 一个 AI 的设定（人设提示词）；不是 agent 或没设就是空串
+func agentPromptOf(agentID int64) string {
+	var p string
+	_ = db.QueryRow(`SELECT COALESCE(agent_prompt,'') FROM users WHERE id=? AND role='agent'`, agentID).Scan(&p)
+	return strings.TrimSpace(p)
 }
 
 // ownsAgent 校验这个 agent 是不是我建的

@@ -215,6 +215,8 @@ func main() {
 	mux.HandleFunc("POST /api/agents/update", auth(handleAgentUpdate))
 	mux.HandleFunc("POST /api/agents/token", auth(handleAgentToken))
 	mux.HandleFunc("POST /api/agents/delete", auth(handleAgentDelete))
+	mux.HandleFunc("GET /api/agents/export", auth(handleAgentExport))
+	mux.HandleFunc("POST /api/agents/import", auth(handleAgentImport))
 	mux.HandleFunc("GET /api/rooms", auth(handleRooms))
 	mux.HandleFunc("POST /api/rooms/dm", auth(handleDMRoom))
 	mux.HandleFunc("POST /api/rooms/group", auth(handleGroupRoom))

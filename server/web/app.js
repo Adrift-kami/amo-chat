@@ -1554,6 +1554,29 @@ function openNewSheet() {
       body.appendChild(row);
     }
   }
+  // AI 包：把我的 AI（昵称 + 设定）导出成 JSON，或从包里导入（照 agentes 的 .agentes 包思路）
+  {
+    const pkg = el('div', 'sheet-actions');
+    if (S.agents.length) {
+      const bExp = el('button', 'ghost', '导出 AI 包');
+      bExp.onclick = exportAgentsPkg;
+      pkg.appendChild(bExp);
+    }
+    const bImp = el('button', 'ghost', '导入 AI 包');
+    const fIn = document.createElement('input');
+    fIn.type = 'file';
+    fIn.accept = '.json,application/json';
+    fIn.className = 'hidden';
+    fIn.onchange = async () => {
+      const f = fIn.files && fIn.files[0];
+      fIn.value = '';
+      if (f) await importAgentsPkg(f);
+    };
+    bImp.onclick = () => fIn.click();
+    pkg.appendChild(bImp);
+    body.appendChild(pkg);
+    body.appendChild(fIn);
+  }
 
   // 3) 其他人
   // rel==='in' 的人已经在上面"好友请求"里了，这里不再重复出现
@@ -1817,6 +1840,88 @@ function openNewAgentSheet() {
   setTimeout(() => inp.focus(), 60);
 }
 
+/* AI 包：导出（把 JSON 摆在面板里，能复制也能下载）/ 导入 */
+async function exportAgentsPkg() {
+  try {
+    const d = await api('/api/agents/export');
+    const txt = JSON.stringify(d, null, 2);
+    const body = el('div');
+    body.appendChild(el('div', 'empty-sm',
+      `包里共 ${(d.agents || []).length} 个 AI：昵称 + 设定。换台设备 / 换个账号时用「导入 AI 包」还原；token 不跟着走，导入后会生成新的。`));
+    const box = document.createElement('pre');
+    box.className = 'prompt-box';
+    box.textContent = txt;
+    body.appendChild(box);
+    const bar = el('div', 'sheet-actions');
+    const cp = el('button', 'ghost', '复制包内容');
+    cp.onclick = async () => {
+      try { await navigator.clipboard.writeText(txt); toast('已复制'); }
+      catch (e) { toast('复制失败，长按选中'); }
+    };
+    const dl = el('button', 'ghost', '下载 .json');
+    dl.onclick = () => {
+      const blob = new Blob([txt], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const t = new Date();
+      const pd = (n) => String(n).padStart(2, '0');
+      a.href = url;
+      a.download = `墨聊-AI包-${t.getFullYear()}${pd(t.getMonth() + 1)}${pd(t.getDate())}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 3000);
+    };
+    bar.appendChild(cp);
+    bar.appendChild(dl);
+    body.appendChild(bar);
+    openSheet('导出 AI 包', body);
+    S.sheetKind = 'agent';
+  } catch (e) { toast(e.message); }
+}
+
+async function importAgentsPkg(file) {
+  try {
+    const txt = await new Promise((res, rej) => {
+      const fr = new FileReader();
+      fr.onload = () => res(String(fr.result || ''));
+      fr.onerror = () => rej(new Error('读文件失败'));
+      fr.readAsText(file);
+    });
+    let d = null;
+    try { d = JSON.parse(txt); } catch (e) { toast('这个文件不是 JSON'); return; }
+    if (!d || d.format !== 'amo-agents-package' || !Array.isArray(d.agents)) { toast('这不是墨聊的 AI 包'); return; }
+    if (!d.agents.length) { toast('包里没有 AI'); return; }
+    const r = await api('/api/agents/import', { method: 'POST', body: { agents: d.agents } });
+    await refreshAgents();
+    await refreshRooms();
+    await refreshUsers();
+    await refreshFriends();
+    // token 只在这次响应里有：摆出来让用户先复制走（丢了可以在「管理」里换）
+    const body = el('div');
+    body.appendChild(el('div', 'empty-sm',
+      `已导入 ${r.count || 0} 个 AI。token 只显示这一次，接 bridge 前先复制走；丢了可以在「管理」里换。`));
+    for (const c of (r.created || [])) {
+      body.appendChild(el('div', 'sheet-sec', `${c.nickname} · @${c.username}`));
+      body.appendChild(el('div', 'token-box', c.token || ''));
+    }
+    const bar = el('div', 'sheet-actions');
+    const cp = el('button', 'ghost', '复制全部 token');
+    cp.onclick = async () => {
+      const all = (r.created || []).map((c) => `${c.nickname} (@${c.username})\t${c.token}`).join('\n');
+      try { await navigator.clipboard.writeText(all); toast('已复制'); }
+      catch (e) { toast('复制失败，长按选中'); }
+    };
+    const done = el('button', 'ghost', '完成');
+    done.onclick = () => openNewSheet();
+    bar.appendChild(cp);
+    bar.appendChild(done);
+    body.appendChild(bar);
+    openSheet('导入成功', body);
+    S.sheetKind = 'agent';
+  } catch (e) { toast(e.message || '导入失败'); }
+}
+
 /* 管理单个 AI：改名、换 token、删除 */
 function openAgentDetail(ag) {
   S.sheetKind = 'agent-detail';
@@ -1832,22 +1937,34 @@ function openAgentDetail(ag) {
   f.appendChild(inp);
   body.appendChild(f);
 
+  // 设定（人设提示词）：跟着 /api/agent/context 的 prompt_hint 每次下发
+  const fp = el('div', 'field');
+  fp.appendChild(el('div', '', '设定（可选）'));
+  const ta = document.createElement('textarea');
+  ta.value = ag.prompt || '';
+  ta.maxLength = 2000;
+  ta.rows = 3;
+  ta.placeholder = '它是谁、怎么说话、什么不做…每次它回答时都会带上';
+  fp.appendChild(ta);
+  body.appendChild(fp);
+  body.appendChild(el('div', 'empty-sm', '设定最多 2000 个字。导出 AI 包时会跟着走。'));
+
   body.appendChild(el('div', 'sheet-sec', 'TOKEN'));
   const tokBox = el('div', 'token-box', ag.token_hint ? ag.token_hint + '（完整 token 只在创建或换的时候显示一次）' : '（还没有 token）');
   body.appendChild(tokBox);
 
   const r1 = el('div', 'sheet-actions');
-  const save = el('button', 'ghost', '保存昵称');
+  const save = el('button', 'ghost', '保存');
   save.onclick = async () => {
     const nick = inp.value.trim();
     if (!nick) return toast('昵称不能为空');
     try {
-      await api('/api/agents/update', { method: 'POST', body: { user_id: ag.id, nickname: nick } });
+      const d = await api('/api/agents/update', { method: 'POST', body: { user_id: ag.id, nickname: nick, prompt: ta.value } });
       toast('改好了');
       await refreshAgents();
       await refreshRooms();
       await refreshUsers();
-      openAgentDetail(Object.assign({}, ag, { nickname: nick }));
+      openAgentDetail(Object.assign({}, ag, { nickname: d.nickname || nick, prompt: d.prompt || '' }));
     } catch (e) { toast(e.message); }
   };
   const rot = el('button', 'ghost', '换 token');
