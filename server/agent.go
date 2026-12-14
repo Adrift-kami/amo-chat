@@ -473,11 +473,13 @@ func handleAgentPoll(w http.ResponseWriter, r *http.Request, u *User) {
 // POST /api/agent/send {room, body, kind, reply_to, meta}
 func handleAgentSend(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
-		Room    int64           `json:"room"`
-		Body    string          `json:"body"`
-		Kind    string          `json:"kind"`
-		ReplyTo int64           `json:"reply_to"`
-		Meta    json.RawMessage `json:"meta"`
+		Room     int64           `json:"room"`
+		Body     string          `json:"body"`
+		Kind     string          `json:"kind"`
+		ReplyTo  int64           `json:"reply_to"`
+		Meta     json.RawMessage `json:"meta"`
+		Duration int             `json:"duration"` // kind=voice：毫秒
+		Wave     string          `json:"wave"`     // kind=voice：波形 JSON 数组
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, 400, "格式错误")
@@ -495,8 +497,8 @@ func handleAgentSend(w http.ResponseWriter, r *http.Request, u *User) {
 	if kind == "" {
 		kind = "text"
 	}
-	if kind != "text" && kind != "image" {
-		writeErr(w, 400, "kind 只能是 text 或 image")
+	if kind != "text" && kind != "image" && kind != "voice" {
+		writeErr(w, 400, "kind 只能是 text / image / voice")
 		return
 	}
 	body := strings.TrimSpace(req.Body)
@@ -522,7 +524,25 @@ func handleAgentSend(w http.ResponseWriter, r *http.Request, u *User) {
 	metaStr := ""
 	cardKind := ""
 	expiresAt := int64(0)
-	if len(req.Meta) > 0 && string(req.Meta) != "null" {
+	if kind == "voice" {
+		// 语音（v0.61 AI 回语音）：和人在界面发语音同一套校验；meta 由服务端写，不收客户端 meta
+		if len(req.Meta) > 0 && string(req.Meta) != "null" {
+			writeErr(w, 400, "voice 消息不能自带 meta")
+			return
+		}
+		if !voiceBodyOK(body) || req.Duration <= 0 || req.Duration > 600000 {
+			writeErr(w, 400, "语音参数不对：body 要是自己店里 /uploads/ 的音频，duration 1-600000ms")
+			return
+		}
+		wave, ok := parseVoiceWave(req.Wave)
+		if !ok {
+			writeErr(w, 400, "wave 要是 JSON 数组（1-64 个 0-100 的数）")
+			return
+		}
+		mj, _ := json.Marshal(map[string]any{"voice": map[string]any{"ms": req.Duration, "wave": wave}})
+		metaStr = string(mj)
+	}
+	if kind != "voice" && len(req.Meta) > 0 && string(req.Meta) != "null" {
 		if len(req.Meta) > 2000 {
 			writeErr(w, 400, "meta 太大（上限 2000 字节）")
 			return

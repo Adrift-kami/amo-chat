@@ -814,3 +814,22 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .rec-send{flex:none;height:34px;padding:0 16px;border-radius:18px;border:none;background:var(--accent);color:#fff;font-size:14px}
 .rec-send:hover{background:var(--accent-strong)}
 .rec-send:active{transform:scale(.95)}
+
+/* ---------------- 话题（threads） ---------------- */
+.thread-chip{
+  align-self:flex-start;margin-top:4px;font-size:12.5px;color:var(--accent-ink);background:var(--accent-soft);
+  border:none;border-radius:999px;padding:3px 10px;cursor:pointer
+}
+.msg.me .thread-chip{align-self:flex-end}
+.thread-chip:hover{filter:brightness(.97)}
+.thread-root{border-left:3px solid var(--accent);padding-left:10px;margin-bottom:8px}
+.thread-msgs{display:flex;flex-direction:column;gap:10px;max-height:none}
+.tmsg{background:var(--panel-2);border-radius:12px;padding:7px 11px}
+.thread-root .tmsg{background:none;padding:0}
+.tmsg-top{display:flex;align-items:baseline;gap:8px;margin-bottom:2px}
+.tmsg-nick{font-size:13px;font-weight:600;color:var(--text)}
+.tmsg-time{font-size:11px;color:var(--muted)}
+.tmsg-body{font-size:14.5px;line-height:1.4;white-space:pre-wrap;word-break:break-word;color:var(--text)}
+.thread-input{display:flex;gap:8px;align-items:flex-end;margin-top:12px;position:sticky;bottom:0;background:var(--panel)}
+.thread-inp{flex:1;min-width:0;border:1px solid var(--line);border-radius:18px;padding:9px 12px;font-size:14.5px;resize:none;max-height:90px;background:var(--panel-2);color:var(--text)}
+.thread-send{flex:none;border-radius:18px;height:38px}

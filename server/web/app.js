@@ -28,6 +28,7 @@ const S = {
   replyTo: 0,        // 正在引用的消息 id
   editing: 0,        // 正在编辑的消息 id
   recording: false,   // 正在录音（语音条）
+  threadView: null,   // 话题面板开着时的 {room, root, rootMsg, msgs}
   agents: [],        // 我自己建的 AI（只有我能看到）
   friends: [],       // 我的好友
   requests: [],      // 别人申请加我的
@@ -460,6 +461,7 @@ function dropOptimistic(temp) {
 }
 
 function onIncoming(m) {
+  if (m.thread_root > 0) return onThreadMsg(m);   // 话题回复不进主聊天流，见 onThreadMsg
   const list = S.msgs[m.room] || (S.msgs[m.room] = []);
   if (m.temp) {
     const i = list.findIndex((x) => x.temp === m.temp);
@@ -483,6 +485,128 @@ function onIncoming(m) {
     updateJump();
   }
   renderRooms();
+}
+
+/* ---------------- 话题（threads，v0.61） ----------------
+   根消息留在主聊天流里，回复带 thread_root=根id 不进主聊天流（服务端 latestMessages/messagesAfter 都过滤了）。
+   根消息下面显示「💬 N 条回复」，点开面板看/回；面板就是 #sheet。 */
+
+function threadRow(m) {
+  const row = el('div', 'tmsg');
+  const top = el('div', 'tmsg-top');
+  top.appendChild(el('span', 'tmsg-nick', m.nick || '?'));
+  top.appendChild(el('span', 'tmsg-time', fmtTime(m.ts)));
+  row.appendChild(top);
+  let body = m.body || '';
+  if (m.revoked) body = '消息已撤回';
+  else if (m.kind === 'image') body = '[图片]';
+  else if (m.kind === 'file') body = '📎 ' + (m.file_name || '文件');
+  else if (m.kind === 'voice') {
+    const mj = parseMeta(m.meta) || {};
+    const vj = mj.voice || {};
+    body = '🎤 语音 ' + fmtVoiceMs(vj.ms || 0) + (vj.text ? '：' + vj.text : '');
+  }
+  row.appendChild(el('div', 'tmsg-body', body));
+  return row;
+}
+
+function onThreadMsg(m) {
+  const tv = S.threadView;
+  if (tv && tv.room === m.room && tv.root === m.thread_root) {
+    if (!tv.msgs.some((x) => x.id === m.id)) {
+      tv.msgs.push(m);
+      const c = $('#threadCount');
+      if (c) c.textContent = '回复（' + tv.msgs.length + '）';
+      // 面板开着时也要把主聊天流那个「N 条回复」徽标加上去（不然关掉面板数还是旧的）
+      const root = (S.msgs[m.room] || []).find((x) => x.id === m.thread_root);
+      if (root) {
+        root.thread_count = (root.thread_count || 0) + 1;
+        if (S.cur === m.room) rerenderMsgs();
+      }
+      const box = $('#threadMsgs');
+      if (box) {
+        const em = box.querySelector('.empty-sm');
+        if (em) em.remove();
+        box.appendChild(threadRow(m));
+        const card = document.querySelector('#sheet .sheet-card');
+        if (card) card.scrollTop = card.scrollHeight;
+        const b = $('#sheetBody');
+        if (b) b.scrollTop = b.scrollHeight;
+      }
+    }
+    return;
+  }
+  const list = S.msgs[m.room] || [];
+  const root = list.find((x) => x.id === m.thread_root);
+  if (root) {
+    root.thread_count = (root.thread_count || 0) + 1;
+    if (S.cur === m.room) rerenderMsgs();
+  }
+}
+
+async function openThread(rootMsg) {
+  const room = rootMsg.room || S.cur;
+  let d;
+  try {
+    d = await api('/api/messages?room=' + room + '&thread=' + rootMsg.id);
+  } catch (e) { toast(e.message); return; }
+  S.threadView = { room, root: rootMsg.id, rootMsg: d.root || rootMsg, msgs: d.messages || [], hasMore: !!d.has_more };
+  drawThreadSheet();
+}
+
+function drawThreadSheet() {
+  const tv = S.threadView;
+  if (!tv) return;
+  const body = el('div');
+  const rootBox = el('div', 'thread-root');
+  rootBox.appendChild(threadRow(tv.rootMsg));
+  body.appendChild(rootBox);
+  const cnt = el('div', 'sheet-sec', '回复（' + tv.msgs.length + '）');
+  cnt.id = 'threadCount';
+  body.appendChild(cnt);
+  const box = el('div', 'thread-msgs');
+  box.id = 'threadMsgs';
+  tv.msgs.forEach((m) => box.appendChild(threadRow(m)));
+  if (!tv.msgs.length) box.appendChild(el('div', 'empty-sm', '还没有人回复这个话题'));
+  body.appendChild(box);
+  if (tv.hasMore) {
+    const more = el('div', 'sheet-actions');
+    const mb = el('button', 'ghost', '加载更多回复');
+    mb.onclick = async () => {
+      const lastId = tv.msgs.length ? tv.msgs[tv.msgs.length - 1].id : 0;
+      try {
+        const d = await api('/api/messages?room=' + tv.room + '&thread=' + tv.root + '&after=' + lastId);
+        tv.msgs = tv.msgs.concat(d.messages || []);
+        tv.hasMore = !!d.has_more;
+        drawThreadSheet();
+        const b2 = $('#sheetBody'); if (b2) b2.scrollTop = b2.scrollHeight;
+      } catch (e) { toast(e.message); }
+    };
+    more.appendChild(mb);
+    body.appendChild(more);
+  }
+  const bar = el('div', 'thread-input');
+  const inp = document.createElement('textarea');
+  inp.rows = 1; inp.id = 'threadInput'; inp.className = 'thread-inp'; inp.placeholder = '在话题里回复…';
+  inp.oninput = () => { inp.style.height = 'auto'; inp.style.height = Math.min(90, inp.scrollHeight) + 'px'; };
+  const btn = el('button', 'ghost thread-send', '发送');
+  const doSendThread = () => {
+    const text = inp.value.trim();
+    if (!text) return;
+    if (!S.ws || S.ws.readyState !== 1) { toast('还没连上服务器'); return; }
+    wsSend({ t: 'send', room: tv.room, kind: 'text', body: text, temp: 'tt' + Date.now().toString(36), thread: tv.root });
+    inp.value = ''; inp.style.height = 'auto'; inp.focus();
+  };
+  btn.onclick = doSendThread;
+  inp.onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); doSendThread(); } };
+  bar.appendChild(inp); bar.appendChild(btn);
+  body.appendChild(bar);
+  openSheet('话题', body);
+  S.sheetKind = 'thread';
+  setTimeout(() => {
+    const b = $('#sheetBody');
+    if (b) b.scrollTop = b.scrollHeight;
+  }, 30);
 }
 
 function bumpRoomPreview(m) {
@@ -676,6 +800,7 @@ function updateChatHead() {
 
 async function openRoom(id) {
   cancelRec();               // 录音中切会话：直接作废（含还在等权限的那次）
+  if (S.threadView) { S.threadView = null; if (S.sheetKind === 'thread' && !$('#sheet').classList.contains('hidden')) closeSheet(); }
   S.cur = id;
   hideMention();
   clearCompose();
@@ -884,6 +1009,11 @@ function msgNode(m, prev, animate) {
     }
   }
 
+  if (!m.revoked && m.kind !== 'system' && !m.thread_root && m.thread_count > 0) {
+    const chip = el('div', 'thread-chip', '💬 ' + m.thread_count + ' 条回复');
+    chip.onclick = (e) => { e.stopPropagation(); openThread(m); };
+    w.appendChild(chip);
+  }
   wrap.appendChild(w);
   bindMsgActions(wrap, b, m);
   return wrap;
@@ -1747,6 +1877,7 @@ $('#sheet').onclick = (e) => { if (e.target.id === 'sheet') closeSheet(); };
 
 function closeSheet() {
   S.sheetKind = '';
+  if (S.threadView && S.threadView._sheetClosed !== true) S.threadView = null;
   $('#sheet').classList.add('hidden');
   $('#sheetFoot').innerHTML = '';
   $('#sheetFoot').classList.add('hidden');
@@ -2872,6 +3003,7 @@ function openMsgMenu(m, x, y) {
   if (!m.revoked) add('↩', '回复', false, () => setReply(m));
   if (!m.revoked && m.kind === 'text') add('⧉', '复制', false, () => copyText(m.body));
   if (!m.revoked && m.id) add('🔗', '复制链接', false, () => copyText(msgLink(m)));
+  if (!m.revoked && m.id && !m.thread_root && m.kind !== 'system') add('💬', m.thread_count ? '看话题（' + m.thread_count + '）' : '话题里回复', false, () => openThread(m));
   if (!m.revoked && mine && m.kind === 'text') add('✎', '编辑', false, () => startEdit(m));
   if (!m.revoked && mine) add('⌫', '撤回', true, () => doRevoke(m));
   if (!menu.children.length) return;
@@ -2962,6 +3094,20 @@ function copyText(t) {
 
 /* 服务端发来的消息变更（编辑 / 撤回） */
 function onPatch(m) {
+  // 话题面板里的那条（编辑/撤回）也要跟着变；只重画面板、不丢正在打字的输入
+  if (m.thread_root > 0 && S.threadView && S.threadView.room === m.room && S.threadView.root === m.thread_root) {
+    const i = S.threadView.msgs.findIndex((x) => x.id === m.id);
+    if (i >= 0) {
+      S.threadView.msgs[i] = m;
+      const inp = $('#threadInput');
+      const keep = inp ? inp.value : '';
+      const wasFocus = inp && document.activeElement === inp;
+      drawThreadSheet();
+      const inp2 = $('#threadInput');
+      if (inp2) { inp2.value = keep; if (wasFocus) inp2.focus(); }
+    }
+    return;
+  }
   const list = S.msgs[m.room];
   if (!list) return;
   const i = list.findIndex((x) => x.id === m.id);

@@ -6,6 +6,32 @@
 
 ---
 
+## 0.61 - 2026-12-15
+
+### AI 回语音（TTS 语音条）+ 话题（threads）
+
+- **AI 回语音**
+  - 服务端：`POST /api/agent/send` 支持 `kind:"voice"`（Duration/Wave 字段；`voiceBodyOK` + 1–600000ms + parseVoiceWave；voice 不收 meta；
+    写 `meta.voice{ms,wave}`、origin=agent、支持 reply_to）；`/api/upload` 本来就认 agent token
+  - bridge：`[[VOICE]] 行内内容` 协议（最多 2 条）：`tts_synthesize`（`AMO_TTS_CMD` 或 `D:mo-voice	ts_bridge.bat` 云夏，临时 txt 清掉、失败清 ogg）
+    → `pcm_measure`（ffmpeg 解码 16k 单声道 PCM → 时长 + 48 点 RMS 归一化波形）→ `upload_file`（multipart 带 agent token）→ 发语音条；
+    VOICE 行从回答抠掉；只剩 VOICE 且一条都没发出去 → 改发文字说明（不静默吞）；`build_prompt` 里语音触发时提示可用 [[VOICE]]
+  - 前端不用改（AI 语音条就是普通 kind=voice 气泡）
+- **话题 threads**
+  - 表：`messages.thread_root`（0=主聊天流）+ `idx_messages_thread` 索引（migrate 里补列后建）
+  - `msgSelect` 加 thread_root 与 thread_count 子查询（scanMessages 同步）；`latestMessages`/`messagesAfter`/`messagesAround`/**`userRooms` 的 4 个 last_* 子查询与未读计数**、
+    `searchMessagesFiltered`、`agentFeed`、`recentMessages` 全部过滤 `thread_root=0`（话题回复不改预览/未读/搜索/AI 上下文）
+  - `GET /api/messages?room=&thread=<根id>&after=` → `{messages, root, has_more}`（一次 200，支持游标分页；校验根在本房间/未撤回/入群之后）
+  - WS `send` 加 `thread`：校验根（同房间、未撤回、根自己不在话题里、入群之后）否则丢弃；落库后 `m.thread_root` 随 `msg` 广播
+  - 前端：根气泡下 `.thread-chip`「💬 N 条回复」+ 消息菜单「话题里回复/看话题（N）」→ 话题面板（根 + 回复列表 + 底部输入；「加载更多回复」）；
+    话题回复不进主列表（onIncoming → onThreadMsg：面板开着就追加 + 更新计数，否则只 +1 徽标）；`onPatch` 同步面板里的编辑/撤回；切会话关面板；首条回复清空态
+  - 规则写明：**话题目前是人和人聊，AI 不参与**（话题回复不进 poll/上下文，也不路由）——在主线里 @ 它
+- 测试：`tests/thread_voice_test.py` **26 / 26**（话题收发/主流程过滤/thread_count/分页 after/has_more/跨房与脏话题拒绝/预览不被话题顶掉/搜索不含话题回复/
+  agent kind=voice 5 种校验/真 TTS [[VOICE]] 端到端合成→上传→收语音条（ms>500、48 点波形））；回归 smoke 20 / extras 46 / voice 15 全过；
+  Playwright 截图确认主列表徽标、话题面板、发回复后计数 2→3
+- codex 复审 review-061：P1×5（userRooms 未读/预览、话题 200 条无分页、onPatch 不管话题、搜索返回话题回复点不开、agent 把话题回复当普通消息）+
+  P2×4（空态不消失、TTS 全失败吞回答、thread_root 缺索引、文档）全部已修
+
 ## 0.60 - 2026-12-15
 
 ### 一批小功能：定时活 / AI 记忆本 / 永久链接 / 搜索过滤器 / 电脑上下线提示

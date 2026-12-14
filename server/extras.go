@@ -420,7 +420,7 @@ func messagesAround(roomID, userID, around int64, n int) ([]Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? ORDER BY m.id ASC LIMIT ?`, jm, roomID, around, n)
+	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? AND m.thread_root=0 ORDER BY m.id ASC LIMIT ?`, jm, roomID, around, n)
 	if err != nil {
 		return nil, err
 	}
@@ -429,6 +429,26 @@ func messagesAround(roomID, userID, around int64, n int) ([]Message, error) {
 		return nil, err
 	}
 	return append(before, aft...), nil
+}
+
+// threadMessages 某个话题根下面的回复（时间正序；after=上一页最后一条 id，0=从头）
+func threadMessages(roomID, userID, rootID, after int64, limit int) ([]Message, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	jm := joinMsg(roomID, userID)
+	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.thread_root=? AND m.id>? ORDER BY m.id ASC LIMIT ?`,
+		jm, roomID, rootID, maxInt64(after, jm), limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanMessages(rows)
+}
+
+// setThreadRoot 把刚插入的回复挂到话题根下面
+func setThreadRoot(msgID, rootID int64) error {
+	_, err := db.Exec(`UPDATE messages SET thread_root=? WHERE id=?`, rootID, msgID)
+	return err
 }
 
 /* ======================= 搜索过滤器（from:/in:/has:） ======================= */
@@ -471,7 +491,7 @@ func searchMessagesFiltered(userID int64, f searchFilter, roomID int64, limit in
 	case "voice", "audio":
 		kindCond = "m.kind='voice'"
 	}
-	where := []string{"m.revoked=0", "m.id > mem.join_msg", kindCond}
+	where := []string{"m.revoked=0", "m.id > mem.join_msg", "m.thread_root=0", kindCond} // 话题里的回复暂不参与搜索
 	args := []any{userID}
 	if f.Kw != "" {
 		where = append(where, "m.body LIKE ? ESCAPE '\\'")

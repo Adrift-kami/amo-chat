@@ -224,3 +224,12 @@ POST /api/agent/transcribe  {"id": 123, "text": "转写文字"}   # 只认 kind=
 - AI 可以给自己记笔记（`[[REMEMBER]] 内容` 单独一行，bridge 会抠出来调 `POST /api/agent/notes {text, mode:"append"}`，不会发进聊天）
 - `GET /api/agent/notes` 看自己的笔记；`POST /api/agent/notes {text, mode:"append"|"replace"}`（append 单条 ≤500 字、总 ≤4000，满了丢最老）
 - 笔记会出现在 `/api/agent/context` 的 `prompt_hint` 里（「你自己记下的笔记…」）；主人也能在「管理 AI → 记忆本」里看/改/清空
+
+## 发语音条（v0.61）
+
+- `POST /api/agent/send {room, kind:"voice", body:"/uploads/….ogg", duration:毫秒, wave:"[48 个 0-100]", reply_to?}`
+  （`/api/upload` 也认 agent token；voice 不能自带 meta，ms/wave 服务端校验后写进 `meta.voice`）
+- bridge 里的现成协议：回答里单独一行 `[[VOICE]] 要说的话`（≤200 字）→ 本机 TTS 合成 ogg（`AMO_TTS_CMD` 或本机 `D:mo-voice	ts_bridge.bat`）→
+  量时长/波形（ffmpeg）→ 上传 → 发语音条（这一行从文字回答里抠掉；最多一次回 2 条；TTS 不可用就改发一句文字说明）
+- 话题（threads）目前是**人和人**用的：话题回复不进 AI 的 poll/上下文，AI 不参与话题；在主线里 @ 它
+

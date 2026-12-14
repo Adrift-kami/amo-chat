@@ -31,6 +31,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -60,10 +61,13 @@ CHOICE_RE = re.compile(r"\[\[CHOICE\]\]\s*(.+)")
 # 记忆本协议：模型想让「以后的自己」记住什么（主人偏好/教训/约定），单独输出一行 `[[REMEMBER]] 内容`；
 # bridge 抠出来存到服务端（/api/agent/notes），不发给对方，以后每次 context 的 prompt_hint 都会带上。
 REMEMBER_RE = re.compile(r"\[\[REMEMBER\]\][ \t]*(\S.*)")  # 只吃同一行的内容：光写个标记不能把下一行吞成笔记
+# 语音回复协议（v0.61）：单独一行 `[[VOICE]] 要说的话` → 用本机 TTS 合成一条语音条发出去（这不是文字，不进回答正文）
+VOICE_RE = re.compile(r"\[\[VOICE\]\][ \t]*(\S.*)")
 APPROVAL_HINT = ("（要做不可逆操作——删文件/覆盖/git reset——先单独输出一行："
                  "[[ASK]] 要做什么 | 允许 | 拒绝，然后停下等我确认；"
                  "要让人在几个选项里挑一个，就单独一行 [[CHOICE]] 问题 | 选项1 | 选项2，然后停下；"
                  "要长期记住一件事（主人的偏好、教训、约定），单独一行 [[REMEMBER]] 内容（不会发给对方，存进你的笔记，以后每次都会带上）；"
+                 "要用语音回（对方发语音/明确想听声音时），单独一行 [[VOICE]] 要说的话（≤200 字，会变成一条语音条，别再把同样的话写成文字）；"
                  "其余情况别写这几行。）")
 
 SPLIT = 3800       # 服务端 maxBodyLen = 4000 字符（rune），切分留点余量
@@ -197,6 +201,109 @@ def transcribe_voice(base, url, token=""):
                 os.remove(path)
             except OSError:
                 pass
+
+
+# ---------------------------------------------------------------- 语音回复（本机 TTS）
+
+# [[VOICE]] 行 → 合成 ogg → 量时长/波形（ffmpeg 解码 PCM）→ 上传 → POST /api/agent/send kind=voice。
+# TTS 命令：AMO_TTS_CMD 环境变量（后面追加 文本文件 输出文件 音色 三个参数）> 本机 D:\amo-voice\tts_bridge.bat（edge-tts 云夏）。
+# 两者都没有就跳过语音（记日志），不影响文字回答。
+
+
+def tts_synthesize(text):
+    """文字 → 临时 ogg 路径；TTS 不可用/失败返回 ""（临时 txt 自己会清掉，ogg 由调用方删）。"""
+    tts_text = (text or "").strip()
+    if not tts_text:
+        return ""
+    voice = os.environ.get("AMO_TTS_VOICE") or "zh-CN-YunxiaNeural"
+    fd, txt = tempfile.mkstemp(suffix=".txt", prefix="amo-tts-")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(tts_text)
+    out = txt[:-4] + ".ogg"
+    custom = os.environ.get("AMO_TTS_CMD") or ""
+    bat = r"D:\amo-voice\tts_bridge.bat"
+    if custom:
+        argv = shlex.split(custom) + [txt, out, voice]
+    elif os.path.exists(bat):
+        argv = ["cmd", "/c", bat, txt, out, voice]
+    else:
+        argv = None
+    ok = ""
+    if argv:
+        try:
+            subprocess.run(argv, timeout=90, capture_output=True, stdin=subprocess.DEVNULL)
+            if os.path.exists(out) and os.path.getsize(out) > 800:
+                ok = out
+            else:
+                print("TTS 没生成语音文件", file=sys.stderr)
+        except Exception as e:
+            print("TTS 失败：%s: %s" % (type(e).__name__, e), file=sys.stderr)
+    try:
+        os.remove(txt)
+    except OSError:
+        pass
+    if not ok and os.path.exists(out):
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+    return ok
+
+
+def pcm_measure(path):
+    """ffmpeg 解码成 16k 单声道 PCM → (时长毫秒, 48 点 0-100 波形)；没 ffmpeg/解码失败 → (0, [])。"""
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return 0, []
+    try:
+        p = subprocess.run([ff, "-v", "error", "-i", path, "-f", "s16le", "-ac", "1", "-ar", "16000", "-"],
+                           capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        raw = p.stdout
+    except Exception:
+        return 0, []
+    n = len(raw) // 2
+    if n < 1600:                      # <0.1 秒当没合出来
+        return 0, []
+    ms = int(n * 1000 / 16000)
+    import array
+    import math
+    samples = array.array("h")
+    samples.frombytes(raw[:n * 2])
+    wave = []
+    for i in range(48):
+        a = i * n // 48
+        b = max(a + 1, (i + 1) * n // 48)
+        seg = samples[a:b]
+        e = sum(v * v for v in seg) / max(1, len(seg))
+        wave.append(min(100, max(4, round(math.sqrt(e) / 32768.0 * 260))))
+    mx = max(wave) or 1
+    wave = [max(4, round(x * 100 / mx)) for x in wave]
+    return ms, wave
+
+
+def upload_file(base, token, path, name="voice.ogg"):
+    """multipart 上传附件（/api/upload 也认 agent token）→ 返回 /uploads/... 地址；失败返回 ""。"""
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return ""
+    boundary = "----amoBridge" + base64.b16encode(os.urandom(8)).decode()
+    ctype = "audio/ogg" if name.endswith(".ogg") else "application/octet-stream"
+    body = b"".join([
+        ("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
+         % (boundary, name, ctype)).encode(),
+        data,
+        ("\r\n--%s--\r\n" % boundary).encode(),
+    ])
+    rq = urllib.request.Request(base + "/api/upload", data=body, method="POST", headers={
+        "Authorization": "Bearer " + token, "Content-Type": "multipart/form-data; boundary=" + boundary})
+    try:
+        with urllib.request.urlopen(rq, timeout=60) as r:
+            d = json.loads(r.read() or b"{}")
+        return str(d.get("url") or "")
+    except Exception as e:
+        print("上传语音失败：%s: %s" % (type(e).__name__, e), file=sys.stderr)
+        return ""
 
 
 # ---------------------------------------------------------------- 文本工具
@@ -815,6 +922,11 @@ class Agent:
 
         # 记忆本协议：[[REMEMBER]] 行存进笔记，从回答里抠掉（先于 ASK/CHOICE 处理，免得占正文）
         answer = self._take_remember(answer)
+        # 语音回复协议：[[VOICE]] 行合成本机语音条发出去（v0.61）
+        answer = self._take_voice(room, m, answer)
+        if not answer:
+            self.log("[%s]" % self.name, "← %s 用时 %.1fs（只回了语音）" % (where, cost))
+            return
 
         # 审批协议：输出里有 [[ASK]] 就不直接执行，先让人点头
         ask = ASK_RE.search(answer)
@@ -904,6 +1016,46 @@ class Agent:
                 self.log("[%s]" % self.name, "内部错误 %s: %s" % (type(e).__name__, e))
 
     # ---------- 过滤 + 分发
+
+    def _take_voice(self, room, m, answer):
+        """[[VOICE]] 行 → 本机 TTS 合成语音条发出去（最多 2 条）；返回去掉这些行的正文（可能为空）。"""
+        vs = [x.strip() for x in VOICE_RE.findall(answer or "") if x.strip()]
+        if not vs:
+            return answer
+        sent = 0
+        for text in vs[:2]:
+            out = tts_synthesize(text[:200])
+            if not out:
+                self.log("[%s]" % self.name, "TTS 不可用，这条语音没发出去")
+                continue
+            try:
+                ms, wave = pcm_measure(out)
+                if ms < 200 or not wave:
+                    self.log("[%s]" % self.name, "合出来的语音量不出时长，跳过")
+                    continue
+                url = upload_file(self.base, self.token, out, "voice.ogg")
+                if not url:
+                    self.log("[%s]" % self.name, "语音上传失败")
+                    continue
+                d = amo(self.base, self.token, "/api/agent/send", {
+                    "room": room, "kind": "voice", "body": url, "reply_to": m.get("id") or 0,
+                    "duration": ms, "wave": json.dumps(wave)})
+                if d.get("error"):
+                    self.log("[%s]" % self.name, "语音发送失败：%s" % d["error"])
+                else:
+                    sent += 1
+                    self.log("[%s]" % self.name, "→ 发了一条语音（%d ms）：%s" % (ms, clip(text, 40)))
+            finally:
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+        rest = chr(10).join(ln for ln in (answer or "").splitlines() if not VOICE_RE.search(ln)).strip()
+        if not rest and sent == 0:
+            # 回答只有 [[VOICE]] 行、语音又一条都没合成/发出去：总得让用户看到点东西（别静默吞掉）
+            self.log("[%s]" % self.name, "语音没发出去，改发文字说明")
+            return "（这条本想发语音，但语音没合成/发出去。）"
+        return rest
 
     def _take_remember(self, answer):
         """抠出所有 [[REMEMBER]] 行 → POST /api/agent/notes；返回去掉这些行的正文。"""
@@ -1485,6 +1637,8 @@ class Agent:
                 m.get("nick") or "有人", body, APPROVAL_HINT)
             if m.get("read_outside"):
                 p += "\n" + READ_OUTSIDE_WARN
+            if m.get("is_voice"):
+                p += "\n（对方这条是语音发来的，上面是转写；想用声音回就按 [[VOICE]] 规则。）"
             return p
 
         if m.get("room_kind") != "group":

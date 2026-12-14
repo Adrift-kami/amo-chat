@@ -214,25 +214,25 @@ func (u *User) IsAdmin() bool { return u != nil && u.Role == "admin" }
 func (u *User) IsAgent() bool { return u != nil && u.Role == "agent" }
 
 type Room struct {
-	ID           int64  `json:"id"`
-	Name         string `json:"name"`
-	Kind         string `json:"kind"` // group | dm
-	Owner        int64  `json:"owner"`
-	AutoRoute    bool   `json:"auto_route,omitempty"`    // 群选项：没人 @ 时也让 AI 判断要不要接话（默认关）
-	Description  string `json:"description,omitempty"`   // 群描述
-	OwnerOnly    bool   `json:"owner_only,omitempty"`    // 群选项：仅群主可改设置
-	SlowInterval int    `json:"slow_interval,omitempty"` // 群选项：慢速模式窗口秒数（0=关）
-	SlowMax      int    `json:"slow_max,omitempty"`      // 群选项：窗口内最多几条
+	ID           int64   `json:"id"`
+	Name         string  `json:"name"`
+	Kind         string  `json:"kind"` // group | dm
+	Owner        int64   `json:"owner"`
+	AutoRoute    bool    `json:"auto_route,omitempty"`    // 群选项：没人 @ 时也让 AI 判断要不要接话（默认关）
+	Description  string  `json:"description,omitempty"`   // 群描述
+	OwnerOnly    bool    `json:"owner_only,omitempty"`    // 群选项：仅群主可改设置
+	SlowInterval int     `json:"slow_interval,omitempty"` // 群选项：慢速模式窗口秒数（0=关）
+	SlowMax      int     `json:"slow_max,omitempty"`      // 群选项：窗口内最多几条
 	Admins       []int64 `json:"admins,omitempty"`        // 群管理员 user id（不含群主）
-	LastBody   string `json:"last_body"`
-	LastFile   string `json:"last_file,omitempty"` // 最后一条是文件时，带上文件名
-	LastKind   string `json:"last_kind"`
-	LastTs     int64  `json:"last_ts"`
-	Unread     int64  `json:"unread"`
-	PeerID     int64  `json:"peer_id,omitempty"`
-	PeerNick   string `json:"peer_nick,omitempty"`
-	PeerAvatar string `json:"peer_avatar,omitempty"`
-	Members    []User `json:"members,omitempty"`
+	LastBody     string  `json:"last_body"`
+	LastFile     string  `json:"last_file,omitempty"` // 最后一条是文件时，带上文件名
+	LastKind     string  `json:"last_kind"`
+	LastTs       int64   `json:"last_ts"`
+	Unread       int64   `json:"unread"`
+	PeerID       int64   `json:"peer_id,omitempty"`
+	PeerNick     string  `json:"peer_nick,omitempty"`
+	PeerAvatar   string  `json:"peer_avatar,omitempty"`
+	Members      []User  `json:"members,omitempty"`
 }
 
 type Message struct {
@@ -265,6 +265,10 @@ type Message struct {
 	// app=人在界面手打 | agent=AI 发的 | card=点了选择卡 | system=服务端生成。
 	// 只有 app 的字算「本人要求」，其余在给模型的提示里只当资料。
 	Origin string `json:"origin,omitempty"`
+	// 话题（v0.61）：ThreadRoot>0 = 这条是那个根消息下面的话题回复（不进主聊天流）
+	ThreadRoot int64 `json:"thread_root,omitempty"`
+	// ThreadCount 只有根消息才有：这个话题下面有几条回复
+	ThreadCount int `json:"thread_count,omitempty"`
 }
 
 // SearchHit 是搜索命中的一条消息（带房间信息，方便前端跳转）
@@ -310,6 +314,7 @@ func migrate() error {
 		{"file_expired", `ALTER TABLE messages ADD COLUMN file_expired INTEGER NOT NULL DEFAULT 0`},
 		{"meta", `ALTER TABLE messages ADD COLUMN meta TEXT NOT NULL DEFAULT ''`},
 		{"origin", `ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'app'`},
+		{"thread_root", `ALTER TABLE messages ADD COLUMN thread_root INTEGER NOT NULL DEFAULT 0`},
 	}
 	for _, a := range alter {
 		if have[a.col] {
@@ -319,6 +324,10 @@ func migrate() error {
 			return fmt.Errorf("migrate messages.%s: %w", a.col, err)
 		}
 		log.Printf("migrate: messages.%s 已补上", a.col)
+	}
+	// 话题回复计数子查询靠这个索引（老库补完列才能建）
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_root, id)`); err != nil {
+		return fmt.Errorf("migrate messages thread index: %w", err)
 	}
 
 	// users.role
@@ -830,8 +839,8 @@ type agentMsg struct {
 	Body     string `json:"body"`
 	Ts       int64  `json:"ts"`
 	Mine     bool   `json:"mine"`
-	ReplyTo  int64  `json:"reply_to"`   // 引用的是哪条（卡片按钮点击会带）
-	Origin   string `json:"origin"`     // app | agent | card | system（见 Message.Origin）
+	ReplyTo  int64  `json:"reply_to"` // 引用的是哪条（卡片按钮点击会带）
+	Origin   string `json:"origin"`   // app | agent | card | system（见 Message.Origin）
 	// 从 meta 里摘出来的两个标记（给 bridge / context 用）
 	ReadOutside bool   `json:"read_outside,omitempty"` // 这条是读过外网的 AI 说的
 	ViaAgent    string `json:"via_agent,omitempty"`    // 被哪个 agent @ 来的
@@ -872,7 +881,7 @@ func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
 		JOIN rooms r ON r.id=m.room_id
 		JOIN members mem ON mem.room_id=m.room_id AND mem.user_id=?
 		JOIN users u ON u.id=m.user_id
-		WHERE m.id>? AND m.id>mem.join_msg AND m.revoked=0
+		WHERE m.id>? AND m.id>mem.join_msg AND m.revoked=0 AND m.thread_root=0
 		ORDER BY m.id ASC LIMIT ?`, userID, after, limit)
 	if err != nil {
 		return nil, after
@@ -912,7 +921,7 @@ func recentMessages(roomID int64, n int, afterID int64) []agentMsg {
 		FROM messages m
 		JOIN rooms r ON r.id=m.room_id
 		JOIN users u ON u.id=m.user_id
-		WHERE m.room_id=? AND m.kind IN ('text','voice') AND m.revoked=0 AND m.id>?
+		WHERE m.room_id=? AND m.kind IN ('text','voice') AND m.revoked=0 AND m.thread_root=0 AND m.id>?
 		ORDER BY m.id DESC LIMIT ?`, roomID, afterID, n)
 	if err != nil {
 		return nil
@@ -1307,11 +1316,11 @@ func findRoomByDMKey(key string) (int64, error) {
 // userRooms 返回带未读数和最后一条消息的房间列表
 func userRooms(userID int64) ([]Room, error) {
 	q := `SELECT r.id, r.name, r.kind, r.owner, r.auto_route, r.description, r.owner_only, r.slow_interval, r.slow_max,
-	  COALESCE((SELECT CASE WHEN m.revoked<>0 THEN '消息已撤回' WHEN m.kind='voice' THEN '[语音]' ELSE m.body END FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_body,
-	  COALESCE((SELECT m.file_name FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_file,
-	  COALESCE((SELECT m.kind  FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_kind,
-	  COALESCE((SELECT m.created_at FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),0) AS last_ts,
-	  (SELECT COUNT(*) FROM messages m WHERE m.room_id=r.id AND m.id > mem.last_read AND m.id > mem.join_msg AND m.user_id<>?) AS unread
+	  COALESCE((SELECT CASE WHEN m.revoked<>0 THEN '消息已撤回' WHEN m.kind='voice' THEN '[语音]' ELSE m.body END FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg AND m.thread_root=0 ORDER BY m.id DESC LIMIT 1),'') AS last_body,
+	  COALESCE((SELECT m.file_name FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg AND m.thread_root=0 ORDER BY m.id DESC LIMIT 1),'') AS last_file,
+	  COALESCE((SELECT m.kind  FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg AND m.thread_root=0 ORDER BY m.id DESC LIMIT 1),'') AS last_kind,
+	  COALESCE((SELECT m.created_at FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg AND m.thread_root=0 ORDER BY m.id DESC LIMIT 1),0) AS last_ts,
+	  (SELECT COUNT(*) FROM messages m WHERE m.room_id=r.id AND m.id > mem.last_read AND m.id > mem.join_msg AND m.user_id<>? AND m.thread_root=0) AS unread
 	FROM rooms r JOIN members mem ON mem.room_id=r.id AND mem.user_id=?
 	WHERE mem.hidden=0
 	ORDER BY last_ts DESC, r.id DESC`
@@ -1503,7 +1512,9 @@ func searchMessages(userID int64, q string, roomID int64, limit int) ([]SearchHi
 const msgSelect = `SELECT m.id,m.room_id,m.user_id,m.kind,m.body,m.file_name,m.file_size,m.created_at,
 m.revoked,m.revoked_at,m.edited_at,m.reply_to,m.file_expired,m.meta,m.origin,
 u.nickname,u.avatar,
-	COALESCE(rq.body,''),COALESCE(rqu.nickname,''),COALESCE(rq.kind,''),COALESCE(rq.revoked,0)
+	COALESCE(rq.body,''),COALESCE(rqu.nickname,''),COALESCE(rq.kind,''),COALESCE(rq.revoked,0),
+	m.thread_root,
+	(SELECT COUNT(*) FROM messages t WHERE t.thread_root=m.id AND t.revoked=0)
 	FROM messages m JOIN users u ON u.id=m.user_id
 	LEFT JOIN messages rq ON rq.id=m.reply_to AND rq.id>?
 	LEFT JOIN users rqu ON rqu.id=rq.user_id `
@@ -1515,7 +1526,8 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 		var m Message
 		if err := rows.Scan(&m.ID, &m.Room, &m.User, &m.Kind, &m.Body, &m.FileName, &m.FileSize, &m.Ts,
 			&m.Revoked, &m.RevokedAt, &m.EditedAt, &m.ReplyTo, &m.FileExpired, &m.Meta, &m.Origin,
-			&m.Nick, &m.Avatar, &m.ReplyBody, &m.ReplyNick, &m.ReplyKind, &m.ReplyGone); err != nil {
+			&m.Nick, &m.Avatar, &m.ReplyBody, &m.ReplyNick, &m.ReplyKind, &m.ReplyGone,
+			&m.ThreadRoot, &m.ThreadCount); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -1540,7 +1552,7 @@ func maxInt64(a, b int64) int64 {
 func latestMessages(roomID, userID int64, before int64, limit int) ([]Message, error) {
 	jm := joinMsg(roomID, userID)
 	if before <= 0 {
-		rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? ORDER BY m.id DESC LIMIT ?`, jm, roomID, jm, limit)
+		rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? AND m.thread_root=0 ORDER BY m.id DESC LIMIT ?`, jm, roomID, jm, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -1554,7 +1566,7 @@ func latestMessages(roomID, userID int64, before int64, limit int) ([]Message, e
 		}
 		return ms, nil
 	}
-	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id<? AND m.id>? ORDER BY m.id DESC LIMIT ?`, jm, roomID, before, jm, limit)
+	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id<? AND m.id>? AND m.thread_root=0 ORDER BY m.id DESC LIMIT ?`, jm, roomID, before, jm, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1571,7 +1583,7 @@ func latestMessages(roomID, userID int64, before int64, limit int) ([]Message, e
 func messagesAfter(roomID, userID int64, after int64) ([]Message, error) {
 	jm := joinMsg(roomID, userID)
 	after = maxInt64(after, jm)
-	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? ORDER BY m.id ASC LIMIT 200`, jm, roomID, after)
+	rows, err := db.Query(msgSelect+`WHERE m.room_id=? AND m.id>? AND m.thread_root=0 ORDER BY m.id ASC LIMIT 200`, jm, roomID, after)
 	if err != nil {
 		return nil, err
 	}

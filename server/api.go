@@ -702,6 +702,27 @@ func handleMessages(w http.ResponseWriter, r *http.Request, u *User) {
 	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 && n <= 200 {
 		limit = n
 	}
+	// thread：某个话题下面的回复（不含根消息本身；根从 root 字段单独给）
+	if root, _ := strconv.ParseInt(q.Get("thread"), 10, 64); root > 0 {
+		_, rroom, _, rrev, rerr := messageOwner(root)
+		if rerr != nil || rroom != roomID || rrev != 0 || root <= joinMsg(roomID, u.ID) {
+			writeErr(w, 404, "没有这个话题")
+			return
+		}
+		after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
+		ms, err := threadMessages(roomID, u.ID, root, after, 200)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		out := map[string]any{"messages": ms, "has_more": len(ms) == 200}
+		if after == 0 {
+			rm, _ := messageByID(root)
+			out["root"] = rm
+		}
+		writeJSON(w, 200, out)
+		return
+	}
 	if after > 0 {
 		ms, err := messagesAfter(roomID, u.ID, after)
 		if err != nil {

@@ -59,6 +59,7 @@ type wsIn struct {
 	FileSize int64  `json:"file_size"`
 	Duration int    `json:"duration"` // 语音时长（毫秒，只对 kind=voice 有意义）
 	Wave     string `json:"wave"`     // 语音波形：JSON 数组字符串，48 个 0-100 的整数
+	Thread   int64  `json:"thread"`   // 发到哪个话题下面（根消息 id；0=主聊天流）
 }
 
 // 语音消息的附件只能是这些音频后缀（前端上传的就是 webm/ogg/m4a，其余是兜底）
@@ -494,6 +495,19 @@ func (c *Client) onSend(in wsIn) {
 		}
 		voiceMetaStr = string(mj)
 	}
+	// 话题：只能挂在本房间、自己看得到的「根消息」下面（根不能在话题里，也不认入群前的）
+	threadRoot := int64(0)
+	if in.Thread > 0 {
+		_, trom, _, trev, terr := messageOwner(in.Thread)
+		var tparent int64
+		if terr == nil {
+			_ = db.QueryRow(`SELECT thread_root FROM messages WHERE id=?`, in.Thread).Scan(&tparent)
+		}
+		if terr != nil || trom != in.Room || trev != 0 || tparent != 0 || in.Thread <= joinMsg(in.Room, c.u.ID) {
+			return
+		}
+		threadRoot = in.Thread
+	}
 	// 按人限速（跨连接）：msgPace 是每条连接的，重连就清零；
 	// 这道按 user id 算，换成重连也绕不过去。
 	if !userMsgLimiter.allow("u:"+itoa(c.u.ID), 150, time.Minute) {
@@ -582,6 +596,10 @@ func (c *Client) onSend(in wsIn) {
 	m.Nick = c.u.Nickname
 	m.Avatar = c.u.Avatar
 	m.Temp = in.Temp
+	if threadRoot > 0 {
+		_ = setThreadRoot(m.ID, threadRoot)
+		m.ThreadRoot = threadRoot
+	}
 	unhideRoom(in.Room) // 被我"删除聊天"的房间，来新消息要冒回来
 	b, _ := json.Marshal(map[string]any{"t": "msg", "m": m})
 	c.hub.broadcastRoom(in.Room, b)
