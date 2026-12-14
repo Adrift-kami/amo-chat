@@ -6,6 +6,27 @@
 
 ---
 
+## 0.53 - 2026-12-15
+
+### 底部导航（聊天 / 动态）+ 发起聊天的 ＋ 挪到大标题栏（照 Element X、agentes-chat 的位置）
+
+卡密反馈两点：建群的加号太突兀、动态不该是会话列表里一条像聊天的入口。对照参考项目后改成：
+
+- **底部导航栏**（只有手机端）：照 **Element X** `features/home/.../HomeView.kt` 的 `HomeBottomBar`
+  + **agentes-chat** 手机端 `features/tabs/SystemTabBar.tsx` 的 Material 3 导航栏：
+  图标在上、12px label 在下、选中项图标后有 tonal 药丸 indicator（`--accent-soft`）、字重 500→600、颜色 muted→text；
+  高度 58px + `safe-area-inset-bottom`、毛玻璃白底、上沿一条 `--line`；两个 tab：**聊天**（角标 = 所有会话未读之和）
+  / **动态**（角标 = 动态未读）；聊天打开时整条隐藏（`body.chat-open`）；未登录不显示（`#app.hidden ~ #tabbar`）；
+  选中项带 `aria-current="page"`。
+- **「动态」改成独立 tab**：删掉会话列表顶部那条 `.m-entry` 入口行（以前点开还是盖住全屏、带返回键、像聊天页）；
+  现在点底部「动态」就是页面本身，#moments 与 tabbar 同层（tabbar z 35 > moments z 30），桌面端保留 ✦ 入口 + 返回键。
+- **发起聊天的 ＋**：手机端那颗右下角黑色大 FAB（`#btnNew`）删掉，改成**大标题「聊天」右侧的圆形 tonal 按钮**
+  （照 **agentes-chat** 手机端：大标题栏右侧的「+ / Novo」动作；tailchat 是左侧导航栏里一个绿色的「创建群组」项，
+  我们没左侧栏，取了 agentes 那个位置）。桌面端侧栏右侧那颗 ＋ 同样收进大标题行。
+- 验证：本地 playwright 截图（420×900）看过 4 张（列表 / 动态 tab / 群聊内底栏隐藏 / 桌面视口）；
+  `node --check` 通过；codex 复审（review-053）P1×1 + P2×2 已修（未登录时底栏仍显示 → `#app.hidden ~ #tabbar`；
+  `.side-foot` 被底栏盖住 → 手机端 padding 让位；tab 补 `aria-current`）。
+
 ## 0.52 - 2026-12-15
 
 ### 群设置面板（照 tailchat 群组详情 + agentes-chat 频道详情 + Element X 抄）

@@ -63,10 +63,14 @@
           <div class="sub" id="myStatus">连接中…</div>
         </div>
       </button>
-      <button id="btnNew" class="icon-btn" title="发起聊天">＋<span id="newBadge" class="badge hidden"></span></button>
+      <button id="btnMoments" class="icon-btn only-desktop" title="动态" aria-label="动态">✦<span id="momentBadge" class="badge hidden"></span></button>
     </header>
 
-    <h1 class="side-title">聊天</h1>
+    <!-- 大标题栏右侧的 ＋（照 agentes-chat：大标题旁边一个 + 动作，不飘在列表上） -->
+    <div class="list-head">
+      <h1 class="side-title">聊天</h1>
+      <button id="btnNew" class="icon-btn head-plus" title="发起聊天" aria-label="发起聊天">＋<span id="newBadge" class="badge hidden"></span></button>
+    </div>
 
     <div class="search"><input id="search" placeholder="搜索会话，回车搜消息"></div>
     <div id="roomList" class="room-list"></div>
@@ -115,10 +119,25 @@
   </main>
 </div>
 
+<!-- 底部导航（照 Element X HomeBottomBar / agentes-chat 的 Material 3 导航栏：
+     选中项图标后有 tonal 药丸 indicator，字重/颜色跟着变；「动态」从会话列表里的一条变成独立 tab） -->
+<nav id="tabbar" class="tabbar" aria-label="主导航">
+  <button class="tb" data-tab="msg" title="聊天">
+    <span class="tb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11.5a7.5 7.5 0 0 1-10.8 6.7L4 20l1.8-4.6A7.5 7.5 0 1 1 20 11.5z"/></svg></span>
+    <span class="tb-label">聊天</span>
+    <span id="tabMsgBadge" class="tb-badge hidden"></span>
+  </button>
+  <button class="tb" data-tab="moments" title="动态">
+    <span class="tb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5l1.9 5.2 5.2 1.9-5.2 1.9L12 17.7l-1.9-5.2L4.9 10.6l5.2-1.9z"/><path d="M18.6 16.4l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></svg></span>
+    <span class="tb-label">动态</span>
+    <span id="tabMomentBadge" class="tb-badge hidden"></span>
+  </button>
+</nav>
+
 <!-- 动态（好友圈）：类似 QQ 空间说说 —— 文字 + 最多 9 张图，可点赞评论回复 -->
 <div id="moments" class="moments hidden" role="region" aria-label="动态">
   <header class="mp-head">
-    <button id="mpBack" class="icon-btn" title="返回">←</button>
+    <button id="mpBack" class="icon-btn only-desktop" title="返回">←</button>
     <div class="mp-title">动态</div>
     <button id="mpRefresh" class="icon-btn" title="刷新">↻</button>
     <button id="mpCompose" class="mp-new">发动态</button>

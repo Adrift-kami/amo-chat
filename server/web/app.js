@@ -20,6 +20,7 @@ const S = {
   retry: 0,
   typingTimer: 0,
   filter: '',
+  tab: 'msg',         // 底部导航当前 tab：msg | moments
   loaded: {},        // roomId -> true 表示历史消息已经拉过
   everConnected: false,
   pinBottom: true,   // 是否"贴着底部"（软键盘弹出时要跟着顶上去）
@@ -534,9 +535,9 @@ function mergeMsgs(a, b) {
 /* ---------------- 渲染 ---------------- */
 
 function renderRooms() {
+  updateTabBadges();
   const box = $('#roomList');
   box.innerHTML = '';
-  box.appendChild(momentsEntryRow());   // 会话列表顶部固定一条「动态」入口
   const q = S.filter.trim().toLowerCase();
   const list = S.rooms
     .slice()
@@ -2824,18 +2825,28 @@ const MP = {
 let mpImgs = [];    // 发布器里已上传的图片地址
 let mpVis = 'friends';
 
-function momentsEntryRow() {
-  const row = el('div', 'room m-entry');
-  const av = el('div', 'avatar m-av');
-  av.textContent = '✦';
-  row.appendChild(av);
-  const main = el('div', 'room-main');
-  main.appendChild(el('div', 'room-name', '动态'));
-  main.appendChild(el('div', 'room-last', MP.unread > 0 ? '有新的新鲜事' : '好友的新鲜事'));
-  row.appendChild(main);
-  if (MP.unread > 0) row.appendChild(el('div', 'badge', MP.unread > 99 ? '99+' : String(MP.unread)));
-  row.onclick = openMoments;
-  return row;
+// 底部导航的 tab 状态（'msg' 会话列表 / 'moments' 动态）：
+// 照 agentes-chat 手机端的 Material 3 导航栏（选中项 tonal 药丸 + 未读角标）
+function syncTabs() {
+  for (const b of document.querySelectorAll('#tabbar .tb')) {
+    const on = b.dataset.tab === (S.tab || 'msg');
+    b.classList.toggle('active', on);
+    if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  }
+  updateTabBadges();
+}
+
+function updateTabBadges() {
+  const setB = (id, n) => {
+    const e = document.getElementById(id);
+    if (!e) return;
+    e.classList.toggle('hidden', !(n > 0));
+    e.textContent = n > 0 ? (n > 99 ? '99+' : String(n)) : '';
+  };
+  const total = (S.rooms || []).reduce((n, r) => n + (r.unread || 0), 0);
+  setB('tabMsgBadge', total);
+  setB('tabMomentBadge', MP.unread || 0);
+  setB('momentBadge', MP.unread || 0);   // 桌面端侧栏那个 ✦ 动态按钮
 }
 
 async function refreshMomentUnread() {
@@ -2848,7 +2859,9 @@ async function refreshMomentUnread() {
 
 function openMoments() {
   MP.open = true;
+  S.tab = 'moments';
   $('#moments').classList.remove('hidden');
+  syncTabs();
   MP.unread = 0;
   api('/api/posts/seen', { method: 'POST' }).catch(() => {});
   renderRooms();
@@ -2858,7 +2871,9 @@ function openMoments() {
 
 function closeMoments() {
   MP.open = false;
+  S.tab = 'msg';
   $('#moments').classList.add('hidden');
+  syncTabs();
   MP.cbox = 0; MP.replyTo = null;
 }
 
@@ -3069,6 +3084,18 @@ function renderMpEditorImgs() {
 }
 
 $('#mpBack').onclick = closeMoments;
+// 底部导航：聊天 / 动态（「动态」不再是会话列表里的一条，也不再是盖住全屏的聊天式页面）
+for (const b of document.querySelectorAll('#tabbar .tb')) {
+  b.onclick = () => {
+    if (b.dataset.tab === 'moments') {
+      if (!MP.open) openMoments();
+    } else if (MP.open) {
+      closeMoments();
+    }
+  };
+}
+$('#btnMoments').onclick = () => { if (MP.open) closeMoments(); else openMoments(); };
+syncTabs();
 $('#mpRefresh').onclick = () => loadMoments(true);
 $('#mpCompose').onclick = openMpEditor;
 $('#mpeCancel').onclick = closeMpEditor;

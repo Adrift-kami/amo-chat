@@ -79,10 +79,14 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .me-bar:hover,.me-bar:active{background:var(--panel-2)}
 .me-text{min-width:0}
 .me-name{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.list-head{display:flex;align-items:center;justify-content:space-between;padding:4px 14px 10px 16px}
 .side-title{
-  margin:0;padding:4px 16px 10px;font-size:30px;line-height:1.2;font-weight:700;
+  margin:0;padding:0;font-size:30px;line-height:1.2;font-weight:700;
   letter-spacing:-.4px;color:var(--text);
 }
+/* 大标题右侧的 ＋（照 agentes-chat 大标题栏的 + 动作）：浅色 tonal 圆按钮，不飘在列表上 */
+.list-head .head-plus{width:40px;height:40px;flex:0 0 40px;background:var(--panel-2);color:var(--text);font-size:22px;font-weight:400;line-height:1}
+.list-head .head-plus:hover{background:var(--accent-soft);color:var(--accent-ink)}
 .avatar{
   width:36px;height:36px;flex:0 0 36px;border-radius:50%;display:grid;place-items:center;
   background:var(--panel-2);font-size:14px;font-weight:600;color:var(--text);
@@ -389,15 +393,9 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
   .msg{max-width:86%}
   .chat-head{padding:calc(10px + env(safe-area-inset-top)) 12px 8px;min-height:56px}
   .side-head{padding:calc(14px + env(safe-area-inset-top)) 16px 2px}
-  .side-foot{padding-bottom:calc(12px + env(safe-area-inset-bottom))}
+  .side-foot{padding-bottom:calc(70px + env(safe-area-inset-bottom))}   /* 给底栏让位 */
   .composer{padding:6px 10px calc(8px + env(safe-area-inset-bottom))}
-  /* 新建会话：右下角黑色悬浮按钮（Element X 的 compose FAB） */
-  #btnNew{
-    position:fixed;right:18px;bottom:calc(74px + env(safe-area-inset-bottom));
-    width:56px;height:56px;border-radius:18px;background:#1b1d22;color:#fff;
-    font-size:28px;font-weight:300;box-shadow:0 6px 18px rgba(27,29,34,.28);z-index:5
-  }
-  #btnNew:hover{background:#1b1d22;color:#fff}
+  .only-desktop{display:none!important}
 }
 
 /* ---------- 打磨：头部层次 / @ / 图片查看器 / 回到底部 ---------- */
@@ -648,7 +646,6 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 
 
 /* ---------- 动态（好友圈） v0.49 ---------- */
-.m-entry .m-av{background:linear-gradient(145deg,#0dbd8b,#0a9a72);color:#fff;font-size:22px}
 .moments{position:fixed;inset:0;z-index:30;background:var(--bg);display:flex;flex-direction:column}
 #mpEditor{z-index:45}
 .mp-head{
@@ -746,3 +743,42 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .mem-search:focus{border-color:var(--accent);background:var(--panel)}
 .mem-acts{display:flex;align-items:center;flex:0 0 auto}
 .mem-acts .mini{padding:5px 10px;font-size:12px}
+
+
+/* v0.53 底部导航（照 Element X HomeBottomBar + agentes-chat Material 3 导航栏）：
+   只手机端显示；选中项图标后有一块 tonal 药丸 indicator（accent-soft），字重 500→600、颜色 muted→text；
+   高度 58 + 安全区；.moments（z 30）在它下面，.chat（z 20）打开时整条隐藏 */
+.tabbar{display:none}
+#app.hidden ~ #tabbar{display:none}   /* 没登录时别露出底栏（不然能点进动态盖住登录页） */
+@media (max-width:760px){
+  .tabbar{
+    position:fixed;left:0;right:0;bottom:0;z-index:35;
+    display:flex;align-items:stretch;
+    height:calc(58px + env(safe-area-inset-bottom));
+    padding:0 12px env(safe-area-inset-bottom);
+    background:rgba(255,255,255,.94);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);
+    border-top:1px solid var(--line);
+  }
+  body.chat-open .tabbar{display:none}
+  .tb{
+    flex:1;position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    gap:3px;color:var(--muted);font-size:12px;font-weight:500;letter-spacing:.02em;line-height:1;
+  }
+  .tb-ico{
+    width:56px;height:30px;border-radius:999px;display:grid;place-items:center;
+    transition:background .16s,color .16s;
+  }
+  .tb-ico svg{width:22px;height:22px;display:block}
+  .tb.active{color:var(--text);font-weight:600}
+  .tb.active .tb-ico{background:var(--accent-soft);color:var(--accent-ink)}
+  .tb-badge{
+    position:absolute;top:3px;left:calc(50% + 8px);min-width:16px;height:16px;padding:0 4px;
+    border-radius:999px;background:var(--danger);color:#fff;font-size:10px;font-weight:700;
+    display:grid;place-items:center;line-height:1;
+  }
+  .tb-badge.hidden{display:none}
+  /* 动态 tab：内容别被底栏盖住 */
+  .mp-list{padding-bottom:84px}
+  /* 动态 tab 页顶部和会话列表对齐（没有返回键了） */
+  .mp-head{padding:calc(10px + env(safe-area-inset-top)) 12px 10px 16px}
+}

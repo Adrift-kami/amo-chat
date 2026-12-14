@@ -26,7 +26,7 @@
 
 **动态（好友圈）**
 
-- 侧栏顶部「动态」入口（带未读数字）：文字 + 最多 9 张图的说说，九宫格排版（1 张单图大图 / 2·4 张两列 / 其余三列）
+- **底部导航「动态」tab**（手机端；那 2 个 tab 照 Element X `HomeBottomBar` / agentes-chat 的 Material 3 导航栏做的，桌面端是侧栏顶部那颗 ✦）：文字 + 最多 9 张图的说说，九宫格排版（1 张单图大图 / 2·4 张两列 / 其余三列）
 - **可见范围**：好友（默认，只有作者的好友看得到）/ 公开（所有登录用户）/ 仅自己；首页只列出「我能看见的」
 - **点赞**（再点取消，名字列在动态下）、**评论**、点评论人名字**回复**（显示成「A 回复 B：…」）
 - 删自己的动态（管理员可以删任何人的）；列表滚动到底「加载更多」（`before` 游标分页）
@@ -262,7 +262,7 @@ server/            源码（web/ 是前端，go:embed 打进二进制）
   admin_cli.go     建号/删号/改密码/改角色
 android/           WebView 壳（MainActivity + NotifyService）
 examples/          机器人样板（agent_bot.py / agent_bot_llm.py）+ 本机 agent 桥（agent_bridge.py）
-tests/             smoke_test.py（接口+WS 20 项）、cards_test.py（卡片 24 项）、posts_test.py（动态 47 项）、feed_test.py（长轮询 11 项）
+tests/             smoke_test.py（接口+WS 20 项）、cards_test.py（36 项）、posts_test.py（动态 51 项）、group_settings_test.py（群设置 42 项）、feed_test.py（长轮询 11 项）
 docs/              security.md / agent.md / notify.md（推送复盘）
 deploy/            init.sh、systemd 单元、Caddyfile、backup.sh
 dist/              各平台二进制 + APK
