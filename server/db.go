@@ -102,6 +102,32 @@ CREATE TABLE IF NOT EXISTS cards (
   answered_at   INTEGER NOT NULL DEFAULT 0,
   answer_msg_id INTEGER NOT NULL DEFAULT 0
 );
+-- 动态（好友圈）：帖子 + 点赞 + 评论。可见性 friends(默认) | public | self
+CREATE TABLE IF NOT EXISTS posts (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL,
+  body       TEXT NOT NULL DEFAULT '',
+  images     TEXT NOT NULL DEFAULT '[]',        -- JSON 字符串数组：/uploads/… 最多 9 张
+  visibility TEXT NOT NULL DEFAULT 'friends',
+  created_at INTEGER NOT NULL,
+  revoked    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_posts_id ON posts(id DESC);
+CREATE TABLE IF NOT EXISTS post_likes (
+  post_id    INTEGER NOT NULL,
+  user_id    INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (post_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS post_comments (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  post_id    INTEGER NOT NULL,
+  user_id    INTEGER NOT NULL,
+  reply_to   INTEGER NOT NULL DEFAULT 0,        -- 回复谁（users.id，0 = 直接评论）
+  body       TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_post_comments ON post_comments(post_id, id);
 `
 
 // ---- 模型 ----
@@ -316,6 +342,14 @@ func migrate() error {
 			return fmt.Errorf("migrate members.join_msg: %w", err)
 		}
 		log.Printf("migrate: members.join_msg 已补上")
+	}
+
+	// users.moments_seen：动态的「看到哪了」（老库新列，默认 0 = 全部算新）
+	if !hasColumn("users", "moments_seen") {
+		if _, err := db.Exec(`ALTER TABLE users ADD COLUMN moments_seen INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("migrate users.moments_seen: %w", err)
+		}
+		log.Printf("migrate: users.moments_seen 已补上")
 	}
 
 	// 保证系统里至少有一个管理员：一个都没有就把最早注册的真人用户提上来。

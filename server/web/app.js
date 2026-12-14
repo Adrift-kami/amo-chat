@@ -278,6 +278,7 @@ function enter(d) {
   refreshUsers();
   refreshFriends();
   refreshAgents();
+  refreshMomentUnread();
   renderRooms();
   connectWS();
 }
@@ -357,6 +358,10 @@ function handleEvent(d) {
     case 'friends_changed':
       refreshFriends();
       refreshUsers();
+      break;
+    case 'moment':            // 有人发了/赞了/评论了动态（只推信号，不带内容）
+      if (MP.open) syncMomentsTail();
+      else if (d.act === 'post') refreshMomentUnread();
       break;
   }
 }
@@ -503,6 +508,7 @@ function mergeMsgs(a, b) {
 function renderRooms() {
   const box = $('#roomList');
   box.innerHTML = '';
+  box.appendChild(momentsEntryRow());   // 会话列表顶部固定一条「动态」入口
   const q = S.filter.trim().toLowerCase();
   const list = S.rooms
     .slice()
@@ -2027,7 +2033,11 @@ function insertMention(i) {
 let lbList = [], lbIndex = 0;
 
 function openLightbox(room, src) {
-  lbList = (S.msgs[room] || []).filter((m) => m.kind === 'image').map((m) => m.body);
+  openLightboxList((S.msgs[room] || []).filter((m) => m.kind === 'image').map((m) => m.body), src);
+}
+
+function openLightboxList(list, src) {
+  lbList = (list || []).slice();
   if (!lbList.length) lbList = [src];
   lbIndex = Math.max(0, lbList.indexOf(src));
   paintLightbox();
@@ -2482,6 +2492,8 @@ window.amoBack = function () {
   if (!$('#lightbox').classList.contains('hidden')) { closeLightbox(); return 'handled'; }
   if (!$('#mentionPop').classList.contains('hidden')) { hideMention(); return 'handled'; }
   if (!$('#sheet').classList.contains('hidden')) { $('#sheet').classList.add('hidden'); return 'handled'; }
+  if (!$('#mpEditor').classList.contains('hidden')) { closeMpEditor(); return 'handled'; }
+  if (MP.open) { closeMoments(); return 'handled'; }
   if (closeMeMenu()) return 'handled';
   if (!$('#composeBar').classList.contains('hidden')) {
     if (clearCompose()) {
@@ -2537,3 +2549,307 @@ input.addEventListener('focus', () => {
 input.addEventListener('click', () => {
   if (S.pinBottom) keepBottom();
 });
+
+/* ---------------- 动态（好友圈） v0.49 ---------------- */
+
+const MP = {
+  open: false, loaded: false, loading: false,
+  list: [], hasMore: false,
+  unread: 0,
+  cbox: 0,          // 正在给哪条动态开评论输入框
+  replyTo: null,    // {post, user, nick} 回复评论时指向的人
+  cdraft: '',       // 评论输入框里没发出去的草稿（重画卡片时别丢）
+  restoreFocus: false,
+};
+let mpImgs = [];    // 发布器里已上传的图片地址
+let mpVis = 'friends';
+
+function momentsEntryRow() {
+  const row = el('div', 'room m-entry');
+  const av = el('div', 'avatar m-av');
+  av.textContent = '✦';
+  row.appendChild(av);
+  const main = el('div', 'room-main');
+  main.appendChild(el('div', 'room-name', '动态'));
+  main.appendChild(el('div', 'room-last', MP.unread > 0 ? '有新的新鲜事' : '好友的新鲜事'));
+  row.appendChild(main);
+  if (MP.unread > 0) row.appendChild(el('div', 'badge', MP.unread > 99 ? '99+' : String(MP.unread)));
+  row.onclick = openMoments;
+  return row;
+}
+
+async function refreshMomentUnread() {
+  try {
+    const d = await api('/api/posts/unread');
+    MP.unread = d.count || 0;
+    renderRooms();
+  } catch (e) { /* 老服务端没有这个接口就算了 */ }
+}
+
+function openMoments() {
+  MP.open = true;
+  $('#moments').classList.remove('hidden');
+  MP.unread = 0;
+  api('/api/posts/seen', { method: 'POST' }).catch(() => {});
+  renderRooms();
+  if (!MP.loaded) loadMoments(true);
+  else renderMoments();
+}
+
+function closeMoments() {
+  MP.open = false;
+  $('#moments').classList.add('hidden');
+  MP.cbox = 0; MP.replyTo = null;
+}
+
+async function loadMoments(reset) {
+  if (MP.loading) return;
+  MP.loading = true;
+  try {
+    const before = (!reset && MP.list.length) ? MP.list[MP.list.length - 1].id : 0;
+    const d = await api('/api/posts?limit=20' + (before ? '&before=' + before : ''));
+    const got = d.posts || [];
+    MP.list = reset ? got : MP.list.concat(got);
+    MP.hasMore = !!d.has_more;
+    MP.loaded = true;
+    renderMoments();
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    MP.loading = false;
+  }
+}
+
+/* 拉最新一页，合并进当前列表（点赞/评论/新动态之后用，不打断已经翻到的位置） */
+async function syncMomentsTail() {
+  if (!MP.open) return;
+  // 重画前先把评论框里没发出去的草稿和焦点记下来（WS 信号 / 点赞会触发整页重画）
+  const act = document.querySelector('.mp-cinp');
+  if (act) { MP.cdraft = act.value; MP.restoreFocus = (document.activeElement === act); }
+  try {
+    const d = await api('/api/posts?limit=20');
+    const got = d.posts || [];
+    if (!MP.list.length) {
+      MP.list = got; MP.hasMore = !!d.has_more; renderMoments(); return;
+    }
+    const minGot = got.length ? got[got.length - 1].id : 0;
+    const rest = MP.list.filter((x) => x.id < minGot);
+    MP.list = got.concat(rest);
+    renderMoments();
+  } catch (e) { /* 忽略 */ }
+}
+
+function visTagText(v) {
+  return v === 'public' ? '公开' : v === 'self' ? '仅自己' : '';
+}
+
+function renderMoments() {
+  const box = $('#mpList');
+  box.innerHTML = '';
+  $('#mpEmpty').classList.toggle('hidden', MP.list.length > 0);
+  $('#mpMore').classList.toggle('hidden', !MP.hasMore);
+  for (const p of MP.list) box.appendChild(mpCard(p));
+  $('#mpMore').onclick = () => loadMoments(false);
+  if (MP.cbox && MP.restoreFocus) {
+    const inp = document.querySelector('.mp-cinp');
+    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+  }
+  MP.restoreFocus = false;
+}
+
+function mpCard(p) {
+  const card = el('article', 'mp-card');
+  const meta = el('div', 'mp-meta');
+  meta.appendChild(makeAvatar({ id: p.user, nickname: p.nick, avatar: p.avatar, role: p.role }, 'mp-av'));
+  const who = el('div', 'mp-who');
+  const nm = el('div', 'mp-name');
+  nm.appendChild(document.createTextNode(p.nick));
+  if (p.role === 'agent') nm.appendChild(aiTag());
+  const vt = visTagText(p.visibility);
+  if (vt) nm.appendChild(el('span', 'mp-vis-tag', vt));
+  who.appendChild(nm);
+  who.appendChild(el('div', 'mp-time', fmtTime(p.created_at)));
+  meta.appendChild(who);
+  if (p.mine || S.meAdmin) {
+    const del = el('button', 'mp-del', '删除');
+    del.onclick = async () => {
+      if (!confirm('删除这条动态？')) return;
+      try {
+        await api('/api/posts/delete', { method: 'POST', body: { id: p.id } });
+        MP.list = MP.list.filter((x) => x.id !== p.id);
+        renderMoments();
+      } catch (e) { toast(e.message); }
+    };
+    meta.appendChild(del);
+  }
+  card.appendChild(meta);
+
+  if (p.body) card.appendChild(el('div', 'mp-body', p.body));
+
+  if (p.images && p.images.length) {
+    const g = el('div', 'mp-grid ' + (p.images.length === 1 ? 'g1' : (p.images.length === 2 || p.images.length === 4) ? 'g2' : 'g3'));
+    for (const src of p.images) {
+      const im = el('img', 'mp-img');
+      im.src = src; im.alt = ''; im.loading = 'lazy';
+      im.onclick = () => openLightboxList(p.images, src);
+      g.appendChild(im);
+    }
+    card.appendChild(g);
+  }
+
+  const acts = el('div', 'mp-acts');
+  const likeBtn = el('button', 'mp-act' + (p.liked ? ' on' : ''), (p.liked ? '♥ 赞' : '♡ 赞') + (p.like_count ? ' ' + p.like_count : ''));
+  likeBtn.onclick = async () => {
+    try {
+      await api('/api/posts/like', { method: 'POST', body: { id: p.id } });
+      await syncMomentsTail();
+    } catch (e) { toast(e.message); }
+  };
+  acts.appendChild(likeBtn);
+  const cmtBtn = el('button', 'mp-act', '💬 评论' + (p.comment_count ? ' ' + p.comment_count : ''));
+  cmtBtn.onclick = () => {
+    MP.cbox = (MP.cbox === p.id) ? 0 : p.id;
+    MP.replyTo = null;
+    renderMoments();
+    if (MP.cbox === p.id) focusCmtBox();
+  };
+  acts.appendChild(cmtBtn);
+  card.appendChild(acts);
+
+  if (p.likes && p.likes.length) {
+    const lk = el('div', 'mp-likes', '♥ ' + p.likes.map((x) => x.nick).join('、'));
+    card.appendChild(lk);
+  }
+
+  if (p.comments && p.comments.length) {
+    const cl = el('div', 'mp-comments');
+    for (const c of p.comments) {
+      const row = el('div', 'mp-cmt');
+      const a = el('span', 'mp-cmt-name', c.nick);
+      a.onclick = () => {
+        MP.cbox = p.id; MP.replyTo = { post: p.id, user: c.user, nick: c.nick };
+        renderMoments(); focusCmtBox();
+      };
+      row.appendChild(a);
+      if (c.reply_to) {
+        row.appendChild(document.createTextNode(' 回复 '));
+        row.appendChild(el('span', 'mp-cmt-name', c.reply_nick || '某人'));
+      }
+      row.appendChild(document.createTextNode('：' + c.body));
+      cl.appendChild(row);
+    }
+    card.appendChild(cl);
+  }
+
+  if (MP.cbox === p.id) {
+    const cbox = el('div', 'mp-cbox');
+    const inp = el('input', 'mp-cinp');
+    const rep = MP.replyTo && MP.replyTo.post === p.id ? MP.replyTo : null;
+    inp.placeholder = rep ? ('回复 ' + rep.nick + '…') : '说点什么…';
+    inp.maxLength = 500;
+    if (MP.cdraft) { inp.value = MP.cdraft; MP.cdraft = ''; }
+    const send = el('button', 'mp-csend', '发送');
+    const submit = async () => {
+      const t = inp.value.trim();
+      if (!t) return;
+      send.disabled = true;
+      try {
+        await api('/api/posts/comment', { method: 'POST', body: { id: p.id, body: t, reply_to: rep ? rep.user : 0 } });
+        MP.cbox = 0; MP.replyTo = null;
+        await syncMomentsTail();
+      } catch (e) { toast(e.message); send.disabled = false; }
+    };
+    send.onclick = submit;
+    inp.onkeydown = (e) => { if (e.key === 'Enter') submit(); };
+    cbox.appendChild(inp);
+    cbox.appendChild(send);
+    card.appendChild(cbox);
+  }
+  return card;
+}
+
+function focusCmtBox() {
+  const inp = document.querySelector('.mp-cinp');
+  if (inp) setTimeout(() => inp.focus(), 0);
+}
+
+/* --- 发动态 --- */
+
+function openMpEditor() {
+  mpImgs = []; mpVis = 'friends';
+  $('#mpeText').value = '';
+  document.querySelectorAll('.mp-vis-btn').forEach((b) => b.classList.toggle('on', b.dataset.vis === 'friends'));
+  renderMpEditorImgs();
+  syncMpeSend();
+  $('#mpEditor').classList.remove('hidden');
+  setTimeout(() => $('#mpeText').focus(), 0);
+}
+
+function closeMpEditor() { $('#mpEditor').classList.add('hidden'); }
+
+function syncMpeSend() {
+  $('#mpeSend').disabled = !($('#mpeText').value.trim() || mpImgs.length);
+}
+
+function renderMpEditorImgs() {
+  const g = $('#mpeImgs');
+  g.innerHTML = '';
+  g.className = 'mp-grid mpe-grid ' + (mpImgs.length === 1 ? 'g1' : (mpImgs.length === 2 || mpImgs.length === 4 ? 'g2' : 'g3'));
+  mpImgs.forEach((src, i) => {
+    const w = el('div', 'mpe-thumb');
+    const im = el('img'); im.src = src; im.alt = '';
+    w.appendChild(im);
+    const x = el('button', 'mpe-x', '×');
+    x.type = 'button';
+    x.onclick = () => { mpImgs.splice(i, 1); renderMpEditorImgs(); syncMpeSend(); };
+    w.appendChild(x);
+    g.appendChild(w);
+  });
+  $('#mpeAdd').classList.toggle('hidden', mpImgs.length >= 9);
+}
+
+$('#mpBack').onclick = closeMoments;
+$('#mpRefresh').onclick = () => loadMoments(true);
+$('#mpCompose').onclick = openMpEditor;
+$('#mpeCancel').onclick = closeMpEditor;
+$('#mpeText').addEventListener('input', syncMpeSend);
+$('#mpeAdd').onclick = () => $('#mpeFile').click();
+
+$('#mpeFile').onchange = async (e) => {
+  const fs = [...(e.target.files || [])];
+  e.target.value = '';
+  for (const f of fs) {
+    if (mpImgs.length >= 9) { toast('最多 9 张图'); break; }
+    if (f.size > MAX_UPLOAD_MB * 1024 * 1024) { toast('图片 ' + fmtSize(f.size) + '，超过上限 ' + MAX_UPLOAD_MB + 'MB'); continue; }
+    const fd = new FormData(); fd.append('file', f);
+    try {
+      const d = await api('/api/upload', { method: 'POST', body: fd });
+      if (!d.image) { toast('这不是图片（动态只能发图片）'); continue; }
+      mpImgs.push(d.url);
+      renderMpEditorImgs(); syncMpeSend();
+    } catch (err) { toast(err.message); }
+  }
+};
+
+document.querySelectorAll('.mp-vis-btn').forEach((b) => {
+  b.onclick = () => {
+    mpVis = b.dataset.vis;
+    document.querySelectorAll('.mp-vis-btn').forEach((x) => x.classList.toggle('on', x === b));
+  };
+});
+
+$('#mpeSend').onclick = async () => {
+  const text = $('#mpeText').value.trim();
+  if (!text && !mpImgs.length) return;
+  const btn = $('#mpeSend');
+  btn.disabled = true;
+  try {
+    await api('/api/posts', { method: 'POST', body: { body: text, images: mpImgs.slice(), visibility: mpVis } });
+    closeMpEditor();
+    toast('已发布');
+    await loadMoments(true);
+  } catch (e) {
+    toast(e.message);
+    btn.disabled = false;
+  }
+};

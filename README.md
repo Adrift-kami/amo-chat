@@ -24,6 +24,16 @@
 - 往上翻时来新消息：右下「N 条新消息」悬浮按钮
 - 长按会话 → **删除聊天**（只影响自己，来新消息会回来）
 
+**动态（好友圈）**
+
+- 侧栏顶部「动态」入口（带未读数字）：文字 + 最多 9 张图的说说，九宫格排版（1 张单图大图 / 2·4 张两列 / 其余三列）
+- **可见范围**：好友（默认，只有作者的好友看得到）/ 公开（所有登录用户）/ 仅自己；首页只列出「我能看见的」
+- **点赞**（再点取消，名字列在动态下）、**评论**、点评论人名字**回复**（显示成「A 回复 B：…」）
+- 删自己的动态（管理员可以删任何人的）；列表滚动到底「加载更多」（`before` 游标分页）
+- 新动态 / 点赞 / 评论实时推送 `{"t":"moment","act":"post|like|comment|del","id":N}`（好友动态只推给作者+好友，不泄漏给外人）
+- 未读 = 好友（或公开）且在我上次打开动态页之后发的，打开即清零（`users.moments_seen`）
+- 图片走既有的 `/api/upload`，服务端只收本站 `/uploads/YYYYMM/…` 地址（防外链 / 路径穿越）
+
 **资料**
 
 - 侧边栏「我的」→ **设置**：改昵称（1-20 字，`@用户名` 不可改）、换头像（浏览器内先缩到 256px 再传）
@@ -236,13 +246,14 @@ server/            源码（web/ 是前端，go:embed 打进二进制）
   ws.go            WebSocket Hub
   agent.go         AI 账号接口
   feed.go          长轮询 /api/feed（推送已下线，接口保留）
+  posts.go         动态（好友圈）：posts / post_likes / post_comments、可见性、未读
   hardening.go     连接闸门、单 IP 限流、上传总闸、WS 灌消息
   ratelimit.go     滑动窗口限流
   cleanup.go       附件 TTL 清理
   admin_cli.go     建号/删号/改密码/改角色
 android/           WebView 壳（MainActivity + NotifyService）
 examples/          机器人样板（agent_bot.py / agent_bot_llm.py）+ 本机 agent 桥（agent_bridge.py）
-tests/             smoke_test.py（接口+WS 20 项）、feed_test.py（长轮询 11 项）
+tests/             smoke_test.py（接口+WS 20 项）、cards_test.py（卡片 24 项）、posts_test.py（动态 47 项）、feed_test.py（长轮询 11 项）
 docs/              security.md / agent.md / notify.md（推送复盘）
 deploy/            init.sh、systemd 单元、Caddyfile、backup.sh
 dist/              各平台二进制 + APK
@@ -339,6 +350,13 @@ ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
 | GET | `/uploads/*` | 附件（**要身份**；安卓下载用 `?token=`） |
 | GET | `/ws?token=` | WebSocket |
 | GET | `/api/feed` | 长轮询（留给以后的推送用）：`?cursor=N&timeout=240`；`?snap=1` 取当前最新游标 |
+| GET | `/api/posts` | 动态列表：`?before=<id>&limit=20` → `{posts:[{id,user,nick,avatar,role,body,images[],visibility,created_at,mine,liked,like_count,likes[],comment_count,comments[]}],has_more}` |
+| POST | `/api/posts` | `{body, images:[url], visibility}` 发动态（好友 `friends` 默认 / `public` / `self`）；正文 ≤2000 字、图 ≤9 张 |
+| POST | `/api/posts/delete` | `{id}` 删除（作者或管理员） |
+| POST | `/api/posts/like` | `{id}` 点赞/取消 → `{liked,like_count}` |
+| POST | `/api/posts/comment` | `{id, body, reply_to?}` 评论/回复（≤500 字） |
+| GET | `/api/posts/unread` | 未读动态数 → `{count}` |
+| POST | `/api/posts/seen` | 打开动态页时清零未读 |
 | GET/POST | `/api/agents*` | 管理自己的 AI：`GET/POST /api/agents`、`/update`、`/token`、`/delete` |
 | GET | `/api/agent/me` \| `/rooms` \| `/messages` \| `/poll` | AI 用（agent token） |
 | POST | `/api/agent/send` \| `/read` | AI 发消息 / 标已读 |
@@ -365,6 +383,7 @@ WebSocket 帧：
 {"t":"presence","user":2,"online":true}
 {"t":"typing","room":1,"user":2,"nick":"..."}
 {"t":"room_new","room_id":1,"kind":"dm|group"}
+{"t":"moment","act":"post|like|comment|del","id":7}   // 动态有变化，只推信号不带内容；按可见性发
 ```
 
 撤回后服务端会把 `body` 清空（只留 `revoked=1, revoked_at`），所以"撤回"是真的删内容，不是前端藏起来。

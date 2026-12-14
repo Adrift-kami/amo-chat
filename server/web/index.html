@@ -115,6 +115,45 @@
   </main>
 </div>
 
+<!-- 动态（好友圈）：类似 QQ 空间说说 —— 文字 + 最多 9 张图，可点赞评论回复 -->
+<div id="moments" class="moments hidden" role="region" aria-label="动态">
+  <header class="mp-head">
+    <button id="mpBack" class="icon-btn" title="返回">←</button>
+    <div class="mp-title">动态</div>
+    <button id="mpRefresh" class="icon-btn" title="刷新">↻</button>
+    <button id="mpCompose" class="mp-new">发动态</button>
+  </header>
+  <div id="mpList" class="mp-list"></div>
+  <div id="mpEmpty" class="mp-empty hidden">
+    <div class="mp-empty-big">这里还很安静</div>
+    <div>加几个好友，或者自己先发一条</div>
+  </div>
+  <div id="mpMore" class="mp-more hidden">加载更多</div>
+</div>
+
+<!-- 发动态 -->
+<div id="mpEditor" class="moments hidden" role="dialog" aria-label="发动态">
+  <header class="mp-head">
+    <button id="mpeCancel" class="icon-btn" title="取消">×</button>
+    <div class="mp-title">发动态</div>
+    <button id="mpeSend" class="mp-new" disabled>发布</button>
+  </header>
+  <div class="mpe-body">
+    <textarea id="mpeText" placeholder="分享此刻的想法…" maxlength="2000"></textarea>
+    <div id="mpeImgs" class="mp-grid mpe-grid g3"></div>
+    <button id="mpeAdd" class="mpe-add" type="button">＋ 图片</button>
+    <input type="file" id="mpeFile" accept="image/*" multiple hidden>
+    <div class="mp-vis">
+      <span class="mp-vis-label">谁可以看</span>
+      <div class="mp-vis-seg">
+        <button type="button" class="mp-vis-btn on" data-vis="friends">好友</button>
+        <button type="button" class="mp-vis-btn" data-vis="public">公开</button>
+        <button type="button" class="mp-vis-btn" data-vis="self">仅自己</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- 表情面板必须挂在 .chat 外面：移动端 .chat 带 transform（translateX 100%），
      会给 position:fixed 造出包含块，面板就跟着被推出屏幕外看不见了。 -->
 <div id="emojiPanel" class="emoji-panel hidden" role="region" aria-label="表情面板"></div>

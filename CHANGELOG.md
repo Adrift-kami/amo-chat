@@ -6,6 +6,46 @@
 
 ---
 
+## 0.49 - 2026-12-14
+
+### 动态（好友圈）—— 类似 QQ 空间说说
+
+照 **kingwrcy/moments**（1.9k★ 的「极简朋友圈」，Go + SQLite）的模型抄：`posts`（文字 + 图片同表、`imgs` JSON）
+/ `post_likes` / `post_comments`（带 `reply_to`）+ 原生的可见性（QQ 空间的「好友可见」）和墨聊的好友关系接上。
+仓库在 `D:\amo-chat-refs\moments-kingwrcy`（只读参考，GPL 不贴代码）。
+
+**服务端**（新文件 `server/posts.go`，约 420 行）
+- 三张表：`posts(id,user_id,body,images JSON,visibility,created_at,revoked)`、`post_likes(PK post_id+user_id)`、
+  `post_comments(id,post_id,user_id,reply_to,body,created_at)`；`users.moments_seen`（老库 migrate 补列）
+- **可见性** `friends`（默认，只有作者好友）/ `public`（所有登录用户）/ `self`（仅自己）；
+  feed SQL 一条 `WHERE` 收口：`本人 OR public OR (friends AND EXISTS 好友关系)`，翻页 `before` 游标
+- 接口：`GET/POST /api/posts`、`/api/posts/delete`（作者或管理员，软删 revoked=1）、`/api/posts/like`（toggle）、
+  `/api/posts/comment`（可带 `reply_to`）、`GET /api/posts/unread`、`POST /api/posts/seen`
+- 校验：正文 ≤2000 字、评论 ≤500 字、图 ≤9 张、图片地址必须匹配 `/uploads/YYYYMM/…`（和头像同一条 `avatarPathRe`）；
+  `reply_to` 只能是**本条动态下已经评论过的人**（否则降级为普通评论）；`before` 非法 → 400
+- **WS 只推信号** `{"t":"moment","act":"post|like|comment|del","id":N}`（不带内容，客户端自己拉）；
+  public 全员，friends 只推作者+作者好友，self 只推作者 —— 不会把好友动态漏给外人
+- 未读 = 别人发的、可见的、`created_at > moments_seen`；软删作者（`users.deleted=1`）的动态列表/点赞/评论/未读全部排除
+
+**前端**（`index.html` / `style.css` 结尾约 90 行 / `app.js` 结尾约 300 行）
+- 侧栏会话列表顶部固定「动态」入口（绿渐变 ✦ 头像，未读数字 badge）→ 全屏动态页
+- 卡片：头像/昵称/AI 标/可见性标签/时间/删除（自己的或管理员）→ 正文（pre-wrap）→ 九宫格图片
+  （1 张单图大图 · 2/4 张两列 · 其余三列）→ ♡赞/💬评论 → 点赞名单 → 评论（「A 回复 B：…」）→ 行内评论框（回车发送）
+- 点评论人名字切换为「回复 TA」；点图片开大图查看器（复用既有 lightbox，多图可翻）
+- 发动态页：多行输入 + 最多 9 张图（`/api/upload` 逐张，缩略图带 × 删除）+ 「好友 / 公开 / 仅自己」分段选择
+- WS `moment` 信号：动态页开着就静默合并最新一页（保留评论框草稿和焦点），没开着就刷新未读 badge
+- 返回键链：`#mpEditor` → 动态页 → 原有顺序（安卓壳的 `amoBack`）
+
+**验证**
+- `tests/posts_test.py` 51/51（可见性 / 好友·非好友·本人 / WS 名单 / 校验 / 点赞取消 / 评论回复降级 /
+  删除越权 / 游标分页 / 未读清零 / `before` 与 `reply_to` 非法）
+- 回归：`tests/cards_test.py` 24/24、`tests/smoke_test.py` 20/20（新库）
+- UI 真截图看过：桌面 + 手机（侧栏入口 / 动态列表 / 发动态页），`node --check` / `go vet` 通过
+- codex 复审抓到的都修了：未读未过滤软删除作者、点赞评论可操作软删除作者的动态、
+  `reply_to` 可填任意用户 id 套昵称、评论框重画丢草稿、`before` / 负 `reply_to` 不校验
+- 线上：`md5sum /opt/amo-chat/amo-chat-linux` = `484dc34e172a119112db79aad8260835`（与本地一致），
+  `is-active` active，https 200，`curl -s https://118.31.4.118/app.js | grep -c momentsEntryRow` → 2
+
 ## 0.48 - 2026-12-14
 
 ### agent 机制补齐（第二批）：`[[CHOICE]]` 选择卡、waiting_cards、via_agent、无 @ 路由
