@@ -142,6 +142,28 @@ def main():
     check("agent 拉消息也带两个标记", bool(pmm) and pmm[0].get("via_agent") == "甲同事"
           and pmm[0].get("read_outside") is True, pmm)
 
+    print("[8] 群选项：自动应答（默认关，群主能开）")
+    st, rr = req("/api/rooms", token=ta)
+    ro = [x for x in (rr.get("rooms") or []) if x.get("id") == room]
+    check("群的 auto_route 默认关", bool(ro) and not ro[0].get("auto_route"), ro)
+    st, r = req("/api/rooms/route", {"room_id": room, "enabled": True}, token=tb)
+    check("非群主改不了自动应答", st == 403, (st, r))
+    st, r = req("/api/rooms/route", {"room_id": room, "enabled": True}, token=ta)
+    check("群主开启自动应答", st == 200 and r.get("auto_route") is True, (st, r))
+    st, rr = req("/api/rooms", token=ta)
+    ro = [x for x in (rr.get("rooms") or []) if x.get("id") == room]
+    check("房间列表里 auto_route=True", bool(ro) and ro[0].get("auto_route") is True, ro)
+    st, am = req("/api/agent/me", token=atok)
+    ar = [x for x in (am.get("rooms") or []) if x.get("id") == room]
+    check("agent 的 /me 里带 auto_route", bool(ar) and ar[0].get("auto_route") is True, ar)
+    st, r = req("/api/rooms/route", {"room_id": room, "enabled": False}, token=ta)
+    check("群主关掉自动应答", st == 200 and r.get("auto_route") is False, (st, r))
+    st, r = req("/api/agent/route-log", {"room": room, "msg_id": 1, "candidates": ["小墨"],
+                                        "picked": "", "score": 0.2, "reason": "闲聊"}, token=atok)
+    check("agent 记一条路由决策", st == 200 and r.get("ok"), (st, r))
+    st, r = req("/api/agent/route-log", {"room": 999999, "msg_id": 1}, token=atok)
+    check("不在的房间记路由被拒", st == 400, (st, r))
+
     wa.s.close()
     wb.s.close()
     print(f"\n通过 {len(PASS)} / {len(PASS) + len(FAIL)}")

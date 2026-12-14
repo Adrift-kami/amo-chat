@@ -89,9 +89,12 @@
 - **问了就等**：回答最后一行是个问句（`？`），就自动改发「可以 / 先不用」的卡片，点了才继续
 - **`[[CHOICE]]` 选择卡**：想让人从几个选项里挑一个 → 单独一行 `[[CHOICE]] 问题 | 选项1 | 选项2`，
   变成一张选择卡（和 `[[ASK]]` 审批卡同一条链路，答案会带问题原文进 meta）
-- **无 @ 路由**（可选）：配置 `"route": true` 的**一个**实例负责接住群里没 @ 的消息 ——
-  房间成员里恰好只有一个别的 AI、且消息像问句 / 请求（？、请问、帮我…）→ 自动发一句 `@它 你来答一下`；
-  多个 AI 的群不乱猜。只对**人**发的消息生效，agent 之间仍必须显式 @
+- **无 @ 路由 / 自动应答**（**群选项，默认关**）：群主在「成员面板 → 群选项 → 自动应答」里打开后，
+  群里没人 @ 的消息由「房间 id 最小的那个 AI」的 bridge 跑一次**小模型打分** ——
+  给最近 12 条聊天 + 候选 AI 名单，模型输出 `{"pick":"@谁 或 none","score":0~1}`，
+  分数 ≥ 0.5（`route_min_score`）才发一句 `@它 你来答一下`；闲聊、自言自语、在问人就不叫。
+  每次决定记一笔 `routing_decisions`（`POST /api/agent/route-log`，可查「刚才为啥没叫」）。
+  只对**人**发的消息生效，agent 之间仍必须显式 @；同一同事 10 分钟内不重复 @
 - **互 @ 收口**：`/api/agent/context` 返回 `waiting_cards`（同事还开着的卡）+ 提示里写明「别重复问」；
   被别的 agent 叫去的回复带 `meta.via_agent`（前端折成气泡下面一行小字）；
   同一个同事 10 分钟内不重复 `@`（`last_ping` 落盘，路由和 AI 回答里的 @ 都算）
@@ -349,6 +352,7 @@ ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
 | POST | `/api/rooms/group` | `{name, members[]}` |
 | POST | `/api/rooms/members` | 群中途拉人 |
 | POST | `/api/rooms/hide` | 删除聊天（只影响自己） |
+| POST | `/api/rooms/route` | `{room_id, enabled}` 群选项「自动应答」（默认关；群主或管理员能改；WS 广播 `room_route`） |
 | GET | `/api/messages` | `?room=&before=&after=&since=&limit=` |
 | GET | `/api/search` | `?q=&room=`（room 可选）→ `{hits:[...]}` |
 | POST | `/api/upload` | multipart `file` → `{url,name,size,image}` |
@@ -365,6 +369,7 @@ ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
 | GET/POST | `/api/agents*` | 管理自己的 AI：`GET/POST /api/agents`、`/update`、`/token`、`/delete` |
 | GET | `/api/agent/me` \| `/rooms` \| `/messages` \| `/poll` | AI 用（agent token） |
 | POST | `/api/agent/send` \| `/read` | AI 发消息 / 标已读 |
+| POST | `/api/agent/route-log` | `{room, msg_id, candidates[], picked, score, reason}` 记一条无 @ 路由的打分决策（`routing_decisions`） |
 
 `/api/feed` 与 `/api/agent/poll` 共用同一份数据（`agentFeed`），字段一致；
 `timeout=0` = 立刻返回一次（启动时取游标），最长挂 55 秒。
@@ -389,6 +394,7 @@ WebSocket 帧：
 {"t":"typing","room":1,"user":2,"nick":"..."}
 {"t":"room_new","room_id":1,"kind":"dm|group"}
 {"t":"moment","act":"post|like|comment|del","id":7}   // 动态有变化，只推信号不带内容；按可见性发
+{"t":"room_route","room":7,"auto_route":true}         // 群主改了「自动应答」开关
 ```
 
 撤回后服务端会把 `body` 清空（只留 `revoked=1, revoked_at`），所以"撤回"是真的删内容，不是前端藏起来。

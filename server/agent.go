@@ -52,6 +52,44 @@ func adminOnly(next func(http.ResponseWriter, *http.Request, *User)) func(http.R
 	}
 }
 
+// POST /api/agent/route-log —— bridge 把一次「无 @ 路由」的小模型打分结果记一笔。
+// 只留：房间 / 触发消息 id / 候选名单 / 选了谁 / 分数 / 理由。room 必须是自己所在的房间。
+func handleAgentRouteLog(w http.ResponseWriter, r *http.Request, u *User) {
+	var in struct {
+		Room       int64    `json:"room"`
+		MsgID      int64    `json:"msg_id"`
+		Candidates []string `json:"candidates"`
+		Picked     string   `json:"picked"`
+		Score      float64  `json:"score"`
+		Reason     string   `json:"reason"`
+	}
+	if err := readJSON(r, &in); err != nil || in.Room <= 0 || !isMember(in.Room, u.ID) {
+		writeErr(w, 400, "参数不对")
+		return
+	}
+	if len(in.Candidates) > 20 {
+		in.Candidates = in.Candidates[:20]
+	}
+	if in.Score < 0 {
+		in.Score = 0
+	} else if in.Score > 1 {
+		in.Score = 1
+	}
+	cands := []string{}
+	for _, c := range in.Candidates {
+		cands = append(cands, clipRunes(cleanName(c), 40))
+	}
+	raw, _ := json.Marshal(cands)
+	if _, err := db.Exec(`INSERT INTO routing_decisions(room_id, msg_id, agent_id, candidates, picked, score, reason, created_at)
+		VALUES(?,?,?,?,?,?,?,?)`,
+		in.Room, in.MsgID, u.ID, string(raw), clipRunes(cleanName(in.Picked), 60), in.Score,
+		clipRunes(in.Reason, 300), now()); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
 func handleAgentMe(w http.ResponseWriter, r *http.Request, u *User) {
 	rooms, _ := userRooms(u.ID)
 	out := make([]map[string]any, 0, len(rooms))
@@ -60,7 +98,8 @@ func handleAgentMe(w http.ResponseWriter, r *http.Request, u *User) {
 			"id": rm.ID, "name": rm.Name, "kind": rm.Kind,
 			"unread": rm.Unread, "last_body": rm.LastBody, "last_ts": rm.LastTs,
 			"peer_id": rm.PeerID, "peer_nick": rm.PeerNick,
-			"members": roomMemberBrief(rm.ID),
+			"auto_route": rm.AutoRoute,
+			"members":    roomMemberBrief(rm.ID),
 		})
 	}
 	writeJSON(w, 200, map[string]any{
@@ -80,7 +119,8 @@ func handleAgentRooms(w http.ResponseWriter, r *http.Request, u *User) {
 		out = append(out, map[string]any{
 			"id": rm.ID, "name": rm.Name, "kind": rm.Kind, "unread": rm.Unread,
 			"last_body": rm.LastBody, "last_kind": rm.LastKind, "last_ts": rm.LastTs,
-			"members": roomMemberBrief(rm.ID),
+			"auto_route": rm.AutoRoute,
+			"members":    roomMemberBrief(rm.ID),
 		})
 	}
 	writeJSON(w, 200, map[string]any{"rooms": out})

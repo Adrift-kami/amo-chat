@@ -202,6 +202,8 @@ func main() {
 	mux.HandleFunc("POST /api/agent/send", agentAuth(handleAgentSend))
 	mux.HandleFunc("POST /api/agent/read", agentAuth(handleAgentRead))
 	mux.HandleFunc("POST /api/agent/typing", agentAuth(handleAgentTyping))
+	mux.HandleFunc("POST /api/agent/route-log", agentAuth(handleAgentRouteLog))
+	mux.HandleFunc("POST /api/rooms/route", auth(handleRoomRoute))
 	mux.HandleFunc("GET /api/agent/context", agentAuth(handleAgentContext))
 
 	// 我的 AI 助手（谁都能建，建出来的只有自己能看见能用）

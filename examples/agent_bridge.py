@@ -334,8 +334,15 @@ class Agent:
         self.mut = threading.RLock()
         # 问句→卡：回答最后一行是个问句，就改发「可以 / 先不用」的卡（不写死答案）
         self.question_card = cfg.get("question_card", True) is not False
-        # 无 @ 路由：只给一个实例开（默认关）。规则挑人 → 发一条普通 @消息，复用现有 @ 机制
-        self.route = cfg.get("route") is True
+        # 无 @ 路由：**群选项** rooms.auto_route 控制（默认关，群主在成员面板里开）。
+        # 开着时：群里没人 @ 的消息，由「房间 id 最小的那个 agent」的 bridge 跑一次小模型打分
+        # （pick 选哪个同事 + score 0~1，≥ route_min_score 才叫它）。不靠配置开关。
+        self.route_min_score = float(cfg.get("route_min_score") or 0.5)
+        self.route_timeout = float(cfg.get("route_timeout") or 60)
+        self.route_cmd = list(cfg.get("route_cmd") or [])   # 可选：换更便宜的 CLI 来做判定
+        self.room_auto_route = {}   # room -> bool（群选项「自动应答」，/api/agent/me 带下来）
+        self._route_checked = {}    # room -> 上次刷新房间选项的时间
+        self._route_busy = {}       # room -> 该群最近一次路由判定的开始时间（同一群一次只跑一个）
         # 会读外网的 CLI（hermes 之类）：回答带 meta.read_outside，下一个被 @ 的 AI 会知道
         # 「这段话是读过外网的人转述的」（读外网内容最容易被网页里的话带偏）
         self.reads_outside = cfg.get("reads_outside") is True
@@ -831,6 +838,14 @@ class Agent:
             nick = m.get("nick") or "?"
             role = m.get("role") or "user"
 
+            # 群选项「自动应答」：群里**任何人**（不只是 owner）说的话都可能需要路由判定 ——
+            # 先给路由一次机会（只在「群聊 + 没人 @ 我」时才可能路由），后面的 owner 校验照旧管
+            # 「谁能指挥本 AI 干活」。（codex 审出来的 P1：普通成员发问之前根本走不到路由）
+            pre_routed = False
+            if m.get("room_kind") == "group" and not any(t in raw_body for t in self.tags):
+                pre_routed = True
+                self._try_route(room, m, raw_body)
+
             # 权限先行：普通用户只有 owner 能指挥。这一段必须排在卡片分支之前 ——
             # 否则同房间的其他人引用一下卡片就能触发重试/审批（codex 审出来的 P1）。
             if role != "agent" and m.get("user") != self.owner_id:
@@ -917,9 +932,10 @@ class Agent:
                         hit = tag
                         break
                 if not hit:
-                    # 没被 @ 就不吭声。唯一例外：开了 route 的实例会按规则挑一个 AI 来答
-                    # （只挑「房间里恰好一个其它 AI」+ 问句/请求口吻，多个候选宁可不猜）
-                    if self.route:
+                    # 没被 @ 就不吭声。唯一例外：群选项「自动应答」开着时，由 router 打分决定
+                    # 要不要叫某个 AI 来答（多个候选由模型挑；分数不够就当没人叫）。
+                    # owner 的消息在进handle 时已经提前判过一次（pre_routed），这里别重复判
+                    if not pre_routed:
                         self._try_route(room, m, raw_body)
                     continue
                 bare = body.replace(hit, "", 1).strip(" ，,：:、\n")
@@ -1083,42 +1099,197 @@ class Agent:
         return t.endswith(("？", "?")) or any(w in t for w in Agent.ROUTE_HINTS)
 
     def _refresh_brief(self):
-        """成员表只在启动时缓存过：入群/退群后会失准。路由前刷一次（一次 HTTP，不贵）。"""
+        """成员表和群选项只在启动时缓存过：入群/退群、群主开关后会失准，刷一次（一次 HTTP，不贵）。"""
         me = amo(self.base, self.token, "/api/agent/me", timeout=10)
         if me.get("error") or not me.get("id"):
             return
         for rm in (me.get("rooms") or []):
-            self.member_brief[rm.get("id")] = rm.get("members") or []
+            rid = rm.get("id")
+            self.member_brief[rid] = rm.get("members") or []
+            self.room_auto_route[rid] = bool(rm.get("auto_route"))
+
+    def _is_router(self, room):
+        """这个群里谁负责「无 @ 路由」：id 最小的那个 agent。
+        每个 bridge 按同一份成员表算出同一个答案 → 不会两个 bridge 各打一次分、各 @ 一遍。"""
+        brief = self.member_brief.get(room) or []
+        ids = []
+        for x in brief:
+            try:
+                aid = int(x.get("id") or 0)
+            except (TypeError, ValueError):
+                continue
+            if x.get("role") == "agent" and aid:
+                ids.append(aid)
+        return bool(ids) and int(self.me_id or 0) == min(ids)
 
     def _try_route(self, room, m, raw_body):
-        """群里没 @ 的消息：房间里恰好只有一个别的 AI、且消息像问句/请求 → 发一条普通 @消息
-        把它叫过来（复用现有 @ 机制，零新接口）。多个候选就都不叫 —— 猜错一次比不答更吵。"""
+        """群里没人 @ 的消息：**群选项 auto_route 开着**才走这里 ——
+        由 router（房间 id 最小的 agent）把最近聊天 + 候选 AI 名单丢给模型打一次分，
+        输出 {"pick":"@谁|none","score":0~1}，分数 ≥ route_min_score 才发 @昵称 叫人来答。
+        打分放在独立线程里跑（别阻塞长轮询）；决定记 routing_decisions。"""
         if m.get("role") == "agent":
             return          # agent 之间必须显式 @，自动路由只对人发的消息生效（防接力）
-        self._refresh_brief()
+        # 群选项缓存 15 秒刷一次：群主刚开的开关最迟 15 秒内生效
+        nowts = time.time()
+        if nowts - float(self._route_checked.get(room) or 0) > 15:
+            self._refresh_brief()
+            self._route_checked[room] = nowts
+        if not self.room_auto_route.get(room):
+            return          # 默认关：群里没开「自动应答」就不吭声
+        if not self._is_router(room):
+            return          # 同一个群只让 id 最小的那个 agent 的 bridge 来做判定
+        if len((raw_body or "").strip()) < 2:
+            return
         brief = self.member_brief.get(room) or []
         # 正文里已经 @ 了任何人（含 @全体成员、@另一个 AI）→ 不用路由，免得重复派活
         for x in brief + [{"nick": "全体成员"}, {"nick": "所有人"}]:
             nk = x.get("nick") or ""
             if nk and ("@" + nk) in raw_body:
                 return
-        if not self._looks_like_request(raw_body):
-            return
         cands = [x for x in brief
                  if x.get("role") == "agent" and x.get("id") != self.me_id and x.get("nick")]
-        if len(cands) != 1:
+        if not cands:
             return
-        who = cands[0]["nick"]
-        wid = cands[0].get("id")
-        # 频率闸：10 分钟内刚 @ 过这位同事（不管是路由叫的、还是哪个 AI 自己 @ 的）→ 不重复叫
-        if wid and self._ping_recently(room, wid):
-            self.log("[%s]" % self.name,
-                     "路由 %s：%d 分钟内刚叫过「%s」，不重复 @" % (describe(m), int(self.ping_gap // 60), who))
+        # 频率闸：10 分钟内刚 @ 过的同事不进候选（省得模型白挑一个刚叫过的）
+        fresh = [x for x in cands if not self._ping_recently(room, x.get("id"))]
+        if not fresh:
+            self.log("[%s]" % self.name, "路由 %s：候选最近都被 @ 过，跳过" % describe(m))
             return
-        self.log("[%s]" % self.name, "路由 %s：没人 @，按规则叫「%s」来答" % (describe(m), who))
-        self.send(room, "@%s 你来答一下" % who, reply_to=m.get("id") or 0)
-        if wid:
-            self._note_ping(room, wid)
+        # 同一个群一次只跑一个判定：连发几条消息时别起 N 个线程各打一次分、各 @ 一遍（codex 审出来的 P1）
+        with self.mut:
+            bts = float(self._route_busy.get(room) or 0)
+            if bts and time.time() - bts < self.route_timeout + 5:
+                self.log("[%s]" % self.name, "路由 %s：这个群已有判定在跑，跳过" % describe(m))
+                return
+            self._route_busy[room] = time.time()
+        threading.Thread(target=self._route_decide, args=(room, m, raw_body, fresh),
+                         daemon=True, name="route-" + self.name).start()
+
+    ROUTE_PROMPT = ("你是群聊路由员。群里有一条没人 @ 的消息，判断它是不是在请某个 AI 做事或回答。\n"
+                    "候选 AI：%s\n"
+                    "最近聊天（由旧到新）：\n%s\n"
+                    "最后这条：%s：「%s」\n"
+                    "只输出一行 JSON，不要解释：{\"pick\":\"<候选里某个 AI 的昵称，或 none>\",\"score\":0.0}\n"
+                    "score 是你觉得「该叫它来答」的把握（0~1）：明确在问 AI / 请它做事 ≥0.7；"
+                    "闲聊、自言自语、在问人 ≤0.3。")
+
+    def _route_decide(self, room, m, raw_body, cands):
+        """路由线程：调模型打分 → 过阈值 + 频率闸 → 发一条普通的 `@昵称 你来答一下`。"""
+        try:
+            self._route_decide_inner(room, m, raw_body, cands)
+        finally:
+            with self.mut:
+                self._route_busy.pop(room, None)
+
+    def _route_decide_inner(self, room, m, raw_body, cands):
+        try:
+            verdict = self._score_route(room, m, raw_body, cands)
+        except Exception as e:
+            self.log("[%s]" % self.name, "路由判定出错 %s: %s" % (type(e).__name__, e))
+            return
+        if verdict is None:
+            return
+        pick, score, reason = verdict
+        picked_id = 0
+        for x in cands:
+            try:
+                if x.get("nick") == pick and int(x.get("id") or 0):
+                    picked_id = int(x.get("id"))
+                    break
+            except (TypeError, ValueError):
+                continue
+        ok = bool(picked_id) and score >= self.route_min_score and not self._ping_recently(room, picked_id)
+        self.log("[%s]" % self.name, "路由[打分] %s → pick=%s score=%.2f 候选=%s → %s"
+                 % (describe(m), pick or "none", score,
+                    "/".join(x.get("nick") or "?" for x in cands),
+                    ("叫「%s」" % pick) if ok else "不叫"))
+        self._route_log(room, m.get("id") or 0, cands, pick if ok else "", score,
+                        (reason + "；" if reason else "") + ("" if ok else "未达阈值或已被频率闸过滤"))
+        if not ok:
+            return
+        self.send(room, "@%s 你来答一下" % pick, reply_to=m.get("id") or 0)
+        self._note_ping(room, picked_id)
+
+    def _score_route(self, room, m, raw_body, cands):
+        """拼提示 → 跑一次 CLI（默认用 bridge 自己的 CLI；可配 route_cmd 换更便宜的）
+        → 从输出里抠 {"pick","score"}。跑不动/解析不了返回 None（当作不叫）。"""
+        hist = list(self.hist.get(room) or [])
+        if hist and hist[-1][1] == clip(raw_body, 120):
+            hist = hist[:-1]                 # 最后一条就是当前这条，单独放在「最后这条」里
+        hist = hist[-12:]
+        lines = ["  %s：%s" % (nk, b) for nk, b in hist]
+        names = "、".join(x["nick"] for x in cands)
+        prompt = self.ROUTE_PROMPT % (names, "\n".join(lines) or "  （无）",
+                                      m.get("nick") or "?", clip(raw_body, 500))
+        if self.route_cmd:
+            argv = [str(a).replace("{prompt}", prompt).replace("{workdir}", self.workdir)
+                    for a in self.route_cmd]
+        else:
+            argv = self.build_argv(prompt)
+        proc = self.spawn(argv)
+        result = {}
+        th = threading.Thread(target=lambda: result.setdefault("out", self.collect(proc)), daemon=True)
+        th.start()
+        try:
+            proc.wait(timeout=self.route_timeout)
+        except subprocess.TimeoutExpired:
+            kill_tree(proc)
+            self.log("[%s]" % self.name, "路由判定超时 %ds" % int(self.route_timeout))
+            return None
+        th.join(10)
+        raw = (result.get("out") or b"").decode("utf-8", "replace")
+        answer, _errs = self.parser(raw)
+        if proc.returncode != 0 and not answer:
+            self.log("[%s]" % self.name, "路由判定退出码 %s" % proc.returncode)
+            return None
+        pick, score, reason = self._parse_route_verdict(answer or raw, cands)
+        return pick, score, reason
+
+    @staticmethod
+    def _parse_route_verdict(text, cands):
+        """从模型输出里找第一个能解析的 JSON 对象，取 {"pick","score"}；pick 不在候选里一律当 none。
+        逐个「{」试 raw_decode：模型若先吐了一段别的 JSON（或 markdown 围栏里的示例），也能找到对的。"""
+        s = (text or "").strip()
+        dec = json.JSONDecoder()
+        o = None
+        idx = 0
+        while True:
+            i = s.find("{", idx)
+            if i < 0:
+                break
+            try:
+                obj, _end = dec.raw_decode(s, i)
+                if isinstance(obj, dict) and ("pick" in obj or "score" in obj):
+                    o = obj
+                    break
+            except Exception:
+                pass
+            idx = i + 1
+        if o is None:
+            return "none", 0.0, ("JSON 解析失败" if "{" in s else "没找到 JSON")
+        pick = str(o.get("pick") or "").strip().strip("\"'“”`").lstrip("@").strip()
+        try:
+            score = float(o.get("score") or 0)
+        except (TypeError, ValueError):
+            score = 0.0
+        score = max(0.0, min(1.0, score))
+        names = [x.get("nick") for x in (cands or []) if x.get("nick")]
+        low = {n.lower(): n for n in names}
+        if pick.lower() in low:
+            return low[pick.lower()], score, ""
+        if pick and pick.lower() not in ("none", "null", "无"):
+            return "none", score, "pick 不在候选里：%s" % clip(pick, 30)
+        return "none", score, ""
+
+    def _route_log(self, room, msg_id, cands, picked, score, reason):
+        try:
+            amo(self.base, self.token, "/api/agent/route-log", {
+                "room": room, "msg_id": msg_id,
+                "candidates": [x.get("nick") or "" for x in cands],
+                "picked": picked, "score": score, "reason": clip(reason or "", 200),
+            }, timeout=10)
+        except Exception:
+            pass
 
     def build_prompt(self, m, body):
         """群上下文优先问服务端 /api/agent/context —— 成员和历史由服务端给，
@@ -1220,6 +1391,7 @@ class Agent:
         # 每个群里有谁——AI 要知道「还有哪些同事」，才谈得上互相 @
         for rm in (me.get("rooms") or []):
             self.member_brief[rm.get("id")] = rm.get("members") or []
+            self.room_auto_route[rm.get("id")] = bool(rm.get("auto_route"))
             names = [x.get("nick") for x in (rm.get("members") or [])
                      if x.get("id") != me.get("id") and x.get("nick")]
             if names:

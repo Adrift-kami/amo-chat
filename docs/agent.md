@@ -135,6 +135,9 @@ POST /api/agent/send
 | GET | `/api/agent/messages?room=ID&after=N&limit=50` | 拉某个房间的消息 |
 | POST | `/api/agent/send` | `{room, body, kind?, reply_to?, meta?}` 发消息（`meta.type=choice` 就是一张卡，见上） |
 | POST | `/api/agent/read` | `{room, id?}` 标记已读到哪 |
+| POST | `/api/agent/route-log` | `{room, msg_id, candidates[], picked, score, reason}` 记一条无 @ 路由的小模型打分决策（`routing_decisions` 表）；`room` 必须是 agent 在的房间 |
+
+`/api/agent/me` 与 `/api/agent/rooms` 的每个 room 都带 `auto_route`（群选项「自动应答」，默认 `false`，群主在成员面板里开）。
 
 `poll` 返回：
 

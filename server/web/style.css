@@ -715,3 +715,13 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 
 /* v0.50：被别的 AI 叫来答的回复（via_agent 折成一行小字） */
 .via-tag{font-size:11.5px;color:var(--muted-2);margin:3px 4px 0;line-height:1.4}
+
+/* v0.51：群选项（成员面板里的开关） */
+.opt-row{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--line);border-radius:14px;margin:0 6px 6px}
+.opt-text{flex:1;min-width:0}
+.opt-name{font-size:14.5px;font-weight:600}
+.switch{position:relative;width:46px;height:27px;border-radius:999px;background:var(--line);flex:0 0 auto;transition:background .18s}
+.switch::after{content:'';position:absolute;top:3px;left:3px;width:21px;height:21px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(27,29,34,.25);transition:transform .18s}
+.switch.on{background:var(--accent)}
+.switch.on::after{transform:translateX(19px)}
+.switch:disabled{opacity:.45;cursor:default}

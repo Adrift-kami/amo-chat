@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS rooms (
   kind       TEXT NOT NULL,
   dm_key     TEXT NOT NULL DEFAULT '',
   owner      INTEGER NOT NULL DEFAULT 0,
+  auto_route INTEGER NOT NULL DEFAULT 0,  -- 群选项：没人 @ 时也让 AI 判断要不要接话（默认关）
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_dm ON rooms(dm_key) WHERE dm_key <> '';
@@ -129,6 +130,19 @@ CREATE TABLE IF NOT EXISTS post_comments (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_post_comments ON post_comments(post_id, id);
+-- 无 @ 路由的决策记录：bridge 每次让小模型打分后记一笔（选了谁 / 分数 / 候选），方便查「刚才为啥没叫它」
+CREATE TABLE IF NOT EXISTS routing_decisions (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  room_id    INTEGER NOT NULL,
+  msg_id     INTEGER NOT NULL DEFAULT 0,
+  agent_id   INTEGER NOT NULL DEFAULT 0,
+  candidates TEXT NOT NULL DEFAULT '[]',
+  picked     TEXT NOT NULL DEFAULT '',
+  score      REAL NOT NULL DEFAULT 0,
+  reason     TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_routing_room ON routing_decisions(room_id, id DESC);
 `
 
 // ---- 模型 ----
@@ -154,6 +168,7 @@ type Room struct {
 	Name       string `json:"name"`
 	Kind       string `json:"kind"` // group | dm
 	Owner      int64  `json:"owner"`
+	AutoRoute  bool   `json:"auto_route,omitempty"` // 群选项：没人 @ 时也让 AI 判断要不要接话（默认关）
 	LastBody   string `json:"last_body"`
 	LastFile   string `json:"last_file,omitempty"` // 最后一条是文件时，带上文件名
 	LastKind   string `json:"last_kind"`
@@ -343,6 +358,14 @@ func migrate() error {
 			return fmt.Errorf("migrate members.join_msg: %w", err)
 		}
 		log.Printf("migrate: members.join_msg 已补上")
+	}
+
+	// rooms.auto_route：群选项「自动应答」（没人 @ 时也让 AI 判断要不要接话），默认关
+	if !hasColumn("rooms", "auto_route") {
+		if _, err := db.Exec(`ALTER TABLE rooms ADD COLUMN auto_route INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("migrate rooms.auto_route: %w", err)
+		}
+		log.Printf("migrate: rooms.auto_route 已补上")
 	}
 
 	// users.moments_seen：动态的「看到哪了」（老库新列，默认 0 = 全部算新）
@@ -1085,7 +1108,7 @@ func findRoomByDMKey(key string) (int64, error) {
 
 // userRooms 返回带未读数和最后一条消息的房间列表
 func userRooms(userID int64) ([]Room, error) {
-	q := `SELECT r.id, r.name, r.kind, r.owner,
+	q := `SELECT r.id, r.name, r.kind, r.owner, r.auto_route,
 	  COALESCE((SELECT m.body  FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_body,
 	  COALESCE((SELECT m.file_name FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_file,
 	  COALESCE((SELECT m.kind  FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_kind,
@@ -1102,10 +1125,12 @@ func userRooms(userID int64) ([]Room, error) {
 	out := []Room{}
 	for rows.Next() {
 		var r Room
-		if err := rows.Scan(&r.ID, &r.Name, &r.Kind, &r.Owner, &r.LastBody, &r.LastFile,
+		var autoRoute int
+		if err := rows.Scan(&r.ID, &r.Name, &r.Kind, &r.Owner, &autoRoute, &r.LastBody, &r.LastFile,
 			&r.LastKind, &r.LastTs, &r.Unread); err != nil {
 			return nil, err
 		}
+		r.AutoRoute = autoRoute != 0
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {

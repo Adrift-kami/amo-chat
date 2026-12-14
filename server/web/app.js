@@ -363,6 +363,11 @@ function handleEvent(d) {
       if (MP.open) syncMomentsTail();
       else if (d.act === 'post') refreshMomentUnread();
       break;
+    case 'room_route':        // 群主改了「自动应答」开关：等房间列表刷完再重画成员面板（不然会拿着旧值画）
+      refreshRooms().then(() => {
+        if (S.sheetKind === 'members' && !$('#sheet').classList.contains('hidden')) $('#btnMembers').click();
+      });
+      break;
   }
 }
 
@@ -447,23 +452,28 @@ async function catchUp() {
   }
 }
 
-// 合并同一时刻的多次刷新：正在拉的时候又被喊，就在这次回来后补一次。
-// 否则 room_new 和紧随其后的 msg 会各拉一次，先发出去的那次快照可能是旧的
-// （表现为"对方发来消息了，但列表里还是空白/没有红点"）。
-let roomsRefreshing = false;
-let roomsAgain = false;
+// 合并同一时刻的多次刷新：正在拉的时候又被喊，就等它回来再补拉一次（最后那次才是新的）。
+// 返回的 Promise 一定在「真正拿到最新列表」之后才 resolve —— 调用方（如群的自动应答开关）
+// 要等它之后才重画界面，否则会拿着旧值画（codex 审出来的 P2）。
+let roomsRefreshing = null;
 async function refreshRooms() {
-  if (roomsRefreshing) { roomsAgain = true; return; }
-  roomsRefreshing = true;
+  if (roomsRefreshing) {
+    await roomsRefreshing.catch(() => {});
+    return refreshRooms();
+  }
+  const p = (async () => {
+    try {
+      const d = await api('/api/rooms');
+      S.rooms = d.rooms || [];
+      renderRooms();
+      updateChatHead();  // 群成员变了，头部"3 人 · 1 在线"也要跟着变
+    } catch (e) { /* ignore */ }
+  })();
+  roomsRefreshing = p;
   try {
-    const d = await api('/api/rooms');
-    S.rooms = d.rooms || [];
-    renderRooms();
-    updateChatHead();  // 群成员变了，头部"3 人 · 1 在线"也要跟着变
-  } catch (e) { /* ignore */ }
-  finally {
-    roomsRefreshing = false;
-    if (roomsAgain) { roomsAgain = false; refreshRooms(); }
+    await p;
+  } finally {
+    if (roomsRefreshing === p) roomsRefreshing = null;
   }
 }
 
@@ -1884,6 +1894,29 @@ $('#btnMembers').onclick = async () => {
   if (!members.length) body.appendChild(el('div', 'empty', '没有成员信息'));
   const inRoom = new Set(members.map((u) => u.id));
   if (r.kind === 'group') {
+    // 群选项：自动应答（默认关）—— 没人 @ 时也先让 AI 判断要不要接话
+    body.appendChild(el('div', 'sheet-sec', '群选项'));
+    const canEdit = r.owner === S.me.id || S.meAdmin;
+    const opt = el('div', 'opt-row');
+    const ot = el('div', 'opt-text');
+    ot.appendChild(el('div', 'opt-name', '自动应答'));
+    ot.appendChild(el('div', 'sub', '没人 @ 时，也让 AI 先判断要不要接话（开了会多花模型调用）。' +
+      (canEdit ? '' : '只有群主能改。')));
+    opt.appendChild(ot);
+    const sw = el('button', 'switch' + (r.auto_route ? ' on' : ''));
+    sw.type = 'button';
+    sw.disabled = !canEdit;
+    sw.title = r.auto_route ? '已开启' : '已关闭';
+    sw.onclick = async () => {
+      try {
+        const d = await api('/api/rooms/route', { method: 'POST', body: { room_id: r.id, enabled: !r.auto_route } });
+        r.auto_route = !!d.auto_route;
+        sw.classList.toggle('on', r.auto_route);
+        toast(r.auto_route ? '已开启自动应答' : '已关闭自动应答');
+      } catch (e) { toast(e.message); }
+    };
+    opt.appendChild(sw);
+    body.appendChild(opt);
     body.appendChild(el('div', 'sheet-sec', `群成员（${members.length}）`));
   }
   for (const u of members) {

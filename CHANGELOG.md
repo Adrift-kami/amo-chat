@@ -6,6 +6,48 @@
 
 ---
 
+## 0.51 - 2026-12-15
+
+### 无 @ 路由改成「群选项 + 小模型打分」（默认关）
+
+卡密的决定：小模型打分版还是要 —— 做成**群选项**，需要就开、不需要就关，默认关闭。
+
+**服务端**
+- `rooms.auto_route` 新列（默认 0，migrate 补列）；`Room.AutoRoute`；`/api/rooms`、`/api/agent/me`、
+  `/api/agent/rooms` 每个 room 都带 `auto_route`
+- `POST /api/rooms/route {room_id, enabled}`：只群聊、只群主或管理员；改完向房间成员广播
+  `{"t":"room_route","room":id,"auto_route":bool}`
+- 新表 `routing_decisions(id, room_id, msg_id, agent_id, candidates, picked, score, reason, created_at)` +
+  `POST /api/agent/route-log`（bridge 记每次打分决定，方便查「刚才为啥没叫」）
+
+**bridge（`examples/agent_bridge.py`）**
+- 不再用配置开关 `route: true` 和「恰好一个 AI + 问句」规则；**看群选项**：
+  `_try_route` 15 秒缓存刷一次 `/api/agent/me` 的 `auto_route`；开着时由**房间里 id 最小的 agent**
+  的那个 bridge 做判定（`_is_router`，所有人算出同一答案，不会两边各 @ 一遍）
+- `_score_route`：把最近 12 条聊天 + 候选 AI 名单 + 这条消息丢给模型（默认用 bridge 自己的 CLI；
+  可配 `route_cmd` 换便宜的），要它只回 `{"pick":"@谁 或 none","score":0~1}`；
+  `score ≥ 0.5`（`route_min_score`）且 pick 在候选里且 10 分钟内没 @ 过 → 发 `@它 你来答一下`（reply_to=原消息）
+- 打分在独立线程（不堵长轮询）；同一群一次只跑一个判定（`_route_busy`，连发不会并发重复 @）；
+  `_parse_route_verdict` 逐个 `{` 试解析（前后有别的 JSON/围栏也能挑到对的）、去掉 `@`/引号、昵称大小写不敏感
+- **普通群成员**发的消息也进路由判定（把 `_try_route` 挪到 owner 权限校验之前；能指挥本 AI 干活的仍只有 owner）
+- 旧 `_looks_like_request` / `ROUTE_HINTS` 规则留着不用（打分替代）
+
+**前端**
+- 群聊「成员面板」顶部新增「群选项 → 自动应答」开关（`.switch`）：群主/管理员可点，其他人禁用并注明
+  「只有群主能改」；点完 POST 后本地立刻翻转，WS `room_route` 到了再对齐
+- `refreshRooms()` 改成「返回的 Promise 一定在真正拿到最新列表后才 resolve」（并发时等前一次再补拉），
+  避免重画成员面板拿着旧值
+- 说明文字：「没人 @ 时，也让 AI 先判断要不要接话（开了会多花模型调用）」
+
+**验证**
+- `tests/cards_test.py` 36/36（新增 8 条：默认关 / 非群主 403 / 群主开关 / 列表带 auto_route /
+  agent `/me` 带 / route-log 200 与不在房间 400）
+- bridge 路由单测 28/28（开关门控、router 选举、阈值、频率闸、并发闸、决策记录、解析边界）+ 上轮 16/16 回归
+- UI 截图看过：成员面板开关三态（关 → 开 → 关）正常
+- codex 复审 2 个 P1 + 2 个 P2 全修（普通成员消息走不到路由、并发重复 @、面板拿旧值画、解析漏判）
+- 线上：md5 `2d39abbb62215468384ea8e001203c6a` 一致，active，https 200；`POST /api/rooms/route` 无鉴权 401（路由已注册）；
+  启动日志 `migrate: rooms.auto_route 已补上`；表 `routing_decisions` 已建；线上 `app.js` 有「自动应答」
+
 ## 0.50 - 2026-12-15
 
 ### agent 机制收尾：last_ping、待答卡去重 + 超时、read_outside 继承、via_agent 折叠

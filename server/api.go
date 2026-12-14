@@ -241,6 +241,50 @@ func handleGroupRoom(w http.ResponseWriter, r *http.Request, u *User) {
 	writeJSON(w, 200, map[string]any{"room_id": rm.ID})
 }
 
+// POST /api/rooms/route  {room_id, enabled} —— 群选项「自动应答」（默认关）
+//
+// 开着时：群里没人 @ 的消息，bridge 会先让小模型打分判断要不要叫某个 AI 来答（≥0.5 才叫）。
+// 只有群主或管理员能改；改完广播 room_route，各端刷新房间列表。
+func handleRoomRoute(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		RoomID  int64 `json:"room_id"`
+		Enabled bool  `json:"enabled"`
+	}
+	if err := readJSON(r, &req); err != nil || req.RoomID <= 0 {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	rm, err := roomByID(req.RoomID)
+	if err != nil {
+		writeErr(w, 404, "群不存在")
+		return
+	}
+	if rm.Kind != "group" {
+		writeErr(w, 400, "只有群聊有这个选项")
+		return
+	}
+	if !isMember(rm.ID, u.ID) {
+		writeErr(w, 403, "你不在这个群里")
+		return
+	}
+	if rm.Owner != u.ID && !u.IsAdmin() {
+		writeErr(w, 403, "只有群主或管理员能改这个设置")
+		return
+	}
+	v := 0
+	if req.Enabled {
+		v = 1
+	}
+	if _, err := db.Exec(`UPDATE rooms SET auto_route=? WHERE id=?`, v, rm.ID); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if b, err := json.Marshal(map[string]any{"t": "room_route", "room": rm.ID, "auto_route": req.Enabled}); err == nil {
+		hub.broadcastRoom(rm.ID, b)
+	}
+	writeJSON(w, 200, map[string]any{"room_id": rm.ID, "auto_route": req.Enabled})
+}
+
 // POST /api/rooms/hide  {room_id}   —— 删除聊天（只影响我自己，来新消息会回来）
 func handleHideRoom(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
