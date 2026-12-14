@@ -712,3 +712,6 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
   .mp-head .mp-title{text-align:left}
   .mp-head .icon-btn:first-child{margin-right:0}
 }
+
+/* v0.50：被别的 AI 叫来答的回复（via_agent 折成一行小字） */
+.via-tag{font-size:11.5px;color:var(--muted-2);margin:3px 4px 0;line-height:1.4}

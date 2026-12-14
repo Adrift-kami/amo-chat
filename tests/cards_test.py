@@ -127,6 +127,21 @@ def main():
     check("答过之后 waiting_cards 清空", len((ctx3 or {}).get("waiting_cards") or []) == 0,
           (ctx3 or {}).get("waiting_cards"))
 
+    print("[7] via_agent / read_outside 从 meta 透出来")
+    st, r = req("/api/agent/send", {"room": room, "body": "@小墨 你来看下",
+                                   "meta": {"via_agent": "甲同事", "read_outside": 1}}, token=atok2)
+    check("带 via_agent + read_outside 发消息", st == 200 and r.get("id"), (st, r))
+    mid = r.get("id")
+    st, ctx4 = req(f"/api/agent/context?room={room}&limit=10", token=atok)
+    mm = [x for x in ((ctx4 or {}).get("messages") or []) if x.get("id") == mid]
+    check("context 里带 via_agent", bool(mm) and mm[0].get("via_agent") == "甲同事", mm)
+    check("context 里带 read_outside", bool(mm) and mm[0].get("read_outside") is True, mm)
+    st, pm = req(f"/api/agent/messages?room={room}&after={mid - 1}&limit=5", token=atok)
+    pm = pm.get("messages") or []
+    pmm = [x for x in pm if x.get("id") == mid]
+    check("agent 拉消息也带两个标记", bool(pmm) and pmm[0].get("via_agent") == "甲同事"
+          and pmm[0].get("read_outside") is True, pmm)
+
     wa.s.close()
     wb.s.close()
     print(f"\n通过 {len(PASS)} / {len(PASS) + len(FAIL)}")

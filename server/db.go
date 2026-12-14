@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -697,6 +698,34 @@ type agentMsg struct {
 	Mine     bool   `json:"mine"`
 	ReplyTo  int64  `json:"reply_to"`   // 引用的是哪条（卡片按钮点击会带）
 	Origin   string `json:"origin"`     // app | agent | card | system（见 Message.Origin）
+	// 从 meta 里摘出来的两个标记（给 bridge / context 用）
+	ReadOutside bool   `json:"read_outside,omitempty"` // 这条是读过外网的 AI 说的
+	ViaAgent    string `json:"via_agent,omitempty"`    // 被哪个 agent @ 来的
+	Meta        string `json:"-"`                      // 原始 meta JSON，只用来解析上面两个
+}
+
+// parseAgentMeta 从 messages.meta 里取 read_outside / via_agent 两个布尔/字符串标记。
+// read_outside 兼容 true / 1 / "1" 三种写法（bridge 发的可能是 1）。
+func parseAgentMeta(raw string) (readOutside bool, via string) {
+	if raw == "" {
+		return
+	}
+	var mm map[string]any
+	if json.Unmarshal([]byte(raw), &mm) != nil {
+		return
+	}
+	switch v := mm["read_outside"].(type) {
+	case bool:
+		readOutside = v
+	case float64:
+		readOutside = v == 1
+	case string:
+		readOutside = v == "1" || v == "true"
+	}
+	if s, ok := mm["via_agent"].(string); ok {
+		via = s
+	}
+	return
 }
 
 func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
@@ -704,7 +733,7 @@ func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
 		limit = 100
 	}
 	rows, err := db.Query(`SELECT m.id,m.room_id,COALESCE(r.name,''),r.kind,m.user_id,
-		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at,m.reply_to,m.origin
+		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at,m.reply_to,m.origin,m.meta
 		FROM messages m
 		JOIN rooms r ON r.id=m.room_id
 		JOIN members mem ON mem.room_id=m.room_id AND mem.user_id=?
@@ -720,10 +749,11 @@ func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
 	for rows.Next() {
 		var a agentMsg
 		if rows.Scan(&a.ID, &a.Room, &a.RoomName, &a.RoomKind, &a.User, &a.Nick,
-			&a.Role, &a.Kind, &a.Body, &a.Ts, &a.ReplyTo, &a.Origin) != nil {
+			&a.Role, &a.Kind, &a.Body, &a.Ts, &a.ReplyTo, &a.Origin, &a.Meta) != nil {
 			continue
 		}
 		a.Mine = a.User == userID
+		a.ReadOutside, a.ViaAgent = parseAgentMeta(a.Meta)
 		if a.ID > maxID {
 			maxID = a.ID
 		}
@@ -744,7 +774,7 @@ func recentMessages(roomID int64, n int, afterID int64) []agentMsg {
 		n = 15
 	}
 	rows, err := db.Query(`SELECT m.id,m.room_id,COALESCE(r.name,''),r.kind,m.user_id,
-		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at,m.reply_to,m.origin
+		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at,m.reply_to,m.origin,m.meta
 		FROM messages m
 		JOIN rooms r ON r.id=m.room_id
 		JOIN users u ON u.id=m.user_id
@@ -758,9 +788,10 @@ func recentMessages(roomID int64, n int, afterID int64) []agentMsg {
 	for rows.Next() {
 		var a agentMsg
 		if rows.Scan(&a.ID, &a.Room, &a.RoomName, &a.RoomKind, &a.User, &a.Nick,
-			&a.Role, &a.Kind, &a.Body, &a.Ts, &a.ReplyTo, &a.Origin) != nil {
+			&a.Role, &a.Kind, &a.Body, &a.Ts, &a.ReplyTo, &a.Origin, &a.Meta) != nil {
 			continue
 		}
+		a.ReadOutside, a.ViaAgent = parseAgentMeta(a.Meta)
 		tmp = append(tmp, a)
 	}
 	out := make([]agentMsg, 0, len(tmp))

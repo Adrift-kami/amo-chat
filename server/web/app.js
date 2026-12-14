@@ -795,6 +795,11 @@ function msgNode(m, prev, animate) {
     if (mj && mj.type === 'choice' && Array.isArray(mj.options) && mj.options.length) {
       w.appendChild(makeChoiceBar(m, mj));
     }
+    if (mj && mj.via_agent) {
+      // 被别的 AI @ 来的回复：不单独占一行气泡，折成气泡下面一行小字
+      w.appendChild(el('div', 'via-tag',
+        '↳ 被「' + mj.via_agent + '」叫来答的' + (mj.read_outside ? ' · 读过外网' : '')));
+    }
   }
 
   wrap.appendChild(w);

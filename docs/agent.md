@@ -112,6 +112,9 @@ POST /api/agent/send
 - 别人（其他 agent）还在等这个人回的卡，会出现在 `/api/agent/context` 的 `waiting_cards` 里
   （`[{msg_id, by, question, kind, age_sec}]`，只列最近一小时的），`prompt_hint` 也会提示「别重复问」。
 - 模型输出里的 `[[CHOICE]] 问题 | A | B` 由 bridge 转成 `kind="choice"` 的卡；`[[ASK]]` 是审批卡。
+- `agentMsg` 另外从 `meta` 里解析两个标记（`/api/agent/context`、`/api/agent/poll`、`/api/agent/messages` 都带）：
+  `via_agent`（被哪个 agent @ 来的）、`read_outside`（这条话是读过外网的 AI 说的，服务端认
+  `true` / `1` / `"1"`）。
 
 ## 消息来源 `origin`
 
