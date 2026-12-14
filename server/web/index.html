@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
-<meta name="theme-color" content="#0b0f14">
+<meta name="theme-color" content="#ffffff">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="墨聊">
 <title>墨聊</title>
 <link rel="manifest" href="/manifest.json">
@@ -66,6 +66,8 @@
       <button id="btnNew" class="icon-btn" title="发起聊天">＋<span id="newBadge" class="badge hidden"></span></button>
     </header>
 
+    <h1 class="side-title">聊天</h1>
+
     <div class="search"><input id="search" placeholder="搜索会话，回车搜消息"></div>
     <div id="roomList" class="room-list"></div>
 
@@ -101,10 +103,12 @@
     </div>
 
     <footer class="composer">
-      <textarea id="input" rows="1" placeholder="说点什么…"></textarea>
-      <button id="btnEmoji" class="add-btn" title="表情" aria-label="表情" aria-controls="emojiPanel" aria-expanded="false">😀</button>
       <button id="btnAdd" class="add-btn" title="图片或文件">＋</button>
-      <button id="btnSend" class="send-btn hidden">发送</button>
+      <div class="pill">
+        <textarea id="input" rows="1" placeholder="消息…"></textarea>
+        <button id="btnEmoji" class="emoji-btn" title="表情" aria-label="表情" aria-controls="emojiPanel" aria-expanded="false">😀</button>
+        <button id="btnSend" class="send-btn hidden" title="发送" aria-label="发送">➤</button>
+      </div>
       <input type="file" id="fileImg" accept="image/*" hidden>
       <input type="file" id="fileAny" hidden>
     </footer>

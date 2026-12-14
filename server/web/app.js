@@ -52,7 +52,7 @@ function makeAvatar(u, extra = '') {
   if (u && u.role === 'agent') {
     d.classList.add('agent-av');
     d.textContent = '🤖';
-    d.style.background = 'linear-gradient(150deg,#2b3a52,#1b2433)';
+    d.style.background = '#e3f7ed';
     return d;
   }
   if (u && u.avatar) {
@@ -63,6 +63,7 @@ function makeAvatar(u, extra = '') {
     d.textContent = initial(u && u.nickname);
   }
   d.style.background = hueOf(u && u.id);
+  d.style.color = hueInk(u && u.id);
   return d;
 }
 
@@ -79,7 +80,12 @@ function aiTag(extra) {
 
 function hueOf(id) {
   const h = ((id || 1) * 137) % 360;
-  return `linear-gradient(145deg,hsl(${h} 24% 26%),hsl(${(h + 40) % 360} 22% 36%))`;
+  // 浅色底 + 同色系深字（v0.47 浅色主题）
+  return `linear-gradient(145deg,hsl(${h} 46% 87%),hsl(${(h + 40) % 360} 42% 81%))`;
+}
+function hueInk(id) {
+  const h = ((id || 1) * 137) % 360;
+  return `hsl(${h} 42% 30%)`;
 }
 
 function fmtTime(ts) {
@@ -706,16 +712,15 @@ function msgNode(m, prev, animate) {
   }
 
   const w = el('div', 'msg-wrap');
-  const meta = el('div', 'msg-meta');
   const room = S.rooms.find((r) => r.id === m.room);
   const isDm = room && room.kind === 'dm';
-  if ((mine || isDm)) {
-    meta.textContent = fmtTime(m.ts);
-  } else {
+  // 时间挪进气泡右下（Element X 样式）；群聊里别人发的消息上方只留名字
+  if (!mine && !isDm) {
+    const meta = el('div', 'msg-meta');
     const su = S.users.find((x) => x.id === m.user);
-    meta.textContent = `${m.nick || '?'}${su && su.role === 'agent' ? ' 🤖' : ''} · ${fmtTime(m.ts)}`;
+    meta.textContent = `${m.nick || '?'}${su && su.role === 'agent' ? ' 🤖' : ''}`;
+    w.appendChild(meta);
   }
-  w.appendChild(meta);
 
   const quote = (m.reply_to && !m.revoked) ? makeQuote(m) : null;
 
@@ -738,6 +743,7 @@ function msgNode(m, prev, animate) {
       info.appendChild(el('span', 'file-size', sz));
     }
     card.appendChild(info);
+    info.appendChild(el('span', 'btime file-time', fmtTime(m.ts)));
     if (!m.file_expired) {
       const dl = el('span', 'file-dl' + (done ? ' done' : ''), done ? '✓' : '↓');
       dl.title = done ? '已下载' : '点击下载';
@@ -769,6 +775,11 @@ function msgNode(m, prev, animate) {
     fillBubble(b, m.body, m.room);
     if (!mine && mentionsMe(m.body)) b.classList.add('has-me');
     if (m.edited_at) b.appendChild(el('span', 'edited', '（已编辑）'));
+  }
+  // 时间放进气泡右下（别人、自己、群聊私聊都放；文件的时间在上面 file-card 里）；
+  // 撤回的也留个时间，不然「你撤回了一条消息」不知道是几点撤的。
+  if (m.kind !== 'file' && m.kind !== 'system') {
+    b.appendChild(el('span', 'btime', fmtTime(m.ts)));
   }
   w.appendChild(b);
 
@@ -957,6 +968,7 @@ function positionEmojiPanel() {
 function closeEmojiPanel() {
   emojiPanel.classList.add('hidden');
   btnEmoji.setAttribute('aria-expanded', 'false');
+  syncComposer();   // 面板关了要把「有字时只露发送」的状态补上
 }
 
 // 鼠标点按钮时保留 textarea 的选区；触摸滚动仍走浏览器的默认行为。
@@ -988,15 +1000,17 @@ function autosize() {
   input.style.height = Math.min(132, input.scrollHeight) + 'px';
 }
 
-/* 空输入时右边只露「＋」和表情，有字了就换成「发送」——跟微信一个思路，
-   好处是三个 36px 的按钮不用同时挤在右边。 */
+/* 空输入时输入框里显示表情，有字了就换成发送箭头（＋ 常驻左侧）。
+   v0.47 起照 Element X：左边黑色圆形＋，胶囊框里右边一个「表情 / 发送」共用位。 */
 function syncComposer() {
   const has = !!input.value.trim();
   const send = $('#btnSend');
-  const add = $('#btnAdd');
-  if (!send || !add) return;
-  send.classList.toggle('hidden', !has);
-  add.classList.toggle('hidden', has);
+  const emo = $('#btnEmoji');
+  if (send) send.classList.toggle('hidden', !has);
+  // 表情面板开着时要把 😀 留着 —— 不然插一个表情后输入框有字了、按钮被换成发送，
+  // 面板就没地方关（codex 审出来的 P2）。
+  const panelOpen = emojiPanel && !emojiPanel.classList.contains('hidden');
+  if (emo) emo.classList.toggle('hidden', has && !panelOpen);
 }
 input.addEventListener('input', () => {
   autosize();
@@ -1928,7 +1942,9 @@ function updateJump() {
   if (!j) return;
   if (isAtBottom()) { j.classList.add('hidden'); S.pending = 0; return; }
   j.classList.remove('hidden');
-  $('#jumpTxt').textContent = S.pending ? `${S.pending} 条新消息` : '回到最新';
+  const t = $('#jumpTxt');
+  if (S.pending) { t.textContent = S.pending > 99 ? '99+' : String(S.pending); j.classList.add('has-n'); }
+  else { t.textContent = ''; j.classList.remove('has-n'); }
 }
 $('#jump').onclick = () => { S.pending = 0; scrollBottom(); updateJump(); };
 $('#msgList').addEventListener('scroll', () => {

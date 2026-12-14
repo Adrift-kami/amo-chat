@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg">#0B0F14</color>
-    <color name="panel">#111821</color>
-    <color name="accent">#2DD4BF</color>
-    <color name="text">#E8EEF4</color>
-    <color name="muted">#8797A8</color>
+    <!-- v0.47 浅色主题（照 Element X）：启动底色 + 状态栏/导航栏（WebView 壳自己画，不跟 meta theme-color） -->
+    <color name="bg">#FFFFFF</color>
+    <color name="panel">#FFFFFF</color>
+    <color name="accent">#0DBD8B</color>
+    <color name="text">#1B1D22</color>
+    <color name="muted">#656D77</color>
 </resources>

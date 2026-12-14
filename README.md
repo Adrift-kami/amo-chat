@@ -1,7 +1,7 @@
 # 墨聊 · amo-chat
 
 自己人用的小聊天软件。Go 单二进制 + SQLite + 零框架前端（PWA）+ Android WebView 壳。
-界面手感照微信/QQ 做，中文 UI。
+手机端界面照 Element X Android 的浅色视觉语言（白底 / 浅灰气泡 / 绿色强调色 #0dbd8b），中文 UI。
 
 - **线上**：<https://118.31.4.118>（阿里云轻量，Let's Encrypt 裸 IP 证书，HTTPS + WSS）
 - **Android**：`dist/墨聊-1.1-debug.apk`（WebView 壳，服务器地址编译期写死）
