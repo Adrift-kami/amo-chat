@@ -48,8 +48,12 @@ if sys.stderr is None:
 # 审批协议：agent 要做不可逆操作时，单独输出一行 `[[ASK]] 做什么 | 允许 | 拒绝`。
 # 约定极短，只为省 token —— 这段话会拼进每次任务的 prompt 末尾。
 ASK_RE = re.compile(r"\[\[ASK\]\]\s*(.+)")
+# 选择卡协议：模型想让对方从几个选项里挑一个，单独输出一行 `[[CHOICE]] 问题 | 选项1 | 选项2`
+CHOICE_RE = re.compile(r"\[\[CHOICE\]\]\s*(.+)")
 APPROVAL_HINT = ("（要做不可逆操作——删文件/覆盖/git reset——先单独输出一行："
-                 "[[ASK]] 要做什么 | 允许 | 拒绝，然后停下等我确认；其余情况别写这行。）")
+                 "[[ASK]] 要做什么 | 允许 | 拒绝，然后停下等我确认；"
+                 "要让人在几个选项里挑一个，就单独一行 [[CHOICE]] 问题 | 选项1 | 选项2，然后停下；"
+                 "其余情况别写这两行。）")
 
 SPLIT = 3800       # 服务端 maxBodyLen = 4000 字符（rune），切分留点余量
 POLL_TIMEOUT = 25  # 长轮询挂多久（服务端上限 55）
@@ -323,6 +327,10 @@ class Agent:
         self.state_lock = threading.Lock()   # 落盘互斥（worker / 轮询两个线程都会来存）
         # 问句→卡：回答最后一行是个问句，就改发「可以 / 先不用」的卡（不写死答案）
         self.question_card = cfg.get("question_card", True) is not False
+        # 无 @ 路由：只给一个实例开（默认关）。规则挑人 → 发一条普通 @消息，复用现有 @ 机制
+        self.route = cfg.get("route") is True
+        self.me_id = 0
+        self.member_brief = {}   # room -> [{id,nick,role}]（路由要知道谁是 agent）
         # 这条线得活过进程重启，否则"我不看了"重启就白说 —— 落盘到配置文件旁边的 .state.json
         _cp = cfg.get("_config_path") or ""
         self.state_path = (os.path.splitext(_cp)[0] + ".state.json") if _cp else ""
@@ -366,27 +374,30 @@ class Agent:
                 self.log("[%s]" % self.name,
                          "写状态失败 %s: %s" % (type(e).__name__, e))
 
-    def send(self, room, body, reply_to=0):
-        r = amo(self.base, self.token, "/api/agent/send",
-                {"room": room, "body": body, "reply_to": reply_to or 0})
+    def send(self, room, body, reply_to=0, meta=None):
+        payload = {"room": room, "body": body, "reply_to": reply_to or 0}
+        if meta:
+            payload["meta"] = meta
+        r = amo(self.base, self.token, "/api/agent/send", payload)
         if r.get("error"):
             self.log("[%s]" % self.name, "发送失败：%s" % r["error"])
             return 0
         return r.get("id") or 0
 
-    def send_long(self, room, text, reply_to=0):
-        """按 3800 字切段，分多条发，只有第一条带 reply_to。"""
+    def send_long(self, room, text, reply_to=0, via=""):
+        """按 3800 字切段，分多条发，只有第一条带 reply_to（和 via_agent 标记）。"""
         parts = split_body(text) or ["（没有内容）"]
         first = 0
         for i, p in enumerate(parts):
-            mid = self.send(room, p, reply_to if i == 0 else 0)
+            mid = self.send(room, p, reply_to if i == 0 else 0,
+                            meta={"via_agent": via} if (via and i == 0) else None)
             if i == 0:
                 first = mid
             if len(parts) > 1:
                 self.log("[%s]" % self.name, "分段 %d/%d (%d 字)" % (i + 1, len(parts), len(p)))
         return first
 
-    def send_choice(self, room, body, options, hint="", reply_to=0, kind=""):
+    def send_choice(self, room, body, options, hint="", reply_to=0, kind="", via=""):
         """发一张选择卡（前端渲染成气泡下面一排按钮）。options=[{id,label}]
         kind 会一并进 meta（ask/stretch/confirm…），服务端靠它落 cards.kind。"""
         meta = {"type": "choice", "options": options}
@@ -394,6 +405,8 @@ class Agent:
             meta["hint"] = hint
         if kind:
             meta["kind"] = kind
+        if via:
+            meta["via_agent"] = via
         r = amo(self.base, self.token, "/api/agent/send",
                 {"room": room, "body": body, "reply_to": reply_to or 0, "meta": meta})
         if r.get("error"):
@@ -501,6 +514,7 @@ class Agent:
     def run_task(self, m):
         room = m["room"]
         prompt = m["_prompt"]
+        via = m.get("_via") or ""        # 这条是别的 agent @ 我来的：发回去的消息打个 via_agent 标记
         where = describe(m)
         self.log("[%s]" % self.name, "→ %s 开跑：%s" % (where, clip(prompt, 60)))
         if self.ack not in (False, None, ""):
@@ -566,16 +580,21 @@ class Agent:
 
         # 审批协议：输出里有 [[ASK]] 就不直接执行，先让人点头
         ask = ASK_RE.search(answer)
+        ch = CHOICE_RE.search(answer)
+        # 两个标记同时出现时，按先出现的那个处理（别把前面的选择卡文案当审批正文发出去）
+        if ch is not None and ask is not None and ch.start() < ask.start():
+            ask = None
         if ask:
             parts = [x.strip() for x in ask.group(1).split("|") if x.strip()]
             desc = parts[0] if parts else "需要你确认"
             opts = parts[1:5] or ["允许", "拒绝"]
             before = answer[:ask.start()].strip()
             if before:
-                self.send_long(room, before, m.get("id") or 0)
+                self.send_long(room, before, m.get("id") or 0, via=via)
             cid = self.send_choice(room, "🔐 要你点头：" + clip(desc, 120),
                                    [{"id": o, "label": o} for o in opts],
-                                   hint="批准后我接着做", reply_to=m.get("id") or 0, kind="ask")
+                                   hint="批准后我接着做", reply_to=m.get("id") or 0, kind="ask",
+                                   via=via)
             if cid:
                 self.pending[cid] = {"room": room, "room_name": m.get("room_name") or "",
                                      "desc": desc, "task": m, "opts": list(opts),
@@ -586,6 +605,28 @@ class Agent:
             self.log("[%s]" % self.name, "→ 发起审批：%s（%d 选项）" % (clip(desc, 40), len(opts)))
             return
 
+        # 选择卡协议：模型自己写的 `[[CHOICE]] 问题 | A | B` → 发一张普通选择卡（不是审批）
+        if ch:
+            parts = [x.strip() for x in ch.group(1).split("|") if x.strip()]
+            if len(parts) >= 3:      # 至少：问题 + 两个选项
+                q = parts[0]
+                opts = parts[1:5]
+                before = answer[:ch.start()].strip()
+                if before:
+                    self.send_long(room, before, m.get("id") or 0, via=via)
+                cid = self.send_choice(room, clip(q, 300),
+                                       [{"id": o, "label": o} for o in opts],
+                                       reply_to=m.get("id") or 0, kind="choice", via=via)
+                if cid:
+                    self.pending[cid] = {"room": room, "room_name": m.get("room_name") or "",
+                                         "kind": "choice", "desc": q, "task": m,
+                                         "opts": list(opts)}
+                    while len(self.pending) > 20:
+                        self.pending.pop(next(iter(self.pending)))
+                    self._save_state()
+                self.log("[%s]" % self.name, "→ 发起选择：%s（%d 选项）" % (clip(q, 40), len(opts)))
+                return
+
         # 问句→卡：回答最后一行是个问句（「要不要我顺手…？」），就别当纯文本发出去等人手打；
         # 改发一张「可以 / 先不用」的卡，点了才继续 —— 用代码保证「问了就等」。
         if self.question_card and self._is_question(answer):
@@ -593,7 +634,7 @@ class Agent:
             cid = self.send_choice(room, answer,
                                    [{"id": "yes", "label": "可以"},
                                     {"id": "no", "label": "先不用"}],
-                                   reply_to=m.get("id") or 0, kind="confirm")
+                                   reply_to=m.get("id") or 0, kind="confirm", via=via)
             if cid:
                 self.pending[cid] = {"room": room, "room_name": m.get("room_name") or "",
                                      "kind": "confirm", "desc": clip(last, 120),
@@ -605,7 +646,7 @@ class Agent:
                 return
             # 发卡失败就退回普通消息
 
-        self.send_long(room, answer, m.get("id") or 0)
+        self.send_long(room, answer, m.get("id") or 0, via=via)
         self.log("[%s]" % self.name, "← %s 用时 %.1fs，%d 字" % (where, cost, len(answer)))
 
     # ---------- 问句 / 拒绝 的判定（纯代码，不需要模型） ----------
@@ -739,7 +780,11 @@ class Agent:
                         hit = tag
                         break
                 if not hit:
-                    continue          # 没被 @ 就不吭声
+                    # 没被 @ 就不吭声。唯一例外：开了 route 的实例会按规则挑一个 AI 来答
+                    # （只挑「房间里恰好一个其它 AI」+ 问句/请求口吻，多个候选宁可不猜）
+                    if self.route:
+                        self._try_route(room, m, raw_body)
+                    continue
                 bare = body.replace(hit, "", 1).strip(" ，,：:、\n")
                 if bare.startswith("/"):
                     # 指令优先：@全体成员 /new 得真的执行 /new，不能被标注污染成普通任务
@@ -870,10 +915,54 @@ class Agent:
     def _submit(self, m, body, n):
         task = dict(m)
         task["_prompt"] = self.build_prompt(m, body)
+        if m.get("role") == "agent":        # 别的 agent @ 我来的 → 回复打 via_agent 标记
+            task["_via"] = m.get("nick") or "agent"
         note = "（合并 %d 条）" % n if n > 1 else ""
         self.log("[%s]" % self.name, "收 %s %s: %s%s"
                  % (describe(m), m.get("nick") or "?", clip(body, 80), note))
         self.enqueue(task, m["room"])
+
+    # ---------- 无 @ 路由（抄 agentes 的 router，但只做最便宜的规则版） ----------
+
+    ROUTE_HINTS = ("请问", "问一下", "帮我", "帮忙", "怎么", "为什么", "是不是", "能不能",
+                   "可不可以", "有没有", "谁")
+
+    @staticmethod
+    def _looks_like_request(text):
+        t = (text or "").strip()
+        if len(t) < 2:
+            return False
+        return t.endswith(("？", "?")) or any(w in t for w in Agent.ROUTE_HINTS)
+
+    def _refresh_brief(self):
+        """成员表只在启动时缓存过：入群/退群后会失准。路由前刷一次（一次 HTTP，不贵）。"""
+        me = amo(self.base, self.token, "/api/agent/me", timeout=10)
+        if me.get("error") or not me.get("id"):
+            return
+        for rm in (me.get("rooms") or []):
+            self.member_brief[rm.get("id")] = rm.get("members") or []
+
+    def _try_route(self, room, m, raw_body):
+        """群里没 @ 的消息：房间里恰好只有一个别的 AI、且消息像问句/请求 → 发一条普通 @消息
+        把它叫过来（复用现有 @ 机制，零新接口）。多个候选就都不叫 —— 猜错一次比不答更吵。"""
+        if m.get("role") == "agent":
+            return          # agent 之间必须显式 @，自动路由只对人发的消息生效（防接力）
+        self._refresh_brief()
+        brief = self.member_brief.get(room) or []
+        # 正文里已经 @ 了任何人（含 @全体成员、@另一个 AI）→ 不用路由，免得重复派活
+        for x in brief + [{"nick": "全体成员"}, {"nick": "所有人"}]:
+            nk = x.get("nick") or ""
+            if nk and ("@" + nk) in raw_body:
+                return
+        if not self._looks_like_request(raw_body):
+            return
+        cands = [x for x in brief
+                 if x.get("role") == "agent" and x.get("id") != self.me_id and x.get("nick")]
+        if len(cands) != 1:
+            return
+        who = cands[0]["nick"]
+        self.log("[%s]" % self.name, "路由 %s：没人 @，按规则叫「%s」来答" % (describe(m), who))
+        self.send(room, "@%s 你来答一下" % who, reply_to=m.get("id") or 0)
 
     def build_prompt(self, m, body):
         """群上下文优先问服务端 /api/agent/context —— 成员和历史由服务端给，
@@ -966,10 +1055,12 @@ class Agent:
             self.log("[%s]" % self.name, "token 无效，跳过：%s" % me)
             return False
         self.nick = me.get("nickname") or self.name
+        self.me_id = me.get("id") or 0
         if "@" + self.nick not in self.tags:
             self.tags.append("@" + self.nick)
         # 每个群里有谁——AI 要知道「还有哪些同事」，才谈得上互相 @
         for rm in (me.get("rooms") or []):
+            self.member_brief[rm.get("id")] = rm.get("members") or []
             names = [x.get("nick") for x in (rm.get("members") or [])
                      if x.get("id") != me.get("id") and x.get("nick")]
             if names:

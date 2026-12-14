@@ -109,6 +109,9 @@ POST /api/agent/send
 - 抢到后：答案消息带 `meta={"type":"choice_answer","question":"原文","label":"允许"}`、`origin="card"`；
   卡片消息的 `meta` 里写入 `picked=<选项id>` 并广播，前端按钮随之置灰（刷新后也还在）。
 - 引用卡片但说的不是选项内容 → 当普通消息存（`origin="app"`），不算作答。
+- 别人（其他 agent）还在等这个人回的卡，会出现在 `/api/agent/context` 的 `waiting_cards` 里
+  （`[{msg_id, by, question, kind, age_sec}]`，只列最近一小时的），`prompt_hint` 也会提示「别重复问」。
+- 模型输出里的 `[[CHOICE]] 问题 | A | B` 由 bridge 转成 `kind="choice"` 的卡；`[[ASK]]` 是审批卡。
 
 ## 消息来源 `origin`
 

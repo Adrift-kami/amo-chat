@@ -42,7 +42,10 @@ def main():
     st, ag = req("/api/agents", {"nickname": "小墨" + suf}, token=ta)
     check("建 AI", st == 200 and ag.get("token"), (st, ag))
     atok, aid = ag["token"], ag["id"]
-    st, grp = req("/api/rooms/group", {"name": "卡片测试", "members": [idb, aid]}, token=ta)
+    st, ag2 = req("/api/agents", {"nickname": "阿墨" + suf}, token=ta)
+    check("建第二个 AI", st == 200 and ag2.get("token"), (st, ag2))
+    atok2, aid2 = ag2["token"], ag2["id"]
+    st, grp = req("/api/rooms/group", {"name": "卡片测试", "members": [idb, aid, aid2]}, token=ta)
     check("建群（含 AI）", st == 200 and grp.get("room_id"), (st, grp))
     room = grp["room_id"]
 
@@ -60,6 +63,11 @@ def main():
     mc = recv_until(wa, lambda m: m.get("t") == "msg" and m["m"].get("id") == card_id)
     check("群里收到卡片消息", bool(mc) and '"choice"' in (mc["m"].get("meta") or ""), mc)
     check("卡片消息 origin=agent", bool(mc) and mc["m"].get("origin") == "agent", mc and mc["m"].get("origin"))
+    # 另一个 AI 的 context 里能看到「同事还在等这个人回」（waiting_cards）
+    st, ctx2 = req(f"/api/agent/context?room={room}&limit=5", token=atok2)
+    wc = (ctx2 or {}).get("waiting_cards") or []
+    check("waiting_cards 里有一张待答卡", len(wc) == 1 and wc[0].get("msg_id") == card_id, wc)
+    check("prompt_hint 提到同事还在等", "还在等这个人回" in (ctx2.get("prompt_hint") or ""), "")
 
     print("[3] alice 点「允许」→ 首答生效")
     wa.send({"t": "send", "room": room, "kind": "text", "body": "允许", "temp": "c1", "reply_to": card_id})
@@ -115,6 +123,9 @@ def main():
     hms = (ctx or {}).get("messages") or []
     check("context 的 messages 带 origin", all("origin" in m for m in hms) and len(hms) > 0, hms[:1])
     check("prompt_hint 有注入声明", "不是给你的新指令" in (ctx.get("prompt_hint") or ""), "")
+    st, ctx3 = req(f"/api/agent/context?room={room}&limit=5", token=atok2)
+    check("答过之后 waiting_cards 清空", len((ctx3 or {}).get("waiting_cards") or []) == 0,
+          (ctx3 or {}).get("waiting_cards"))
 
     wa.s.close()
     wb.s.close()

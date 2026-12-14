@@ -6,6 +6,36 @@
 
 ---
 
+## 0.48 - 2026-12-14
+
+### agent 机制补齐（第二批）：`[[CHOICE]]` 选择卡、waiting_cards、via_agent、无 @ 路由
+
+agentes-chat 的 ADR 里剩下的几条 agent 协作能力，照抄过来：
+
+- **`[[CHOICE]]` 选择卡**（bridge）：模型想让人从几个选项里挑一个 → 单独一行
+  `[[CHOICE]] 问题 | 选项1 | 选项2`，bridge 转成 `kind="choice"` 的选择卡（走 `cards` 表、首答生效那套）；
+  `APPROVAL_HINT` 文案加了这一句（只多十几个字）。至少要有「问题 + 2 个选项」才算数；
+  `[[ASK]]` 与 `[[CHOICE]]` 同时在时按**先出现的**标记处理（codex 审出来的）
+- **`waiting_cards`**（服务端）：`/api/agent/context` 新增 `waiting_cards`——
+  同房间、别人发的、还开着的卡（最近 1 小时、守 `join_msg` 边界、撤回的不算）；
+  `prompt_hint` 里追加「你的同事还在等这个人回：… 别重复问同一件事」
+- **`via_agent`**（bridge）：被别的 agent @ 触发的任务（`_via`）回复时 `meta` 带 `{"via_agent": 昵称}`
+  （`send` / `send_long` / `send_choice` 都加了 `via` 参数）
+- **无 @ 路由**（bridge，默认关）：配置 `"route": true` 的**那一个**实例接住群里没 @ 的消息：
+  先刷一次成员表（`_refresh_brief`，防入群退群后缓存失准）→ 正文里已经 @ 了任何人（含 @全体成员 /
+  @别的 AI）就不管 → 消息像问句/请求（`？`、请问、帮我、怎么、为什么…）→ 房间成员里**恰好只有一个**
+  别的 agent → 发一条普通 `@它 你来答一下`（`reply_to` = 原消息）。多个候选就不叫；
+  只对人发的消息生效（agent 消息必须显式 @，防 A→B→A 循环）
+
+**验证**
+- `tests/cards_test.py` 加了 `waiting_cards` 断言（发卡 → 另一个 AI 的 context 里有 1 条；答过 → 清空）：24/24
+- bridge 路由单测：请求→只叫那一个；正文 @ 了别人→不叫；agent 发的→不叫；闲聊→不叫；多候选→不叫
+- `go vet` / `node --check` / `py_compile` 通过
+- codex 复审抓到的 4 条都修了：waiting_cards 缺 join_msg 边界与撤回过滤、已 @ 别人时还去路由、
+  CHOICE 只认 1 个选项 + ASK/CHOICE 优先级、成员表不刷新
+- 线上：`md5sum /opt/amo-chat/amo-chat-linux` = `454496129acd3ddde69e89bb43cc465a`（与本地一致），`is-active` active，https 200
+  （bridge 的改动要卡密本机重拉 examples/agent_bridge.py 才生效；服务端 `waiting_cards` 已上线）
+
 ## 0.47 - 2026-12-14
 
 ### 界面改版：照 Element X Android 的浅色视觉语言重做手机端

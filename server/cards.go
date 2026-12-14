@@ -110,6 +110,35 @@ func setCardPicked(cardMsgID, roomID int64, optID string) {
 	}
 }
 
+// openCardsFor 房间里还开着的卡（别人发的），给 /api/agent/context 的「同事还在等」用。
+// 只回最近一小时的，免得把陈年旧卡翻出来；也要守 join_msg 边界（刚进群的人看不到入群前的卡）
+// 和撤回过滤（撤回的卡不算 waiting）。
+func openCardsFor(roomID, excludeUserID int64) []map[string]any {
+	out := []map[string]any{}
+	rows, err := db.Query(`SELECT c.msg_id, COALESCE(u.nickname,''), c.question, c.kind, m.created_at
+		FROM cards c
+		JOIN messages m ON m.id = c.msg_id
+		JOIN users u ON u.id = m.user_id
+		WHERE c.room_id = ? AND c.state = 'open' AND m.user_id <> ? AND m.created_at > ?
+		  AND m.revoked = 0 AND m.id > ?
+		ORDER BY c.msg_id DESC LIMIT 20`, roomID, excludeUserID, now()-3600, joinMsg(roomID, excludeUserID))
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var by, q, kind string
+		var ts int64
+		if rows.Scan(&id, &by, &q, &kind, &ts) != nil {
+			continue
+		}
+		out = append(out, map[string]any{"msg_id": id, "by": by, "question": clipRunes(q, 200),
+			"kind": kind, "age_sec": now() - ts})
+	}
+	return out
+}
+
 // choiceAnswerMeta 答案消息的 meta：把问题原文和选项一起记下，历史里才看得懂当时在问什么。
 func choiceAnswerMeta(question, label string) string {
 	mj := map[string]any{"type": "choice_answer", "question": clipRunes(question, 300), "label": label}
