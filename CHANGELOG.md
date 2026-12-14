@@ -6,6 +6,33 @@
 
 ---
 
+## 0.52 - 2026-12-15
+
+### 群设置面板（照 tailchat 群组详情 + agentes-chat 频道详情 + Element X 抄）
+
+卡密说「成员面板以后注定要加不少东西，照已有项目的群选项抄」——这一版把「群成员」升级成「群设置」。
+分区照 tailchat `client/web/src/components/modals/GroupDetail/`（概述 / 配置 / 成员 / 邀请），
+开关行沿用 Element X `PreferenceSwitch`，文案照抄：
+
+- **群信息**：群名称（1-30 字，以前建完群改不了）、**群描述**（≤120 字；照 agentes-chat
+  `channel.topicLabel`「频道描述」+ `topicPlaceholder`「这个频道是关于什么的？」）
+- **群选项**（`POST /api/rooms/settings`，只写请求里带了的列）：
+  - 自主回复（已有，agentes-chat 文案）
+  - **限制成员的发送频率**（慢速模式，照 tailchat `GroupPanel/SlowModeSettings.tsx`：整行开关 + 副标题
+    「每位成员独立计数，系统消息和机器人不受限制」，打开后「每 [1/5/10/30/60 分钟] 内最多发送 [1/2/3/5/10/20 条]」；
+    服务端 `slowModeBlocked` 按 (房间, 人) 记时间窗，超了回 `send_fail`；
+    群主 / 群管理员 / 站管理员 / agent 不受限；卡作答也计次，被拦直接失败不会半截认领）
+  - **仅群主可改设置**（照 tailchat 角色/权限）：关 = 群主 + 群管理员都能改
+- **群管理员**（`members.is_admin`，`POST /api/rooms/admin`）：群主/站管理员可设；只有真人能当；
+  没开「仅群主可改设置」时能改群设置，能移出普通成员
+- **群成员管理**：搜索成员（照 tailchat 成员管理）、设/取消管理员、移出群（`POST /api/rooms/kick`，
+  群里留系统消息「X 把 Y 移出了群聊」，被移出的人收到 WS `kicked`、清本地消息缓存、会话从列表消失）
+- WS 新事件 `room_meta`（改群名/群描述/群选项后各端刷新房间信息和面板）、`kicked`
+- 测试：新增 `tests/group_settings_test.py` **42 / 42**；回归 smoke 20 / cards 36 / posts 51 全过
+- codex 复审 review-052 修完：P1×3（设置事务内重读 + 只写带了的列，防并发覆盖 `owner_only`；
+  慢速检查提到卡作答之前；`kicked` 清 `S.msgs/S.loaded` 防再入群越过 join_msg 边界）
+  + P2×2（慢速桶超限按过期时间清；编辑弹层单独 `sheetKind`，不被 `room_meta` 重画冲掉未保存输入）
+
 ## 0.51.1 - 2026-12-15
 
 ### 群选项 UI 返工：照抄 agentes-chat 的文案 + Element X 的 PreferenceSwitch

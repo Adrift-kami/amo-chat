@@ -363,10 +363,28 @@ function handleEvent(d) {
       if (MP.open) syncMomentsTail();
       else if (d.act === 'post') refreshMomentUnread();
       break;
-    case 'room_route':        // 群主改了「自动应答」开关：等房间列表刷完再重画成员面板（不然会拿着旧值画）
+    case 'room_route':        // 群主改了「自主回复」开关：等房间列表刷完再重画群设置面板（不然会拿着旧值画）
       refreshRooms().then(() => {
         if (S.sheetKind === 'members' && !$('#sheet').classList.contains('hidden')) $('#btnMembers').click();
       });
+      break;
+    case 'room_meta':         // 有人改了群名/群描述/群选项：刷新房间信息，群设置面板开着就重画
+      refreshRooms().then(() => {
+        updateChatHead();
+        if (S.sheetKind === 'members' && !$('#sheet').classList.contains('hidden')) $('#btnMembers').click();
+      });
+      break;
+    case 'kicked':            // 被移出群聊
+      toast('你已被移出群「' + (d.name || '') + '」');
+      // 消息缓存一起清掉：以后再被拉回这个群，要按新的 join_msg 重新拉，不能拿旧缓存绕过边界
+      delete S.msgs[d.room];
+      delete S.loaded[d.room];
+      if (S.cur === d.room) {
+        document.body.classList.remove('chat-open');
+        S.cur = 0;
+      }
+      if (S.sheetKind === 'members' && !$('#sheet').classList.contains('hidden')) $('#sheet').classList.add('hidden');
+      refreshRooms();
       break;
   }
 }
@@ -1881,6 +1899,234 @@ function openGroupSheet() {
   openSheet('建立群聊', body);
 }
 
+// 群设置面板（分区照 tailchat GroupDetail：群信息 / 群选项 / 群成员 / 邀请；
+// 开关行照 Element X PreferenceSwitch；群描述文案照 agentes-chat「频道描述」；
+// 慢速模式文案照 tailchat SlowModeSettings）
+async function reopenGroupSettings() {
+  await refreshRooms();
+  updateChatHead();
+  if (!$('#sheet').classList.contains('hidden')) $('#btnMembers').click();
+}
+
+function prefRow(title, sub, on, can, onToggle) {
+  const b = el('button', 'pref-switch' + (on ? ' on' : '') + (can ? '' : ' disabled'));
+  b.type = 'button';
+  b.disabled = !can;
+  const t = el('div', 'pref-text');
+  t.appendChild(el('div', 'pref-title', title));
+  t.appendChild(el('div', 'pref-sub', sub));
+  b.appendChild(t);
+  b.appendChild(el('span', 'sw'));
+  if (can) b.onclick = onToggle;
+  return b;
+}
+
+function openGroupInfoEditor(r) {
+  const body = el('div');
+  const f1 = el('div', 'field');
+  f1.appendChild(el('div', '', '群名称'));
+  const ni = document.createElement('input');
+  ni.value = r.name || '';
+  ni.maxLength = 30;
+  f1.appendChild(ni);
+  body.appendChild(f1);
+  const f2 = el('div', 'field');
+  f2.appendChild(el('div', '', '群描述'));
+  const ta = document.createElement('textarea');
+  ta.value = r.description || '';
+  ta.maxLength = 120;
+  ta.rows = 3;
+  ta.placeholder = '这个群是关于什么的？';
+  f2.appendChild(ta);
+  body.appendChild(f2);
+  body.appendChild(el('div', 'empty-sm', '群描述最多 120 个字'));
+  const actions = el('div', 'sheet-actions');
+  const ok = el('button', 'ghost', '保存');
+  ok.onclick = async () => {
+    const name = ni.value.trim();
+    if (!name) { toast('起个群名'); return; }
+    try {
+      await api('/api/rooms/settings', { method: 'POST', body: { room_id: r.id, name, description: ta.value.trim() } });
+      toast('已保存');
+      await reopenGroupSettings();
+    } catch (e) { toast(e.message); }
+  };
+  actions.appendChild(ok);
+  body.appendChild(actions);
+  openSheet('编辑群信息', body);
+  // 编辑弹层用单独的 sheetKind：这期间别人改设置（room_meta）重画的是群设置面板，
+  // 不会把我这边还没保存的输入冲掉
+  S.sheetKind = 'groupinfo';
+}
+
+function renderGroupSettings(r, members, body) {
+  const admins = r.admins || [];
+  const iAmOwner = r.owner === S.me.id || S.meAdmin;
+  const canEdit = iAmOwner || (!r.owner_only && admins.includes(S.me.id));
+  const denyTxt = '（只有群主或群管理员能改）';
+
+  // ---- 群信息（tailchat 概述 / agentes 频道详情）----
+  body.appendChild(el('div', 'sheet-sec', '群信息'));
+  const info = el('div', 'info-rows');
+  const row1 = el('div', 'info-row');
+  row1.appendChild(el('div', 'info-k', '群名称'));
+  row1.appendChild(el('div', 'info-v', r.name || ''));
+  info.appendChild(row1);
+  const row2 = el('div', 'info-row');
+  row2.appendChild(el('div', 'info-k', '群描述'));
+  row2.appendChild(el('div', 'info-v' + (r.description ? '' : ' muted'), r.description || '这个群是关于什么的？'));
+  info.appendChild(row2);
+  body.appendChild(info);
+  if (canEdit) {
+    const eb = el('button', 'ghost info-edit', '编辑群信息');
+    eb.onclick = () => openGroupInfoEditor(r);
+    body.appendChild(eb);
+  }
+
+  // ---- 群选项 ----
+  body.appendChild(el('div', 'sheet-sec', '群选项'));
+
+  // 自主回复（agentes-chat「他何时回复 / 自主回复」）
+  body.appendChild(prefRow('自主回复',
+    r.auto_route ? '话题需要时就回复，无需 @（开了会多花模型调用）' : '仅在被提及时回复' + (canEdit ? '' : denyTxt),
+    !!r.auto_route, canEdit, async () => {
+      try {
+        const d = await api('/api/rooms/route', { method: 'POST', body: { room_id: r.id, enabled: !r.auto_route } });
+        r.auto_route = !!d.auto_route;
+        toast(r.auto_route ? '已开启自主回复' : '已改为仅在被提及时回复');
+        await reopenGroupSettings();
+      } catch (e) { toast(e.message); }
+    }));
+
+  // 慢速模式（tailchat SlowModeSettings）
+  const slowOn = (r.slow_interval || 0) > 0;
+  body.appendChild(prefRow('限制成员的发送频率', '每位成员独立计数，系统消息和机器人不受限制' + (canEdit ? '' : denyTxt),
+    slowOn, canEdit, async () => {
+      try {
+        const payload = slowOn
+          ? { room_id: r.id, slow_interval: 0 }
+          : { room_id: r.id, slow_interval: 60, slow_max: 1 };
+        const d = await api('/api/rooms/settings', { method: 'POST', body: payload });
+        r.slow_interval = d.slow_interval || 0;
+        r.slow_max = d.slow_max || 0;
+        toast(slowOn ? '已关闭慢速模式' : '已开启慢速模式：每分钟最多 1 条');
+        await reopenGroupSettings();
+      } catch (e) { toast(e.message); }
+    }));
+  if (slowOn) {
+    const sr = el('div', 'slow-row');
+    sr.appendChild(el('span', '', '每'));
+    const ivSel = document.createElement('select');
+    const ivs = [[60, '1 分钟'], [300, '5 分钟'], [600, '10 分钟'], [1800, '30 分钟'], [3600, '60 分钟']];
+    if (!ivs.some((x) => x[0] === r.slow_interval)) ivs.push([r.slow_interval, r.slow_interval + ' 秒']);
+    ivs.sort((a, b) => a[0] - b[0]);
+    for (const [v, lab] of ivs) {
+      const o = document.createElement('option');
+      o.value = String(v); o.textContent = lab; ivSel.appendChild(o);
+    }
+    ivSel.value = String(r.slow_interval);
+    ivSel.disabled = !canEdit;
+    sr.appendChild(ivSel);
+    sr.appendChild(el('span', '', '内最多发送'));
+    const mxSel = document.createElement('select');
+    const mxs = [1, 2, 3, 5, 10, 20];
+    if (!mxs.includes(r.slow_max)) mxs.push(r.slow_max || 1);
+    mxs.sort((a, b) => a - b);
+    for (const v of mxs) {
+      const o = document.createElement('option');
+      o.value = String(v); o.textContent = v + ' 条'; mxSel.appendChild(o);
+    }
+    mxSel.value = String(r.slow_max || 1);
+    mxSel.disabled = !canEdit;
+    sr.appendChild(mxSel);
+    const save = async () => {
+      try {
+        const d = await api('/api/rooms/settings', { method: 'POST', body: { room_id: r.id, slow_interval: Number(ivSel.value), slow_max: Number(mxSel.value) } });
+        r.slow_interval = d.slow_interval || 0;
+        r.slow_max = d.slow_max || 0;
+        toast('已保存慢速模式');
+      } catch (e) { toast(e.message); }
+    };
+    ivSel.onchange = save;
+    mxSel.onchange = save;
+    body.appendChild(sr);
+  }
+
+  // 仅群主可改设置（tailchat 角色/权限）
+  body.appendChild(prefRow('仅群主可改设置',
+    r.owner_only ? '只有群主能改群名称、群描述和群选项' : '群主和群管理员都能改群名称、群描述和群选项',
+    !!r.owner_only, iAmOwner, async () => {
+      try {
+        const d = await api('/api/rooms/settings', { method: 'POST', body: { room_id: r.id, owner_only: !r.owner_only } });
+        r.owner_only = !!d.owner_only;
+        toast(r.owner_only ? '已改为仅群主可改设置' : '群主和群管理员都能改了');
+        await reopenGroupSettings();
+      } catch (e) { toast(e.message); }
+    }));
+
+  // ---- 群成员（tailchat「成员管理」：搜索 + 设管理员 / 移出）----
+  body.appendChild(el('div', 'sheet-sec', '群成员（' + members.length + '）'));
+  const memSearch = document.createElement('input');
+  memSearch.className = 'mem-search';
+  memSearch.placeholder = '搜索成员';
+  body.appendChild(memSearch);
+  const memList = el('div');
+  body.appendChild(memList);
+
+  const drawMem = () => {
+    memList.innerHTML = '';
+    const q = memSearch.value.trim().toLowerCase();
+    const shown = members.filter((u) => !q
+      || (u.nickname || '').toLowerCase().includes(q)
+      || (u.username || '').toLowerCase().includes(q));
+    if (!shown.length) {
+      memList.appendChild(el('div', 'empty-sm', '没有找到“' + q + '”'));
+      return;
+    }
+    const meRoomAdmin = admins.includes(S.me.id);
+    for (const u of shown) {
+      const row = el('div', 'pick');
+      row.appendChild(makeAvatar(u, 'sm'));
+      const info = el('div', 'pick-info');
+      const nm = el('div', 'pick-name', u.nickname + (u.id === S.me.id ? '（我）' : ''));
+      if (u.id === r.owner) nm.appendChild(el('span', 'tag', '群主'));
+      else if (admins.includes(u.id)) nm.appendChild(el('span', 'tag', '管理员'));
+      info.appendChild(nm);
+      info.appendChild(el('div', 'sub', '@' + u.username));
+      row.appendChild(info);
+      row.appendChild(el('div', 'online' + (S.online.has(u.id) ? ' on' : '')));
+      const acts = el('div', 'mem-acts');
+      const canSetAdmin = iAmOwner && u.role === 'user' && u.id !== r.owner && u.id !== S.me.id;
+      if (canSetAdmin) {
+        const isAd = admins.includes(u.id);
+        acts.appendChild(miniBtn(isAd ? '取消管理员' : '设管理员', '', async () => {
+          try {
+            await api('/api/rooms/admin', { method: 'POST', body: { room_id: r.id, user_id: u.id, admin: !isAd } });
+            toast(isAd ? '已取消管理员' : '已设为管理员');
+            await reopenGroupSettings();
+          } catch (e) { toast(e.message); }
+        }));
+      }
+      const canKick = u.id !== S.me.id && u.id !== r.owner
+        && (iAmOwner || (meRoomAdmin && !admins.includes(u.id)));
+      if (canKick) {
+        acts.appendChild(miniBtn('移出', '', async () => {
+          if (!window.confirm('把 ' + u.nickname + ' 移出群聊？')) return;
+          try {
+            await api('/api/rooms/kick', { method: 'POST', body: { room_id: r.id, user_id: u.id } });
+            toast('已把 ' + u.nickname + ' 移出群聊');
+            await reopenGroupSettings();
+          } catch (e) { toast(e.message); }
+        }));
+      }
+      if (acts.children.length) row.appendChild(acts);
+      memList.appendChild(row);
+    }
+  };
+  memSearch.oninput = drawMem;
+  drawMem();
+}
+
 $('#btnMembers').onclick = async () => {
   if (!S.cur) return;
   const r = S.rooms.find((x) => x.id === S.cur);
@@ -1891,47 +2137,11 @@ $('#btnMembers').onclick = async () => {
     // 从用户列表推断：私聊就是两个人
     members = S.users.filter((u) => u.id === S.me.id || (r.kind === 'dm' && u.id === r.peer_id));
   }
-  if (!members.length) body.appendChild(el('div', 'empty', '没有成员信息'));
   const inRoom = new Set(members.map((u) => u.id));
   if (r.kind === 'group') {
-    // 群选项：照 agentes-chat 的说法（「他何时回复 → 自主回复 / 仅在被提及时回复」）
-    // + Element X Android 的 PreferenceSwitch 排布（标题 + 副标题在左、开关在右、整行可点）
-    body.appendChild(el('div', 'sheet-sec', '群选项'));
-    const canEdit = r.owner === S.me.id || S.meAdmin;
-    const opt = el('button', 'pref-switch' + (r.auto_route ? ' on' : '') + (canEdit ? '' : ' disabled'));
-    opt.type = 'button';
-    opt.disabled = !canEdit;
-    const ot = el('div', 'pref-text');
-    ot.appendChild(el('div', 'pref-title', '自主回复'));
-    ot.appendChild(el('div', 'pref-sub', r.auto_route
-      ? '话题需要时就回复，无需 @（开了会多花模型调用）'
-      : '仅在被提及时回复' + (canEdit ? '' : '（只有群主能改）')));
-    opt.appendChild(ot);
-    opt.appendChild(el('span', 'sw'));
-    opt.onclick = async () => {
-      try {
-        const d = await api('/api/rooms/route', { method: 'POST', body: { room_id: r.id, enabled: !r.auto_route } });
-        r.auto_route = !!d.auto_route;
-        toast(r.auto_route ? '已开启自主回复' : '已改为仅在被提及时回复');
-        if (S.sheetKind === 'members' && !$('#sheet').classList.contains('hidden')) $('#btnMembers').click();
-      } catch (e) { toast(e.message); }
-    };
-    body.appendChild(opt);
-    body.appendChild(el('div', 'sheet-sec', `群成员（${members.length}）`));
-  }
-  for (const u of members) {
-    const row = el('div', 'pick');
-    row.appendChild(makeAvatar(u, 'sm'));
-    const info = el('div', 'pick-info');
-    info.appendChild(el('div', 'pick-name', u.nickname + (u.id === S.me.id ? '（我）' : '')));
-    info.appendChild(el('div', 'sub', '@' + u.username));
-    row.appendChild(info);
-    row.appendChild(el('div', 'online' + (S.online.has(u.id) ? ' on' : '')));
-    body.appendChild(row);
-  }
+    renderGroupSettings(r, members, body);
 
-  // 群聊：可以在聊天中途把人拉进来（普通用户只能拉好友，管理员不限）
-  if (r.kind === 'group') {
+    // 邀请进群：可以在聊天中途把人拉进来（普通用户只能拉好友，管理员不限）
     const cand = [...S.users, ...S.agents].filter((u) => u.id !== S.me.id && !inRoom.has(u.id)
       && (u.can_chat || (u.role === 'agent' && (u.agent_owner === S.me.id))));
     if (cand.length) {
@@ -1945,9 +2155,21 @@ $('#btnMembers').onclick = async () => {
     } else if (!S.meAdmin) {
       body.appendChild(el('div', 'empty-sm', '没有可邀请的人了——先加好友，或者对方已经在群里。'));
     }
+  } else {
+    if (!members.length) body.appendChild(el('div', 'empty', '没有成员信息'));
+    for (const u of members) {
+      const row = el('div', 'pick');
+      row.appendChild(makeAvatar(u, 'sm'));
+      const info = el('div', 'pick-info');
+      info.appendChild(el('div', 'pick-name', u.nickname + (u.id === S.me.id ? '（我）' : '')));
+      info.appendChild(el('div', 'sub', '@' + u.username));
+      row.appendChild(info);
+      row.appendChild(el('div', 'online' + (S.online.has(u.id) ? ' on' : '')));
+      body.appendChild(row);
+    }
   }
 
-  openSheet(r.kind === 'dm' ? '聊天对象' : '群成员', body);
+  openSheet(r.kind === 'dm' ? '聊天对象' : '群设置', body);
   S.sheetKind = 'members';
 };
 

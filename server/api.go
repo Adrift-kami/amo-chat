@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -241,10 +242,10 @@ func handleGroupRoom(w http.ResponseWriter, r *http.Request, u *User) {
 	writeJSON(w, 200, map[string]any{"room_id": rm.ID})
 }
 
-// POST /api/rooms/route  {room_id, enabled} —— 群选项「自动应答」（默认关）
+// POST /api/rooms/route  {room_id, enabled} —— 群选项「自主回复」（默认关；文案照 agentes-chat「他何时回复」）
 //
 // 开着时：群里没人 @ 的消息，bridge 会先让小模型打分判断要不要叫某个 AI 来答（≥0.5 才叫）。
-// 只有群主或管理员能改；改完广播 room_route，各端刷新房间列表。
+// 群主 / 群管理员（未开「仅群主可改设置」时）/ 站管理员能改；改完广播 room_route，各端刷新房间列表。
 func handleRoomRoute(w http.ResponseWriter, r *http.Request, u *User) {
 	var req struct {
 		RoomID  int64 `json:"room_id"`
@@ -267,15 +268,30 @@ func handleRoomRoute(w http.ResponseWriter, r *http.Request, u *User) {
 		writeErr(w, 403, "你不在这个群里")
 		return
 	}
-	if rm.Owner != u.ID && !u.IsAdmin() {
-		writeErr(w, 403, "只有群主或管理员能改这个设置")
+	if !canEditRoom(rm, u) {
+		writeErr(w, 403, "只有群主或群管理员能改这个设置")
 		return
 	}
 	v := 0
 	if req.Enabled {
 		v = 1
 	}
-	if _, err := db.Exec(`UPDATE rooms SET auto_route=? WHERE id=?`, v, rm.ID); err != nil {
+	// 权限写进 WHERE 里再判一次：群主刚开「仅群主可改设置」时，群管理员这里的并发写会落空而不是绕过
+	if u.IsAdmin() {
+		_, err = db.Exec(`UPDATE rooms SET auto_route=? WHERE id=?`, v, rm.ID)
+	} else {
+		var res sql.Result
+		res, err = db.Exec(`UPDATE rooms SET auto_route=? WHERE id=?
+			AND (owner=? OR (owner_only=0 AND EXISTS(SELECT 1 FROM members m
+				WHERE m.room_id=rooms.id AND m.user_id=? AND m.is_admin=1)))`, v, rm.ID, u.ID, u.ID)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n == 0 {
+				writeErr(w, 403, "只有群主或群管理员能改这个设置")
+				return
+			}
+		}
+	}
+	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -283,6 +299,281 @@ func handleRoomRoute(w http.ResponseWriter, r *http.Request, u *User) {
 		hub.broadcastRoom(rm.ID, b)
 	}
 	writeJSON(w, 200, map[string]any{"room_id": rm.ID, "auto_route": req.Enabled})
+}
+
+// POST /api/rooms/settings —— 群设置（照 tailchat 群组详情「配置」+ agentes-chat 频道详情）：
+// 群名称 / 群描述（agentes「频道描述」）/ 仅群主可改设置 / 慢速模式（tailchat SlowModeSettings）。
+// 字段都可选，只改传了的那些。改完广播 room_meta，各端刷新房间信息。
+func handleRoomSettings(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		RoomID       int64   `json:"room_id"`
+		Name         *string `json:"name"`
+		Description  *string `json:"description"`
+		OwnerOnly    *bool   `json:"owner_only"`
+		SlowInterval *int    `json:"slow_interval"`
+		SlowMax      *int    `json:"slow_max"`
+	}
+	if err := readJSON(r, &req); err != nil || req.RoomID <= 0 {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	rm, err := roomByID(req.RoomID)
+	if err != nil {
+		writeErr(w, 404, "群不存在")
+		return
+	}
+	if rm.Kind != "group" {
+		writeErr(w, 400, "只有群聊有这个选项")
+		return
+	}
+	if !isMember(rm.ID, u.ID) {
+		writeErr(w, 403, "你不在这个群里")
+		return
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer tx.Rollback()
+	// 权限和旧值都在事务里重新读一遍：不然群主刚打开「仅群主可改设置」，
+	// 群管理员拿着旧快照提交描述时会把 owner_only 一起写回 0（权限绕过）。
+	var name, desc string
+	var ownerOnly, slowInt, slowMax int
+	var owner int64
+	var admins int
+	if err := tx.QueryRow(`SELECT owner, name, description, owner_only, slow_interval, slow_max FROM rooms WHERE id=?`, rm.ID).
+		Scan(&owner, &name, &desc, &ownerOnly, &slowInt, &slowMax); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM members WHERE room_id=? AND user_id=? AND is_admin=1`, rm.ID, u.ID).Scan(&admins)
+	if !(u.IsAdmin() || owner == u.ID || (ownerOnly == 0 && admins > 0)) {
+		if ownerOnly != 0 {
+			writeErr(w, 403, "群主开启了「仅群主可改设置」")
+		} else {
+			writeErr(w, 403, "只有群主或群管理员能改这个设置")
+		}
+		return
+	}
+	if req.OwnerOnly != nil && owner != u.ID && !u.IsAdmin() {
+		writeErr(w, 403, "只有群主能改「仅群主可改设置」")
+		return
+	}
+	// 只把请求里带了的列写回去，别的列保持原样
+	sets := []string{}
+	args := []any{}
+	if req.Name != nil {
+		v := strings.TrimSpace(*req.Name)
+		if n := utf8.RuneCountInString(v); n < 1 || n > 30 {
+			writeErr(w, 400, "群名 1-30 个字")
+			return
+		}
+		name = v
+		sets = append(sets, "name=?")
+		args = append(args, name)
+	}
+	if req.Description != nil {
+		v := strings.TrimSpace(*req.Description)
+		if utf8.RuneCountInString(v) > 120 {
+			writeErr(w, 400, "群描述最多 120 个字")
+			return
+		}
+		desc = v
+		sets = append(sets, "description=?")
+		args = append(args, desc)
+	}
+	if req.OwnerOnly != nil {
+		ownerOnly = 0
+		if *req.OwnerOnly {
+			ownerOnly = 1
+		}
+		sets = append(sets, "owner_only=?")
+		args = append(args, ownerOnly)
+	}
+	// 慢速模式：interval<=0 就是关掉（max 一起清 0）；只传 interval 时沿用旧 max
+	if req.SlowInterval != nil {
+		slowInt = *req.SlowInterval
+		if slowInt < 0 {
+			slowInt = 0
+		}
+		if slowInt > 3600 {
+			writeErr(w, 400, "慢速模式间隔最长 60 分钟")
+			return
+		}
+		if slowInt == 0 {
+			slowMax = 0
+		} else if slowMax == 0 && req.SlowMax == nil {
+			slowMax = 1 // 刚打开：默认每分钟 1 条（照 tailchat 默认 60 秒 1 条）
+		}
+		if req.SlowMax != nil {
+			slowMax = *req.SlowMax
+		}
+	} else if req.SlowMax != nil && slowInt > 0 {
+		slowMax = *req.SlowMax
+	}
+	if (req.SlowInterval != nil || req.SlowMax != nil) && slowInt > 0 && (slowMax < 1 || slowMax > 100) {
+		writeErr(w, 400, "慢速模式：每段时间最多发 1-100 条")
+		return
+	}
+	if req.SlowInterval != nil || (req.SlowMax != nil && slowInt > 0) {
+		sets = append(sets, "slow_interval=?", "slow_max=?")
+		args = append(args, slowInt, slowMax)
+	}
+	if len(sets) == 0 {
+		writeErr(w, 400, "没有要改的内容")
+		return
+	}
+	args = append(args, rm.ID)
+	if _, err := tx.Exec("UPDATE rooms SET "+strings.Join(sets, ", ")+" WHERE id=?", args...); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if b, err := json.Marshal(map[string]any{"t": "room_meta", "room": rm.ID}); err == nil {
+		hub.broadcastRoom(rm.ID, b)
+	}
+	writeJSON(w, 200, map[string]any{
+		"room_id": rm.ID, "name": name, "description": desc,
+		"owner_only": ownerOnly != 0, "slow_interval": slowInt, "slow_max": slowMax,
+	})
+}
+
+// broadcastMembersChanged：房间成员变了（加人/踢人/设管理员），让各端刷新房间列表和群设置面板
+func broadcastMembersChanged(roomID int64) {
+	if ids, err := roomMemberIDs(roomID); err == nil {
+		if b, e := json.Marshal(map[string]any{"t": "members_changed", "room": roomID}); e == nil {
+			hub.pushTo(ids, b)
+		}
+	}
+}
+
+// POST /api/rooms/admin  {room_id, user_id, admin} —— 设/取消群管理员（只有群主和站管理员能操作）
+func handleRoomAdmin(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		RoomID int64 `json:"room_id"`
+		UserID int64 `json:"user_id"`
+		Admin  bool  `json:"admin"`
+	}
+	if err := readJSON(r, &req); err != nil || req.RoomID <= 0 || req.UserID <= 0 {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	rm, err := roomByID(req.RoomID)
+	if err != nil {
+		writeErr(w, 404, "群不存在")
+		return
+	}
+	if rm.Kind != "group" {
+		writeErr(w, 400, "只有群聊有管理员")
+		return
+	}
+	if !isMember(rm.ID, u.ID) {
+		writeErr(w, 403, "你不在这个群里")
+		return
+	}
+	if rm.Owner != u.ID && !u.IsAdmin() {
+		writeErr(w, 403, "只有群主能设管理员")
+		return
+	}
+	if req.UserID == rm.Owner {
+		writeErr(w, 400, "群主不用设管理员")
+		return
+	}
+	if req.UserID == u.ID {
+		writeErr(w, 400, "不能设自己")
+		return
+	}
+	if !isMember(rm.ID, req.UserID) {
+		writeErr(w, 400, "对方不在群里")
+		return
+	}
+	target, err := userByID(req.UserID)
+	if err != nil {
+		writeErr(w, 404, "用户不存在")
+		return
+	}
+	if target.IsAgent() {
+		writeErr(w, 400, "管理员只能由真人担任")
+		return
+	}
+	v := 0
+	if req.Admin {
+		v = 1
+	}
+	if _, err := db.Exec(`UPDATE members SET is_admin=? WHERE room_id=? AND user_id=?`, v, rm.ID, req.UserID); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	broadcastMembersChanged(rm.ID)
+	writeJSON(w, 200, map[string]any{"room_id": rm.ID, "user_id": req.UserID, "admin": req.Admin})
+}
+
+// POST /api/rooms/kick  {room_id, user_id} —— 把成员移出群（群主 / 群管理员能管普通成员，站管理员不限）。
+// 移完在群里留一条系统消息，并给被移的人推 kicked 事件让他把会话从列表里拿掉。
+func handleRoomKick(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		RoomID int64 `json:"room_id"`
+		UserID int64 `json:"user_id"`
+	}
+	if err := readJSON(r, &req); err != nil || req.RoomID <= 0 || req.UserID <= 0 {
+		writeErr(w, 400, "参数错误")
+		return
+	}
+	rm, err := roomByID(req.RoomID)
+	if err != nil {
+		writeErr(w, 404, "群不存在")
+		return
+	}
+	if rm.Kind != "group" {
+		writeErr(w, 400, "只有群聊能移出成员")
+		return
+	}
+	if !isMember(rm.ID, u.ID) {
+		writeErr(w, 403, "你不在这个群里")
+		return
+	}
+	if !canManageMember(rm, u, req.UserID) {
+		writeErr(w, 403, "你没有权限移出这个成员")
+		return
+	}
+	if !isMember(rm.ID, req.UserID) {
+		writeErr(w, 404, "对方不在群里")
+		return
+	}
+	target, err := userByID(req.UserID)
+	if err != nil {
+		writeErr(w, 404, "用户不存在")
+		return
+	}
+	if _, err := db.Exec(`DELETE FROM members WHERE room_id=? AND user_id=?`, rm.ID, req.UserID); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	// 群里留一条系统消息（照 addMembers 的写法）
+	var sysMsg *Message
+	body := u.Nickname + " 把 " + target.Nickname + " 移出了群聊"
+	if m, err := insertMessageMeta(rm.ID, u.ID, "system", body, 0, "", "system"); err == nil {
+		m.Nick = u.Nickname
+		m.Avatar = u.Avatar
+		sysMsg = m
+		unhideRoom(rm.ID)
+	}
+	// 被移出的人：前端收到 kicked 就刷新列表（当前正看着这个群的话退回列表）
+	if b, e := json.Marshal(map[string]any{"t": "kicked", "room": rm.ID, "name": rm.Name, "by": u.Nickname}); e == nil {
+		hub.pushTo([]int64{req.UserID}, b)
+	}
+	all, _ := roomMemberIDs(rm.ID)
+	if sysMsg != nil {
+		if b, e := json.Marshal(map[string]any{"t": "msg", "m": sysMsg}); e == nil {
+			hub.pushTo(all, b)
+		}
+	}
+	broadcastMembersChanged(rm.ID)
+	writeJSON(w, 200, map[string]any{"room_id": rm.ID, "user_id": req.UserID})
 }
 
 // POST /api/rooms/hide  {room_id}   —— 删除聊天（只影响我自己，来新消息会回来）

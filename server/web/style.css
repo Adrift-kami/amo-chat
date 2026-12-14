@@ -728,3 +728,21 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .sw::after{content:'';position:absolute;top:6px;left:6px;width:16px;height:16px;border-radius:50%;background:#656d77;transition:transform .18s,width .18s,height .18s,top .18s,left .18s,background .18s}
 .pref-switch.on .sw{border-color:var(--accent);background:var(--accent)}
 .pref-switch.on .sw::after{width:24px;height:24px;top:2px;left:2px;background:#fff;transform:translateX(20px)}
+
+/* v0.52 群设置：群信息行 / 慢速模式下拉 / 成员搜索 + 操作
+   （分区照 tailchat 群组详情，列表行照 Element X；群描述输入框跟现有 field 一致） */
+.sheet-body .field textarea{background:var(--panel-2);border:1px solid transparent;border-radius:12px;padding:11px 13px;color:var(--text);font-size:15px;line-height:1.5;resize:vertical;min-height:84px}
+.sheet-body .field textarea:focus{border-color:var(--accent);background:var(--panel)}
+.info-rows{display:flex;flex-direction:column;padding:0 4px}
+.info-row{display:flex;gap:12px;padding:9px 8px;border-radius:10px}
+.info-k{flex:0 0 62px;font-size:13px;color:var(--muted);line-height:1.5;padding-top:1px}
+.info-v{flex:1;min-width:0;font-size:15px;line-height:1.45;word-break:break-word}
+.info-v.muted{color:var(--muted-2)}
+.info-edit{align-self:flex-start;margin:2px 10px 6px}
+.slow-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:0 14px 12px;font-size:13.5px;color:var(--muted)}
+.slow-row select{background:var(--panel-2);border:1px solid var(--line);border-radius:10px;padding:7px 10px;color:var(--text)}
+.slow-row select:disabled{opacity:.55}
+.mem-search{display:block;width:calc(100% - 20px);margin:2px 10px 6px;height:40px;background:var(--panel-2);border:1px solid transparent;border-radius:12px;padding:0 12px;font-size:14.5px;color:var(--text)}
+.mem-search:focus{border-color:var(--accent);background:var(--panel)}
+.mem-acts{display:flex;align-items:center;flex:0 0 auto}
+.mem-acts .mini{padding:5px 10px;font-size:12px}

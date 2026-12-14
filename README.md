@@ -353,7 +353,10 @@ ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
 | POST | `/api/rooms/group` | `{name, members[]}` |
 | POST | `/api/rooms/members` | 群中途拉人 |
 | POST | `/api/rooms/hide` | 删除聊天（只影响自己） |
-| POST | `/api/rooms/route` | `{room_id, enabled}` 群选项「自主回复」（默认关；群主或管理员能改；WS 广播 `room_route`） |
+| POST | `/api/rooms/route` | `{room_id, enabled}` 群选项「自主回复」（默认关；群主/群管理员能改；WS 广播 `room_route`） |
+| POST | `/api/rooms/settings` | `{room_id, name?, description?, owner_only?, slow_interval?, slow_max?}` 群设置（群名字 1-30、群描述 ≤120；「仅群主可改设置」只有群主能改；慢速模式 `slow_interval` 秒内最多 `slow_max` 条；WS 广播 `room_meta`） |
+| POST | `/api/rooms/admin` | `{room_id, user_id, admin}` 设/取消群管理员（只有群主或站管理员；只能设真人） |
+| POST | `/api/rooms/kick` | `{room_id, user_id}` 移出成员（群主/群管理员管普通成员，站管理员不限；留系统消息 + 给被移的人推 `kicked`） |
 | GET | `/api/messages` | `?room=&before=&after=&since=&limit=` |
 | GET | `/api/search` | `?q=&room=`（room 可选）→ `{hits:[...]}` |
 | POST | `/api/upload` | multipart `file` → `{url,name,size,image}` |

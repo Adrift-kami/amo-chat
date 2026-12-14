@@ -296,3 +296,73 @@ func (p *pollGuard) leave(userID int64) {
 	p.mu.Unlock()
 	atomic.AddInt64(&p.global, -1)
 }
+
+// ---------------------------------------------------------------- 群慢速模式
+// 照 tailchat SlowModeSettings（client/web/src/components/modals/GroupPanel/SlowModeSettings.tsx）：
+// 「限制成员的发送频率 / 每位成员独立计数，系统消息和机器人不受限制」。
+// 群主、群管理员、站管理员和 agent 都不受限；只拦普通成员在群里发消息（按 (房间, 人) 记时间窗）。
+type slowBucket struct {
+	times []int64
+}
+
+var (
+	slowMu      sync.Mutex
+	slowBuckets = map[string]*slowBucket{}
+)
+
+// roomSlowClock 读群选项：窗口秒数 + 窗口内最多几条（0 表示没开）
+func roomSlowClock(roomID int64) (int, int) {
+	var sec, max int
+	_ = db.QueryRow(`SELECT slow_interval, slow_max FROM rooms WHERE id=?`, roomID).Scan(&sec, &max)
+	return sec, max
+}
+
+func slowSpanText(sec int) string {
+	if sec%60 == 0 {
+		return itoa(int64(sec/60)) + " 分钟"
+	}
+	return itoa(int64(sec)) + " 秒"
+}
+
+// slowModeBlocked：true = 这条被慢速模式拦了，msg 是给用户的提示
+func slowModeBlocked(roomID int64, u *User) (bool, string) {
+	sec, max := roomSlowClock(roomID)
+	if sec <= 0 || max <= 0 || u == nil {
+		return false, ""
+	}
+	if u.IsAgent() || u.IsAdmin() {
+		return false, ""
+	}
+	if rm, err := roomByID(roomID); err == nil && (rm.Owner == u.ID || isRoomAdmin(roomID, u.ID)) {
+		return false, ""
+	}
+	nowSec := now()
+	key := itoa(roomID) + ":" + itoa(u.ID)
+	slowMu.Lock()
+	defer slowMu.Unlock()
+	if len(slowBuckets) > 5000 {
+		// 只清掉窗口早就过期的桶（最长窗口 3600 秒），还在窗口内的计数保留
+		for k, v := range slowBuckets {
+			if len(v.times) == 0 || nowSec-v.times[len(v.times)-1] > 3600 {
+				delete(slowBuckets, k)
+			}
+		}
+	}
+	b := slowBuckets[key]
+	if b == nil {
+		b = &slowBucket{}
+		slowBuckets[key] = b
+	}
+	keep := b.times[:0]
+	for _, t := range b.times {
+		if nowSec-t < int64(sec) {
+			keep = append(keep, t)
+		}
+	}
+	b.times = keep
+	if len(b.times) >= max {
+		return true, "慢速模式：每 " + slowSpanText(sec) + "最多发 " + itoa(int64(max)) + " 条，歇一会儿再发"
+	}
+	b.times = append(b.times, nowSec)
+	return false, ""
+}

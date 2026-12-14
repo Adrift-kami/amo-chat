@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS rooms (
   dm_key     TEXT NOT NULL DEFAULT '',
   owner      INTEGER NOT NULL DEFAULT 0,
   auto_route INTEGER NOT NULL DEFAULT 0,  -- 群选项：没人 @ 时也让 AI 判断要不要接话（默认关）
+  description   TEXT NOT NULL DEFAULT '',    -- 群描述（照 agentes-chat「频道描述」，≤120 字）
+  owner_only    INTEGER NOT NULL DEFAULT 0,  -- 群选项：仅群主可改设置（默认关 = 群主和群管理员都能改）
+  slow_interval INTEGER NOT NULL DEFAULT 0,  -- 群选项：慢速模式窗口秒数（照 tailchat SlowModeSettings），0 = 关
+  slow_max      INTEGER NOT NULL DEFAULT 0,  -- 群选项：窗口内最多发几条，0 = 关
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_dm ON rooms(dm_key) WHERE dm_key <> '';
@@ -74,6 +78,7 @@ CREATE TABLE IF NOT EXISTS members (
   pinned     INTEGER NOT NULL DEFAULT 0,  -- 我这边置顶了没（每个人各自的状态）
   pinned_at  INTEGER NOT NULL DEFAULT 0,  -- 置顶时间，用来排先后
   hidden     INTEGER NOT NULL DEFAULT 0,  -- 我"删除了聊天"：先从列表里藏起来，来新消息再冒出来
+  is_admin   INTEGER NOT NULL DEFAULT 0,  -- 群管理员（群主记在 rooms.owner 上）
   PRIMARY KEY (room_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -164,11 +169,16 @@ func (u *User) IsAdmin() bool { return u != nil && u.Role == "admin" }
 func (u *User) IsAgent() bool { return u != nil && u.Role == "agent" }
 
 type Room struct {
-	ID         int64  `json:"id"`
-	Name       string `json:"name"`
-	Kind       string `json:"kind"` // group | dm
-	Owner      int64  `json:"owner"`
-	AutoRoute  bool   `json:"auto_route,omitempty"` // 群选项：没人 @ 时也让 AI 判断要不要接话（默认关）
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind"` // group | dm
+	Owner        int64  `json:"owner"`
+	AutoRoute    bool   `json:"auto_route,omitempty"`    // 群选项：没人 @ 时也让 AI 判断要不要接话（默认关）
+	Description  string `json:"description,omitempty"`   // 群描述
+	OwnerOnly    bool   `json:"owner_only,omitempty"`    // 群选项：仅群主可改设置
+	SlowInterval int    `json:"slow_interval,omitempty"` // 群选项：慢速模式窗口秒数（0=关）
+	SlowMax      int    `json:"slow_max,omitempty"`      // 群选项：窗口内最多几条
+	Admins       []int64 `json:"admins,omitempty"`        // 群管理员 user id（不含群主）
 	LastBody   string `json:"last_body"`
 	LastFile   string `json:"last_file,omitempty"` // 最后一条是文件时，带上文件名
 	LastKind   string `json:"last_kind"`
@@ -366,6 +376,23 @@ func migrate() error {
 			return fmt.Errorf("migrate rooms.auto_route: %w", err)
 		}
 		log.Printf("migrate: rooms.auto_route 已补上")
+	}
+
+	// 群设置扩展（照 tailchat 群组详情 + agentes-chat 频道详情）：
+	// 群描述 / 仅群主可改设置 / 慢速模式 / 群管理员
+	for _, c := range []struct{ table, col, ddl string }{
+		{"rooms", "description", `ALTER TABLE rooms ADD COLUMN description TEXT NOT NULL DEFAULT ''`},
+		{"rooms", "owner_only", `ALTER TABLE rooms ADD COLUMN owner_only INTEGER NOT NULL DEFAULT 0`},
+		{"rooms", "slow_interval", `ALTER TABLE rooms ADD COLUMN slow_interval INTEGER NOT NULL DEFAULT 0`},
+		{"rooms", "slow_max", `ALTER TABLE rooms ADD COLUMN slow_max INTEGER NOT NULL DEFAULT 0`},
+		{"members", "is_admin", `ALTER TABLE members ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if !hasColumn(c.table, c.col) {
+			if _, err := db.Exec(c.ddl); err != nil {
+				return fmt.Errorf("migrate %s.%s: %w", c.table, c.col, err)
+			}
+			log.Printf("migrate: %s.%s 已补上", c.table, c.col)
+		}
 	}
 
 	// users.moments_seen：动态的「看到哪了」（老库新列，默认 0 = 全部算新）
@@ -1012,23 +1039,82 @@ func roomMembers(roomID int64) ([]User, error) {
 // roomMemberIDs 返回房间成员；查询失败必须把错误传出去，
 // 调用方不能把"查不到"当成"发给所有人"。
 type roomInfo struct {
-	ID    int64
-	Name  string
-	Kind  string
-	Owner int64
+	ID        int64
+	Name      string
+	Kind      string
+	Owner     int64
+	OwnerOnly bool // 群选项：仅群主可改设置
+	AutoRoute bool
 }
 
 func roomByID(id int64) (*roomInfo, error) {
 	r := &roomInfo{}
-	err := db.QueryRow(`SELECT id,name,kind,owner FROM rooms WHERE id=?`, id).
-		Scan(&r.ID, &r.Name, &r.Kind, &r.Owner)
+	var oo, ar int
+	err := db.QueryRow(`SELECT id,name,kind,owner,owner_only,auto_route FROM rooms WHERE id=?`, id).
+		Scan(&r.ID, &r.Name, &r.Kind, &r.Owner, &oo, &ar)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	r.OwnerOnly = oo != 0
+	r.AutoRoute = ar != 0
 	return r, nil
+}
+
+// isRoomAdmin：是不是这个群的「群管理员」（群主记在 rooms.owner，不在 members.is_admin）
+func isRoomAdmin(roomID, userID int64) bool {
+	var n int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM members WHERE room_id=? AND user_id=? AND is_admin=1`, roomID, userID).Scan(&n)
+	return n > 0
+}
+
+// roomAdmins：群管理员列表（不含群主）
+func roomAdmins(roomID int64) []int64 {
+	rows, err := db.Query(`SELECT user_id FROM members WHERE room_id=? AND is_admin=1 ORDER BY user_id`, roomID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := []int64{}
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// canEditRoom：能不能改这个群的设置（群名/群描述/群选项）。
+// 站管理员和群主永远可以；群管理员只有在没开「仅群主可改设置」时可以。
+func canEditRoom(rm *roomInfo, u *User) bool {
+	if u == nil || rm == nil {
+		return false
+	}
+	if u.IsAdmin() || rm.Owner == u.ID {
+		return true
+	}
+	if rm.OwnerOnly {
+		return false
+	}
+	return isRoomAdmin(rm.ID, u.ID)
+}
+
+// canManageMember：u 能不能把 target 移出群 / 设成管理员之类。
+// 站管理员不限；群主可管除自己外所有人；群管理员只能管普通成员（动不了群主和其他管理员）。
+func canManageMember(rm *roomInfo, u *User, targetID int64) bool {
+	if u == nil || rm == nil || targetID == u.ID {
+		return false
+	}
+	if u.IsAdmin() || rm.Owner == u.ID {
+		return targetID != rm.Owner
+	}
+	if isRoomAdmin(rm.ID, u.ID) {
+		return targetID != rm.Owner && !isRoomAdmin(rm.ID, targetID)
+	}
+	return false
 }
 
 func roomMemberIDs(roomID int64) ([]int64, error) {
@@ -1108,7 +1194,7 @@ func findRoomByDMKey(key string) (int64, error) {
 
 // userRooms 返回带未读数和最后一条消息的房间列表
 func userRooms(userID int64) ([]Room, error) {
-	q := `SELECT r.id, r.name, r.kind, r.owner, r.auto_route,
+	q := `SELECT r.id, r.name, r.kind, r.owner, r.auto_route, r.description, r.owner_only, r.slow_interval, r.slow_max,
 	  COALESCE((SELECT m.body  FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_body,
 	  COALESCE((SELECT m.file_name FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_file,
 	  COALESCE((SELECT m.kind  FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_kind,
@@ -1125,12 +1211,14 @@ func userRooms(userID int64) ([]Room, error) {
 	out := []Room{}
 	for rows.Next() {
 		var r Room
-		var autoRoute int
-		if err := rows.Scan(&r.ID, &r.Name, &r.Kind, &r.Owner, &autoRoute, &r.LastBody, &r.LastFile,
+		var autoRoute, ownerOnly int
+		if err := rows.Scan(&r.ID, &r.Name, &r.Kind, &r.Owner, &autoRoute, &r.Description, &ownerOnly,
+			&r.SlowInterval, &r.SlowMax, &r.LastBody, &r.LastFile,
 			&r.LastKind, &r.LastTs, &r.Unread); err != nil {
 			return nil, err
 		}
 		r.AutoRoute = autoRoute != 0
+		r.OwnerOnly = ownerOnly != 0
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -1150,6 +1238,9 @@ func userRooms(userID int64) ([]Room, error) {
 			continue
 		}
 		out[i].Members = ms
+		if adm := roomAdmins(out[i].ID); len(adm) > 0 {
+			out[i].Admins = adm
+		}
 	}
 	return out, nil
 }

@@ -460,6 +460,14 @@ func (c *Client) onSend(in wsIn) {
 			replyTo = in.ReplyTo
 		}
 	}
+	// 群选项「慢速模式」（照 tailchat SlowModeSettings）：普通成员按 (房间, 人) 独立计数，
+	// 群主/群管理员/站管理员/机器人不受限制。放在卡作答之前：被限时直接 send_fail，
+	// 不会出现「卡认领了但消息没发出去」的半截状态。
+	if blocked, msg := slowModeBlocked(in.Room, c.u); blocked {
+		b, _ := json.Marshal(map[string]any{"t": "send_fail", "temp": in.Temp, "msg": msg})
+		c.enqueue(b)
+		return
+	}
 	// 选择卡作答：这条消息引用着某张还开着的卡，且正文正好是卡上某个选项的文字。
 	// 「首答生效」靠条件 UPDATE（claimCard）—— 抢不到就直接告诉客户端这条没发出去；
 	// 抢到了答案消息带 meta{question,label}，卡片 meta 写 picked 并广播 patch（按钮置灰）。
