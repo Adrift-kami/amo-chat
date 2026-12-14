@@ -370,7 +370,33 @@ func handleMe(w http.ResponseWriter, r *http.Request, u *User) {
 		return
 	}
 	users, _ := allUsers()
-	writeJSON(w, 200, map[string]any{"user": u, "rooms": rooms, "users": users})
+	writeJSON(w, 200, map[string]any{"user": u, "rooms": rooms, "users": users,
+		"agent_style": agentStyleOf(u.ID), "now": now()})  // now：给前端对表的（倒计时别被本机时钟带偏）
+}
+
+// POST /api/style {agent_style} —— 我的 AI 回复风格：simple（默认白话）/ technical（技术化）
+func handleSetStyle(w http.ResponseWriter, r *http.Request, u *User) {
+	if !profileLimiter.allow("u:"+itoa(u.ID), 12, time.Minute) {
+		writeErr(w, 429, "改得太频繁了，歇一会儿")
+		return
+	}
+	var req struct {
+		AgentStyle string `json:"agent_style"`
+	}
+	if err := readJSON(r, &req); err != nil {
+		writeErr(w, 400, "格式错误")
+		return
+	}
+	v := strings.TrimSpace(req.AgentStyle)
+	if v != "simple" && v != "technical" {
+		writeErr(w, 400, "只能是 simple 或 technical")
+		return
+	}
+	if _, err := db.Exec(`UPDATE users SET agent_style=? WHERE id=?`, v, u.ID); err != nil {
+		writeErr(w, 500, "保存失败")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"agent_style": v})
 }
 
 // avatarPathRe 合法的头像地址：必须是本站 /uploads/ 下、按月份分目录、

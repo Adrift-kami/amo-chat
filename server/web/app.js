@@ -265,6 +265,9 @@ async function loadConfig() {
 
 function enter(d) {
   S.me = d.user;
+  S.style = d.agent_style || 'simple';   // 我的 AI 回复风格：simple | technical
+  // 对表：倒计时按服务端时间算（设备时间快了，本来还能点的卡会被提前禁用）
+  S.skew = d.now ? (d.now - Math.floor(Date.now() / 1000)) : 0;
   // 从 localStorage 恢复登录时，cookie 可能早过期了 —— 附件和图片都要靠 cookie，
   // 这里用当前 token 重新种一次（失败也不影响使用，只是图片可能不显示）
   api('/api/session/cookie', { method: 'POST' }).catch(() => {});
@@ -869,8 +872,43 @@ function makeChoiceBar(m, mj) {
   if (typeof mj.hint === 'string' && mj.hint) {
     bar.appendChild(el('div', 'choice-hint', mj.hint));
   }
+  // 过期时间（照 agentes 审批卡的「还有多久要决定」）：meta.expires_at 是 unix 秒
+  const exp = Number(mj.expires_at);
+  if (exp > 0) {
+    const e = el('div', 'choice-exp', expText(exp));
+    e.dataset.exp = String(Math.floor(exp));
+    bar.appendChild(e);
+    if (exp <= nowSec()) freezeBar(bar);
+  }
   return bar;
 }
+
+function nowSec() { return Date.now() / 1000 + (S.skew || 0); }
+
+function expText(ts) {
+  const left = ts - nowSec();
+  if (left <= 0) return '已过期';
+  if (left < 60) return '不到 1 分钟后过期';
+  if (left < 3600) return Math.floor(left / 60) + ' 分钟后过期';
+  if (left < 86400) return Math.floor(left / 3600) + ' 小时后过期';
+  return Math.floor(left / 86400) + ' 天后过期';
+}
+
+function freezeBar(bar) {
+  if (!bar || bar.classList.contains('expired')) return;
+  bar.classList.add('expired');
+  for (const b of bar.querySelectorAll('.choice-btn')) b.disabled = true;
+}
+
+// 每半分钟把页面上所有卡片的过期文案刷新一遍，到点了就把按钮冻住
+function tickChoiceExp() {
+  for (const e of document.querySelectorAll('.choice-exp[data-exp]')) {
+    const ts = Number(e.dataset.exp);
+    e.textContent = expText(ts);
+    if (ts <= nowSec()) freezeBar(e.parentElement);
+  }
+}
+setInterval(tickChoiceExp, 30000);
 
 function pickChoice(m, op) {
   if (S.cur !== m.room) { toast('先切回那个会话再选'); return; }
@@ -2666,6 +2704,28 @@ function openSettings() {
   acct.appendChild(el('span', 'set-lock', '⌾'));
   fAcct.appendChild(acct);
   body.appendChild(fAcct);
+
+  // --- AI 回复风格（照 agentes-chat ADR 0147：默认白话，选了技术化的才带细节）---
+  body.appendChild(el('div', 'set-sec', 'AI 回复'));
+  const styleOn = () => (S.style || 'simple') === 'technical';
+  const styleRow = prefRow('技术化的回答', '', styleOn(), true, async () => {
+    const next = styleOn() ? 'simple' : 'technical';
+    try {
+      const d = await api('/api/style', { method: 'POST', body: { agent_style: next } });
+      S.style = d.agent_style || next;
+      syncStyleRow();
+      toast(styleOn() ? '已改成技术化的回答' : '已改成白话回答');
+    } catch (e) { toast(e.message); }
+  });
+  const syncStyleRow = () => {
+    const on = styleOn();
+    styleRow.classList.toggle('on', on);
+    styleRow.querySelector('.pref-sub').textContent = on
+      ? 'AI 回你时可以写文件路径、命令、代码和工具名'
+      : 'AI 跟你说人话，不带路径、代码和工具名';
+  };
+  syncStyleRow();
+  body.appendChild(styleRow);
 
   body.appendChild(el('div', 'set-note',
     '账号是登录用的，不能改；昵称只是显示名。头像会先缩到 256px 再上传，省流量。'));

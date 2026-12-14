@@ -18,19 +18,23 @@ import (
 //     所有人的按钮随之置灰（刷新后也还在）。
 
 type cardRow struct {
-	MsgID    int64
-	RoomID   int64
-	Kind     string
-	Question string
-	State    string
+	MsgID     int64
+	RoomID    int64
+	Kind      string
+	Question  string
+	State     string
+	ExpiresAt int64 // unix 秒，0 = 不过期
 }
+
+// expired 卡过没过期（过期后不再收答案）
+func (c cardRow) expired(t int64) bool { return c.ExpiresAt > 0 && t >= c.ExpiresAt }
 
 // cardOf 取这张卡（不管还开着没开）。不是卡（不在表里）→ ok=false。
 func cardOf(cardMsgID, roomID int64) (cardRow, bool) {
 	var c cardRow
-	err := db.QueryRow(`SELECT msg_id,room_id,kind,question,state FROM cards
+	err := db.QueryRow(`SELECT msg_id,room_id,kind,question,state,expires_at FROM cards
 		WHERE msg_id=? AND room_id=?`, cardMsgID, roomID).
-		Scan(&c.MsgID, &c.RoomID, &c.Kind, &c.Question, &c.State)
+		Scan(&c.MsgID, &c.RoomID, &c.Kind, &c.Question, &c.State, &c.ExpiresAt)
 	if err != nil {
 		return c, false
 	}
@@ -65,7 +69,7 @@ func cardOptionMatch(cardMsgID int64, body string) (string, bool) {
 // claimCard 首答生效：条件 UPDATE。false = 已经被别人先答了（或本来就不是卡）。
 func claimCard(cardMsgID, userID int64) bool {
 	res, err := db.Exec(`UPDATE cards SET state='answered', answered_by=?, answered_at=?
-		WHERE msg_id=? AND state='open'`, userID, now(), cardMsgID)
+		WHERE msg_id=? AND state='open' AND (expires_at=0 OR expires_at>?)`, userID, now(), cardMsgID, now())
 	if err != nil {
 		log.Printf("claimCard(%d): %v", cardMsgID, err)
 		return false
@@ -120,8 +124,8 @@ func openCardsFor(roomID, excludeUserID int64) []map[string]any {
 		JOIN messages m ON m.id = c.msg_id
 		JOIN users u ON u.id = m.user_id
 		WHERE c.room_id = ? AND c.state = 'open' AND m.user_id <> ? AND m.created_at > ?
-		  AND m.revoked = 0 AND m.id > ?
-		ORDER BY c.msg_id DESC LIMIT 20`, roomID, excludeUserID, now()-3600, joinMsg(roomID, excludeUserID))
+		  AND m.revoked = 0 AND m.id > ? AND (c.expires_at = 0 OR c.expires_at > ?)
+		ORDER BY c.msg_id DESC LIMIT 20`, roomID, excludeUserID, now()-3600, joinMsg(roomID, excludeUserID), now())
 	if err != nil {
 		return out
 	}
@@ -157,7 +161,7 @@ func clipRunes(s string, n int) string {
 // insertCardMessage agent 发的选择卡：消息和 cards 登记**同一个事务** ——
 // 少一步就会出现「消息在图里、但点按钮永远等不到状态」的卡。
 // （SQLite 单连接，事务里不能再用 db.XXX，所以 commit 之后才 messageByID。）
-func insertCardMessage(roomID, userID int64, kind, body string, replyTo int64, meta, cardKind string) (*Message, error) {
+func insertCardMessage(roomID, userID int64, kind, body string, replyTo int64, meta, cardKind string, expiresAt int64) (*Message, error) {
 	ts := now()
 	tx, err := db.Begin()
 	if err != nil {
@@ -170,8 +174,8 @@ func insertCardMessage(roomID, userID int64, kind, body string, replyTo int64, m
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO cards(msg_id,room_id,kind,question,state)
-		VALUES(?,?,?,?,'open')`, id, roomID, cardKind, body); err != nil {
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO cards(msg_id,room_id,kind,question,state,expires_at)
+		VALUES(?,?,?,?,'open',?)`, id, roomID, cardKind, body, expiresAt); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

@@ -106,6 +106,10 @@ POST /api/agent/send
 - 卡片消息落库时在 `cards` 表登记一行（`state='open'`），**和消息同一个事务**；`kind` 可省（默认 `choice`）。
 - 用户点按钮 = 一条带 `reply_to` 的普通消息，正文就是选项的 `label`。服务端先核对「正文等于某个选项」，
   再用条件 UPDATE 抢一次（`open → answered`）——**首答生效**；别人再点会收到 `send_fail`，不会入库。
+- **过期**（照 agentes 审批卡的倒计时）：卡 `meta` 可带 `"expires_at": <整数 unix 秒>`（得在现在 ~ 7 天内，非整数/越界 400）；
+  前端在按钮下面显示「N 分钟后过期」，到点后整排按钮冻住；服务端在 `claimCard` 的条件 UPDATE 里也挡过期（回 `send_fail`
+  「这张卡已经过期了，等对方重新问吧」，不落库），`waiting_cards` 也不再列过期卡。bridge 默认给非 stretch 卡写
+  `expires_at = now + pending_ttl`（stretch 卡不过期）。
 - 抢到后：答案消息带 `meta={"type":"choice_answer","question":"原文","label":"允许"}`、`origin="card"`；
   卡片消息的 `meta` 里写入 `picked=<选项id>` 并广播，前端按钮随之置灰（刷新后也还在）。
 - 引用卡片但说的不是选项内容 → 当普通消息存（`origin="app"`），不算作答。

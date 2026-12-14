@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS users (
   agent_owner  INTEGER NOT NULL DEFAULT 0,   -- agent 属于谁：默认只有归属者能看到和使用
   agent_public INTEGER NOT NULL DEFAULT 0,   -- 0 私有（默认）/ 1 对所有人开放
   deleted      INTEGER NOT NULL DEFAULT 0,   -- 软删除
+  agent_style  TEXT NOT NULL DEFAULT '',     -- AI 回复风格：''/simple 白话（默认） | technical 技术化（照 agentes-chat 0147）
   created_at   INTEGER NOT NULL
 );
 -- 好友关系：a_id < b_id 保证一对人只有一行，避免正反两条重复
@@ -107,7 +108,8 @@ CREATE TABLE IF NOT EXISTS cards (
   state         TEXT NOT NULL DEFAULT 'open',  -- open | answered
   answered_by   INTEGER NOT NULL DEFAULT 0,
   answered_at   INTEGER NOT NULL DEFAULT 0,
-  answer_msg_id INTEGER NOT NULL DEFAULT 0
+  answer_msg_id INTEGER NOT NULL DEFAULT 0,
+  expires_at    INTEGER NOT NULL DEFAULT 0   -- 过期时间（unix 秒，0 = 不过期）；过期后不收答案
 );
 -- 动态（好友圈）：帖子 + 点赞 + 评论。可见性 friends(默认) | public | self
 CREATE TABLE IF NOT EXISTS posts (
@@ -386,6 +388,8 @@ func migrate() error {
 		{"rooms", "slow_interval", `ALTER TABLE rooms ADD COLUMN slow_interval INTEGER NOT NULL DEFAULT 0`},
 		{"rooms", "slow_max", `ALTER TABLE rooms ADD COLUMN slow_max INTEGER NOT NULL DEFAULT 0`},
 		{"members", "is_admin", `ALTER TABLE members ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0`},
+		{"cards", "expires_at", `ALTER TABLE cards ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`},
+		{"users", "agent_style", `ALTER TABLE users ADD COLUMN agent_style TEXT NOT NULL DEFAULT ''`},
 	} {
 		if !hasColumn(c.table, c.col) {
 			if _, err := db.Exec(c.ddl); err != nil {
@@ -940,6 +944,34 @@ func allUsers() ([]User, error) {
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// agentStyleOf 用户的 AI 回复风格：'' = simple（默认）；technical = 要技术化的回答。
+func agentStyleOf(userID int64) string {
+	var v string
+	_ = db.QueryRow(`SELECT agent_style FROM users WHERE id=?`, userID).Scan(&v)
+	if v == "technical" {
+		return "technical"
+	}
+	return "simple"
+}
+
+// technicalMembers 房间里选择了「技术化回答」的真人成员昵称（prompt_hint 用）
+func technicalMembers(roomID int64) []string {
+	rows, err := db.Query(`SELECT u.nickname FROM members m JOIN users u ON u.id=m.user_id
+		WHERE m.room_id=? AND u.role<>'agent' AND u.deleted=0 AND u.agent_style='technical' ORDER BY u.id`, roomID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var n string
+		if rows.Scan(&n) == nil && n != "" {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // ---- 会话 ----

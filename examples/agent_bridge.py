@@ -430,10 +430,16 @@ class Agent:
                 self.log("[%s]" % self.name, "分段 %d/%d (%d 字)" % (i + 1, len(parts), len(p)))
         return first
 
-    def send_choice(self, room, body, options, hint="", reply_to=0, kind="", via="", ro=False):
+    def send_choice(self, room, body, options, hint="", reply_to=0, kind="", via="", ro=False, expires_in=None):
         """发一张选择卡（前端渲染成气泡下面一排按钮）。options=[{id,label}]
-        kind 会一并进 meta（ask/stretch/confirm…），服务端靠它落 cards.kind。"""
+        kind 会一并进 meta（ask/stretch/confirm…），服务端靠它落 cards.kind。
+        expires_in：多久后过期（秒）→ 写进 meta.expires_at，前端画倒计时、服务端过期后不收答案。
+        默认跟着 pending_ttl（20 分钟）走，「继续/停」这类 stretch 卡不过期。"""
         meta = {"type": "choice", "options": options}
+        if expires_in is None:
+            expires_in = 0 if kind == "stretch" else int(self.pending_ttl or 0)
+        if expires_in and expires_in > 0:
+            meta["expires_at"] = int(time.time()) + int(expires_in)
         if hint:
             meta["hint"] = hint
         if kind:

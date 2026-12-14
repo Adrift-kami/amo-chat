@@ -346,6 +346,7 @@ ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
 | POST | `/api/session/cookie` | 用现有 token 重种 Cookie（附件/图片靠 Cookie） |
 | GET | `/api/me` | 自己 + 房间 + 可见用户 |
 | POST | `/api/profile` | `{nickname?, avatar?}` 改资料 |
+| POST | `/api/style` | `{agent_style: simple|technical}` 我的 AI 回复风格（默认 simple 白话；technical 允许写路径/命令/代码名，prompt_hint 会带「回答偏好」） |
 | GET | `/api/users` | 可见用户列表 |
 | GET/POST | `/api/friends*` | `request / accept / reject / remove` |
 | GET | `/api/rooms` | 房间列表（含未读数、最后一条） |

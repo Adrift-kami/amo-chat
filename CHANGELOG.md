@@ -6,6 +6,26 @@
 
 ---
 
+## 0.54 - 2026-12-15
+
+### 两个小项（照 agentes-chat 抄）：卡片过期倒计时 + AI 回复风格 simple / technical
+
+- **卡片过期**（照 agentes 审批卡的「23 h to decide」）：
+  - `cards.expires_at`（unix 秒，0 = 不过期）+ 迁移；`/api/agent/send` 的 `meta.expires_at` 校验（整数、现在 ~ 7 天内）；
+    `insertCardMessage` 落库；`claimCard` 的抢答 UPDATE 加 `expires_at=0 OR expires_at>?`；`openCardsFor` 不再列过期卡
+  - `ws.go`：过期卡作答回 `send_fail`「这张卡已经过期了，等对方重新问吧」，不落库；抢答失败时补判一次是不是刚好过期
+  - 前端：按钮下「9 分钟后过期」小字（`.choice-exp`），每 30s 刷新，到点整排 `.choice-btn` 冻结（`.choice-bar.expired`）；
+    用 `/api/me` 新返回的 `now` 对表（`S.skew`），别被本机快钟提前禁用
+  - bridge：`send_choice` 新增 `expires_in=None` → 非 `stretch` 卡默认 `pending_ttl`（20 分钟）写进 `meta.expires_at`
+- **AI 回复风格**（照 agentes-chat ADR 0147「How agents talk to you」）：
+  - `users.agent_style`（`''`/`simple` 白话默认 | `technical`）；`POST /api/style {agent_style}`；`/api/me` 带 `agent_style`
+  - `/api/agent/context` 的 `prompt_hint`：房间里有 technical 的真人成员时加一行
+    「回答偏好：XXX 想看技术化的回答（可以写文件路径、命令、代码名、工具名）；对着其他人还是说人话。」（昵称先 `cleanName`）
+  - 设置面板加 `pref-switch`「技术化的回答」（照 Element X 行样式，原地切换不重开面板）
+- 测试：`tests/style_expiry_test.py` **24 / 24**；回归 smoke 20 / cards 36 / posts 51 / group_settings 42、bridge 单测 28 全过；
+  截图看过 3 张（卡片倒计时 / 设置面板开关）；
+- codex 复审 review-054：P1×1（technical 成员昵称没洗就进 prompt）+ P2×2（expires_at 小数截断、客户端时钟偏差）已修
+
 ## 0.53 - 2026-12-15
 
 ### 底部导航（聊天 / 动态）+ 发起聊天的 ＋ 挪到大标题栏（照 Element X、agentes-chat 的位置）

@@ -474,9 +474,19 @@ func (c *Client) onSend(in wsIn) {
 	if replyTo > 0 && kind == "text" {
 		if card, ok := cardOf(replyTo, in.Room); ok {
 			if optID, matched := cardOptionMatch(replyTo, body); matched {
-				if card.State != "open" || !claimCard(replyTo, c.u.ID) {
+				if card.expired(now()) {
 					b, _ := json.Marshal(map[string]any{"t": "send_fail", "temp": in.Temp,
-						"msg": "这张卡已经有人答过了"})
+						"msg": "这张卡已经过期了，等对方重新问吧"})
+					c.enqueue(b)
+					return
+				}
+				if card.State != "open" || !claimCard(replyTo, c.u.ID) {
+					// 抢不到：如果是刚好在点下去那刻过期的，提示过期而不是「别人答过了」
+					msg := "这张卡已经有人答过了"
+					if c2, ok2 := cardOf(replyTo, in.Room); ok2 && c2.expired(now()) && c2.State == "open" {
+						msg = "这张卡已经过期了，等对方重新问吧"
+					}
+					b, _ := json.Marshal(map[string]any{"t": "send_fail", "temp": in.Temp, "msg": msg})
 					c.enqueue(b)
 					return
 				}

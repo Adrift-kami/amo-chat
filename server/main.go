@@ -232,6 +232,7 @@ func main() {
 	mux.HandleFunc("GET /api/search", auth(handleSearch))
 	mux.HandleFunc("POST /api/upload", auth(handleUpload))
 	mux.HandleFunc("POST /api/profile", auth(handleProfile))
+	mux.HandleFunc("POST /api/style", auth(handleSetStyle))
 	mux.HandleFunc("GET /ws", handleWS)
 
 	up := filepath.Join(*dataDir, "uploads")
