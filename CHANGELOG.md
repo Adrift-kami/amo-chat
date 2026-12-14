@@ -6,6 +6,24 @@
 
 ---
 
+## 0.56 - 2026-12-15
+
+### ③ MCP server：让 Claude / Cursor 把墨聊当工具用（照 agentes ADR 0119 的简化版）
+
+- 新文件 `server/mcp.go`，路由 `POST /mcp`（同路径非 POST → 405）：
+  - 无状态 Streamable HTTP：JSON-RPC 2.0 请求进、JSON 响应出；实现 `initialize`（protocolVersion 在
+    `2025-06-18/2025-03-26/2024-11-05` 里就回那个，否则回 2025-06-18 + capabilities.tools + serverInfo + instructions）、
+    `notifications/*` → 202 空体、`ping`、`tools/list`、`tools/call`；未知方法 -32601；非法 JSON -32700；
+    `jsonrpc != "2.0"` / method 缺失 / id 不是字符串或数字 → -32600；请求体 1MB 上限 → 413
+  - 鉴权 = 墨聊登录 token（`Authorization: Bearer`；失败 401 + WWW-Authenticate）；限流 120 次/分（`userMsgLimiter` 前缀 `mcp:`）
+- 工具 5 个（都守 isMember 边界）：`list_rooms` / `read_messages`（latestMessages，守 join_msg、limit 夹 100）/
+  `search_messages` / `list_people`（不列别人的私有 AI）/ `send_message`（本人身份、≤4000 字、reply_to 校验同房间
+  且晚于 join_msg、**过群慢速模式**、unisolate/broadcast 与 WS 路径一致）
+- 和 agentes 的差别：不搞 OAuth 2.1（他们 `aga_/agf_/agp_` + CIMD/DCR + consent 页），复用登录 token 即可；
+  不存 session id、不发 SSE
+- 测试 `tests/mcp_test.py` **44 / 44**；回归 smoke 20 / cards 36 / posts 51 / group_settings 42 / style_expiry 24 / agent_pkg 22；
+- codex 复审 review-056 已修：P1（send_message 绕慢速模式）+ P2×3（JSON-RPC 校验 / 1MB 超限 / 测试补慢速、跨房搜索、工具数断言）
+
 ## 0.55 - 2026-12-15
 
 ### ④ AI 包：AI 的「设定」字段 + 导出/导入（照 agentes 的 .agentes 包思路，v1）

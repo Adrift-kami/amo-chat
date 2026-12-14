@@ -236,6 +236,7 @@ func main() {
 	mux.HandleFunc("POST /api/profile", auth(handleProfile))
 	mux.HandleFunc("POST /api/style", auth(handleSetStyle))
 	mux.HandleFunc("GET /ws", handleWS)
+	mux.HandleFunc("/mcp", handleMCP)	// MCP server（无状态 Streamable HTTP，见 mcp.go）
 
 	up := filepath.Join(*dataDir, "uploads")
 	// 附件必须带身份：/<uploads/...> 是普通用户内容，不能匿名可取。

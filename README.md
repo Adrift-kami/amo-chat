@@ -176,6 +176,34 @@ cp app/build/outputs/apk/debug/app-debug.apk ../dist/墨聊-1.1-debug.apk
 
 接口：`POST /api/rooms/members` `{room_id, users:[id...]}`（一次最多 50 个）
 
+## MCP server（让 Claude / Cursor 把墨聊当工具用，v0.56）
+
+`POST /mcp`：无状态 Streamable HTTP MCP（JSON-RPC 2.0，JSON 响应，不发 SSE）。**鉴权就是墨聊的登录 token**：
+
+- 拿 token：`POST /api/login {username, password}` 返回的 `token`（浏览器里是 `localStorage.amo_token`）
+- Claude Code 加一下：
+  ```bash
+  claude mcp add --transport http amo https://118.31.4.118/mcp --header "Authorization: Bearer <token>"
+  ```
+- Claude Desktop / Cursor 之类的 JSON 配置：
+  ```json
+  {"mcpServers":{"amo":{"type":"http","url":"https://118.31.4.118/mcp",
+    "headers":{"Authorization":"Bearer <token>"}}}}
+  ```
+
+工具（5 个，都守「只能看/发自己所在的房间」，`send_message` 用 token 本人身份、也遵守群慢速模式）：
+
+| 工具 | 干嘛 |
+|---|---|
+| `list_rooms` | 我的会话（id / 名字 / 类型 / 未读 / 最后一条 / 成员） |
+| `read_messages` | 读某个房间最近的消息（`room_id`、`limit`≤100、`before` 翻页） |
+| `search_messages` | 按关键词搜消息（`query`、可选 `room_id`） |
+| `list_people` | 看人（`query` 可空；不列别人的私有 AI） |
+| `send_message` | 用我身份发言（`room_id`、`body`≤4000、可选 `reply_to`） |
+
+和 agentes-chat 的差别：他们自带 OAuth 2.1（`aga_/agf_/agp_` token + consent 页），我们直接复用登录 token；
+协议上只实现 `initialize` / `notifications/*`（202）/ `ping` / `tools/list` / `tools/call`，够 Claude Code、Cursor 用。
+
 ## 本地怎么跑
 
 ```bash
@@ -349,6 +377,7 @@ ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
 | POST | `/api/session/cookie` | 用现有 token 重种 Cookie（附件/图片靠 Cookie） |
 | GET | `/api/me` | 自己 + 房间 + 可见用户 |
 | POST | `/api/profile` | `{nickname?, avatar?}` 改资料 |
+| POST | `/mcp` | MCP server（见上「MCP server」；无状态 JSON-RPC，Bearer = 墨聊登录 token） |
 | POST | `/api/style` | `{agent_style: simple|technical}` 我的 AI 回复风格（默认 simple 白话；technical 允许写路径/命令/代码名，prompt_hint 会带「回答偏好」） |
 | GET | `/api/users` | 可见用户列表 |
 | GET/POST | `/api/friends*` | `request / accept / reject / remove` |
