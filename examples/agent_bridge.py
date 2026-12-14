@@ -24,6 +24,7 @@
 """
 
 import argparse
+import base64
 import collections
 import json
 import os
@@ -31,12 +32,16 @@ import queue
 import re
 import shutil
 import signal
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 
 # pythonw.exe 下 sys.stdout / sys.stderr 是 None，print 会直接崩（常驻跑用 pythonw 不留黑窗口，
 # 所以这里兜一下；日志本来就有自己的文件句柄，不受影响）。
@@ -1425,6 +1430,280 @@ def describe(m):
 # ---------------------------------------------------------------- main
 
 
+
+# ---------------------------------------------------------------- 电脑执行端（runner）
+#
+# 照 agentes-chat ADR 0025 §5「connected computers」的简化版：
+#   1. 在墨聊里「添加电脑」拿到一次性配对码 XXXX-XXXX
+#   2. 本机：python agent_bridge.py --pair XXXX-XXXX --dir D:\amo-work --base https://118.31.4.118
+#      → 换机器 token（agm_…）存 ~/.amo-runner.json（只有自己看得见）
+#   3. 正常启动 bridge 时自动反向连 /api/machines/connect（WebSocket），接服务端的 op：
+#      exec / read_file / write_file / list_files
+#   4. 所有路径都限制在配对时给的目录里：..、绝对路径跑出去、符号链接跑出去 → 一律拒
+
+
+def _in_dir(workdir, p):
+    """把 path 解析进 workdir 里；越界抛 ValueError。"""
+    base = os.path.realpath(workdir)
+    raw = (str(p) if p is not None else "").strip()
+    if raw == "":
+        return base
+    cand = raw if os.path.isabs(raw) else os.path.join(base, raw)
+    real = os.path.realpath(cand)
+    if real != base and not real.startswith(base + os.sep):
+        raise ValueError("路径越界：只能动 %s 里面的东西" % base)
+    return real
+
+
+class MachineWS:
+    """最小 WebSocket 客户端（纯标准库）。连接时由客户端先发 HTTP 升级请求，之后全是带掩码的帧。"""
+
+    def __init__(self, base, timeout=15):
+        u = urlparse(base)
+        https = (u.scheme == "https")
+        host = u.hostname or "127.0.0.1"
+        port = u.port or (443 if https else 80)
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        if https:
+            ctx = ssl.create_default_context()
+            self.sock = ctx.wrap_socket(self.sock, server_hostname=host)
+        key = base64.b64encode(os.urandom(16)).decode()
+        path = (u.path.rstrip("/") if u.path and u.path != "/" else "") + "/api/machines/connect"
+        req = ("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+               "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (path, u.netloc, key))
+        self.sock.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            ch = self.sock.recv(4096)
+            if not ch:
+                raise ConnectionError("ws 握手时被关掉了")
+            buf += ch
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        if b"101" not in head.split(b"\r\n")[0]:
+            raise ConnectionError("ws 握手失败：" + head[:160].decode("utf-8", "replace"))
+        self.buf = rest
+        self.wmu = threading.Lock()
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            ch = self.sock.recv(65536)
+            if not ch:
+                raise ConnectionError("ws 断开了")
+            self.buf += ch
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _send_frame(self, opcode, payload):
+        mask = os.urandom(4)
+        hdr = bytearray([0x80 | opcode])
+        n = len(payload)
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126)
+            hdr += struct.pack(">H", n)
+        else:
+            hdr.append(0x80 | 127)
+            hdr += struct.pack(">Q", n)
+        hdr += mask
+        frame = bytes(hdr) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        with self.wmu:
+            self.sock.sendall(frame)
+
+    def send_json(self, obj):
+        self._send_frame(0x1, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def recv_json(self, timeout=60):
+        self.sock.settimeout(timeout)
+        while True:
+            b1, b2 = self._read(2)
+            op = b1 & 0x0F
+            ln = b2 & 0x7F
+            if ln == 126:
+                ln = struct.unpack(">H", self._read(2))[0]
+            elif ln == 127:
+                ln = struct.unpack(">Q", self._read(8))[0]
+            data = self._read(ln)
+            if op == 0x9:      # ping → pong
+                self._send_frame(0xA, data)
+                continue
+            if op == 0x8:
+                raise ConnectionError("ws 被对端关闭")
+            if op == 0x1:
+                try:
+                    return json.loads(data.decode("utf-8", "replace"))
+                except Exception:
+                    return None
+
+    def close(self):
+        try:
+            self._send_frame(0x8, b"")
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+class MachineRunner(threading.Thread):
+    """电脑执行端：反向连服务端，接 op（exec / 读写文件 / 列目录）。断开 3 秒后自动重连。"""
+
+    def __init__(self, base, token, workdir, log, name=""):
+        super().__init__(daemon=True)
+        self.base = base
+        self.token = token
+        self.dir = workdir
+        self.name = name
+        self.log = log
+        self.stop_ev = threading.Event()
+
+    def run(self):
+        while not self.stop_ev.is_set():
+            ws = None
+            try:
+                ws = MachineWS(self.base)
+                ws.send_json({"t": "hello", "token": self.token})
+                while not self.stop_ev.is_set():
+                    msg = ws.recv_json(timeout=75)
+                    if not msg:
+                        continue
+                    t = msg.get("t")
+                    if t == "welcome":
+                        self.log("[电脑]", "连上了：%s（目录 %s）" % (msg.get("name") or self.name, self.dir))
+                    elif t == "op":
+                        # 放到线程里跑：一个 120 秒的命令不能把读循环堵死（读循环要回 ping，不然服务端 70 秒就断）
+                        threading.Thread(target=self._handle, args=(ws, msg), daemon=True).start()
+                    elif t == "error":
+                        self.log("[电脑]", "服务端说：%s" % msg.get("msg"))
+                        time.sleep(10)
+                        break
+            except Exception as e:
+                self.log("[电脑]", "连接断开/失败：%s（3 秒后重连）" % e)
+            finally:
+                if ws is not None:
+                    ws.close()
+            time.sleep(3)
+
+    def _handle(self, ws, msg):
+        oid = msg.get("id")
+        op = msg.get("op") or ""
+        try:
+            if op == "exec":
+                res = self._op_exec(msg)
+            elif op == "read_file":
+                res = self._op_read(msg)
+            elif op == "write_file":
+                res = self._op_write(msg)
+            elif op == "list_files":
+                res = self._op_list(msg)
+            elif op == "ping":
+                res = {}
+            else:
+                res = {"ok": False, "error": "不认识的 op：%s" % op}
+        except ValueError as e:      # 路径越界
+            res = {"ok": False, "error": str(e)}
+        except Exception as e:
+            res = {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+        res["t"] = "op_result"
+        res["id"] = oid
+        try:
+            ws.send_json(res)
+        except Exception as e:
+            self.log("[电脑]", "回话失败：%s" % e)
+
+    def _op_exec(self, msg):
+        cmd = str(msg.get("cmd") or "").strip()
+        if not cmd:
+            return {"ok": False, "error": "cmd 是空的"}
+        try:
+            to = int(msg.get("timeout") or 30)
+        except Exception:
+            to = 30
+        to = max(1, min(120, to))
+        cwd = _in_dir(self.dir, msg.get("cwd"))
+        try:
+            p = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True,
+                               errors="replace", timeout=to)
+            out, err, rc = p.stdout or "", p.stderr or "", p.returncode
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "命令超时（%d 秒）" % to}
+        lim = 60000
+        if len(out) > lim:
+            out = out[:lim] + "\n…（输出太长，截断了；共 %d 字）" % len(out)
+        if len(err) > lim:
+            err = err[:lim] + "\n…（输出太长，截断了；共 %d 字）" % len(err)
+        return {"ok": True, "exit_code": rc, "stdout": out, "stderr": err, "cwd": cwd}
+
+    def _op_read(self, msg):
+        path = _in_dir(self.dir, msg.get("path"))
+        if os.path.isdir(path):
+            return {"ok": False, "error": "这是个目录，用 list_files"}
+        with open(path, "rb") as f:
+            raw = f.read(256 * 1024 + 1)
+        truncated = len(raw) > 256 * 1024
+        raw = raw[:256 * 1024]
+        return {"ok": True, "path": path, "size": os.path.getsize(path),
+                "content": raw.decode("utf-8", "replace"), "truncated": truncated}
+
+    def _op_write(self, msg):
+        path = _in_dir(self.dir, msg.get("path"))
+        content = msg.get("content")
+        if not isinstance(content, str):
+            content = ""
+        d = os.path.dirname(path)
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+        return {"ok": True, "path": path, "bytes": len(content.encode("utf-8"))}
+
+    def _op_list(self, msg):
+        path = _in_dir(self.dir, msg.get("path"))
+        if not os.path.isdir(path):
+            return {"ok": False, "error": "没有这个目录"}
+        out = []
+        for name in sorted(os.listdir(path))[:200]:
+            full = os.path.join(path, name)
+            try:
+                isd = os.path.isdir(full)
+                size = 0 if isd else os.path.getsize(full)
+            except OSError:
+                isd, size = False, 0
+            out.append({"name": name, "dir": isd, "size": size})
+        return {"ok": True, "path": path, "entries": out}
+
+
+RUNNER_CONFIG = os.path.join(os.path.expanduser("~"), ".amo-runner.json")
+
+
+def do_pair(base, code, workdir):
+    """用墨聊里生成的配对码换这台电脑的 token，存到 ~/.amo-runner.json。"""
+    base = (base or "").rstrip("/")
+    if not base:
+        print("配对要带服务器地址：--base https://118.31.4.118", file=sys.stderr)
+        return 1
+    wd = os.path.abspath(workdir or os.getcwd())
+    if not os.path.isdir(wd):
+        print("目录不存在：%s" % wd, file=sys.stderr)
+        return 1
+    r = amo(base, "", "/api/machines/pair", {"code": code, "dir": wd, "host": socket.gethostname()})
+    if r.get("error"):
+        print("配对失败：%s" % r["error"], file=sys.stderr)
+        return 1
+    cfg = {"server": base, "token": r.get("token") or "", "dir": wd,
+           "machine_id": r.get("machine_id"), "name": r.get("name") or ""}
+    with open(RUNNER_CONFIG, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(RUNNER_CONFIG, 0o600)
+    except Exception:
+        pass
+    print("配对成功：电脑「%s」已添加，工作目录 %s" % (cfg["name"], wd))
+    print("token 存在 %s；之后正常启动 agent_bridge.py 会自动连上这台电脑。" % RUNNER_CONFIG)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="墨聊 · 本机 agent 桥")
     ap.add_argument("--config", default="examples/bridge.example.json", help="配置文件")
@@ -1432,7 +1711,12 @@ def main():
     ap.add_argument("--base", default="", help="覆盖配置里的 base")
     ap.add_argument("--owner", type=int, default=0, help="覆盖配置里的 owner_id")
     ap.add_argument("--log", default=None, help="覆盖配置里的 log（传空字符串=不写文件）")
+    ap.add_argument("--pair", default="", help="用墨聊里的配对码把这台电脑接上（要配合 --dir 和 --base）")
+    ap.add_argument("--dir", default="", help="--pair 时：允许动的工作目录（白名单根）")
     args = ap.parse_args()
+
+    if args.pair:
+        return do_pair(args.base, args.pair, args.dir)
 
     try:
         cfg = json.load(open(args.config, encoding="utf-8"))
@@ -1471,6 +1755,19 @@ def main():
         print("所有 agent 都没上线（token 不对？）", file=sys.stderr)
         return 1
     log("[bridge]", "上线 %d 个，Ctrl-C 退出" % len(live))
+
+    # 配对过电脑的话，顺手起电脑执行端（反向 WS）
+    try:
+        mcfg = json.load(open(RUNNER_CONFIG, encoding="utf-8"))
+    except Exception:
+        mcfg = None
+    if mcfg and (mcfg.get("server") or "").rstrip("/") == base:
+        mr = MachineRunner(base, mcfg.get("token") or "", mcfg.get("dir") or os.getcwd(), log, mcfg.get("name") or "")
+        mr.start()
+        log("[bridge]", "电脑执行端已启动：%s（目录 %s）" % (mcfg.get("name") or "", mcfg.get("dir")))
+    elif mcfg:
+        log("[bridge]", "发现 %s 但 server=%s 和当前 base=%s 不一致，不连电脑"
+            % (RUNNER_CONFIG, mcfg.get("server"), base))
 
     try:
         while True:

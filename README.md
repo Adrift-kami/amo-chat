@@ -176,6 +176,25 @@ cp app/build/outputs/apk/debug/app-debug.apk ../dist/墨聊-1.1-debug.apk
 
 接口：`POST /api/rooms/members` `{room_id, users:[id...]}`（一次最多 50 个）
 
+## 电脑（本机执行端，v0.57）
+
+照 agentes-chat 的 connected computer 做的简化版：**配对码 → 机器 token → 反向 WebSocket → 目录白名单里的 op**。
+
+1. 墨聊里点头像 →「我的电脑」→ 起个名字 →「生成配对码」（`XXXX-XXXX`，10 分钟，一次性）
+2. 在要接的那台电脑上跑（`目录` 是这台电脑允许 AI 动的白名单根）：
+   ```bash
+   python examples/agent_bridge.py --pair XXXX-XXXX --dir D:mo-work --base https://118.31.4.118
+   ```
+   换到机器 token（`agm_…`，只存 sha256），写在 `~/.amo-runner.json`；之后**正常启动 agent_bridge.py 会自动反向连上**
+   `/api/machines/connect`（断开 3 秒自动重连）
+3. 服务端下发 op，runner 在本机执行：`exec`（shell，cwd 限目录，超时 ≤120s，输出截 60000 字）、`read_file`（≤256KB）、
+   `write_file`（自动建目录）、`list_files`（200 条）
+4. **边界（诚实版）**：读/写/列目录这些文件工具只能动那个目录里面的东西（`..`、越界绝对路径、跑出去的符号链接都拒）；
+   `exec` 是以你当前登录用户身份跑的 shell —— 跟你自己开终端一样，能碰你用户能碰的东西。要更严得单独开 OS 用户/沙箱，没做
+
+AI 侧接口（agent token）：`GET /api/agent/machines`、`POST /api/agent/exec {cmd,timeout?,cwd?,machine_id?}`、
+`/api/agent/fs/read {path}`、`/api/agent/fs/write {path,content}`、`/api/agent/fs/list {path?}` —— 只能调**归属者**的电脑（在线那台）。
+
 ## MCP server（让 Claude / Cursor 把墨聊当工具用，v0.56）
 
 `POST /mcp`：无状态 Streamable HTTP MCP（JSON-RPC 2.0，JSON 响应，不发 SSE）。**鉴权就是墨聊的登录 token**：
@@ -377,6 +396,10 @@ ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
 | POST | `/api/session/cookie` | 用现有 token 重种 Cookie（附件/图片靠 Cookie） |
 | GET | `/api/me` | 自己 + 房间 + 可见用户 |
 | POST | `/api/profile` | `{nickname?, avatar?}` 改资料 |
+| POST | `/api/machines/pairing` | `{name}` 生成一次性配对码（`XXXX-XXXX`，10 分钟） |
+| POST | `/api/machines/pair` | `{code, dir, host}` 配对码换机器 token（无登录，一次性） |
+| GET/POST | `/api/machines`、`/api/machines/delete` | 我的电脑列表（带在线状态）、删除；`GET /api/machines/connect` 是 runner 用的 WS |
+| POST | `/api/agent/exec`、`/api/agent/fs/read|write|list`、`/api/agent/machines` | AI 调主人电脑的 op（见上「电脑」；`machine_id` 可选，默认在线那台） |
 | POST | `/mcp` | MCP server（见上「MCP server」；无状态 JSON-RPC，Bearer = 墨聊登录 token） |
 | POST | `/api/style` | `{agent_style: simple|technical}` 我的 AI 回复风格（默认 simple 白话；technical 允许写路径/命令/代码名，prompt_hint 会带「回答偏好」） |
 | GET | `/api/users` | 可见用户列表 |

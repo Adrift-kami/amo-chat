@@ -378,6 +378,10 @@ function handleEvent(d) {
         if (S.sheetKind === 'members' && !$('#sheet').classList.contains('hidden')) $('#btnMembers').click();
       });
       break;
+    case 'machine':           // 我的电脑上线/下线
+      if (d.online) machinesPair = null;   // 配对码用掉了，别再显示
+      if (S.sheetKind === 'machines' && !$('#sheet').classList.contains('hidden')) drawMachinesSheet();
+      break;
     case 'kicked':            // 被移出群聊
       toast('你已被移出群「' + (d.name || '') + '」');
       // 消息缓存一起清掉：以后再被拉回这个群，要按新的 join_msg 重新拉，不能拿旧缓存绕过边界
@@ -2882,6 +2886,112 @@ function openSettings() {
 }
 
 $('#mmSettings').onclick = openSettings;
+$('#mmMachines').onclick = () => openMachinesSheet();
+
+/* ---------------- 我的电脑（本机执行端，照 agentes connected computers） ---------------- */
+let machinesPair = null;   // {code, expires_at} 最近生成的配对码（面板重画时还留着）
+
+async function openMachinesSheet() {
+  closeMeMenu();
+  S.sheetKind = 'machines';
+  await drawMachinesSheet();
+}
+
+function fmtAgo(ts) {
+  if (!ts) return '从没连过';
+  const s = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (s < 60) return '刚刚';
+  if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+  if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+  return Math.floor(s / 86400) + ' 天前';
+}
+
+async function drawMachinesSheet() {
+  if (machinesPair && machinesPair.expires_at <= Math.floor(Date.now() / 1000)) machinesPair = null;  // 过期的码别留着
+  const body = el('div');
+  const hint = el('div', 'empty-sm',
+    '在你这台电脑上跑墨聊的 bridge 并配对：这台电脑就成「本机执行端」。读/写/列目录这些文件工具只能动指定目录里面的东西；'
+    + 'shell 命令就是以你当前 Windows 用户身份跑的——跟你自己开个终端一样，能碰你用户能碰的东西。');
+  body.appendChild(hint);
+  let list = [];
+  try {
+    const d = await api('/api/machines');
+    list = d.machines || [];
+  } catch (e) { toast(e.message); }
+  body.appendChild(el('div', 'sheet-sec', `我的电脑（${list.length}）`));
+  if (!list.length) body.appendChild(el('div', 'empty-sm', '还没有配对的电脑。'));
+  for (const m of list) {
+    const row = el('div', 'pick');
+    row.appendChild(el('div', 'online' + (m.online ? ' on' : '')));
+    const info = el('div', 'pick-info');
+    const nm = el('div', 'pick-name', m.name + '  ');
+    nm.appendChild(el('span', 'tag' + (m.online ? '' : ' ai'), m.online ? '在线' : '离线'));
+    info.appendChild(nm);
+    info.appendChild(el('div', 'sub', (m.host ? m.host + ' · ' : '') + (m.dir || '（没记目录）')));
+    info.appendChild(el('div', 'sub', m.online ? '已连上' : '上次在线：' + fmtAgo(m.last_seen)));
+    row.appendChild(info);
+    row.appendChild(miniBtn('删除', '', async () => {
+      if (!window.confirm('删除电脑「' + m.name + '」？它的连接会立刻断开，token 作废。')) return;
+      try {
+        await api('/api/machines/delete', { method: 'POST', body: { id: m.id } });
+        toast('已删除');
+        drawMachinesSheet();
+      } catch (e) { toast(e.message); }
+    }));
+    body.appendChild(row);
+  }
+
+  // 添加电脑：起个名字 → 生成一次性配对码
+  body.appendChild(el('div', 'sheet-sec', '添加电脑'));
+  const field = el('div', 'field');
+  field.appendChild(el('div', '', '给这台电脑起个名字'));
+  const nameInp = document.createElement('input');
+  nameInp.placeholder = '比如：台式机';
+  nameInp.maxLength = 30;
+  field.appendChild(nameInp);
+  body.appendChild(field);
+  const addRow = el('div', 'sheet-actions');
+  const addBtn = el('button', 'ghost', '生成配对码');
+  addBtn.onclick = async () => {
+    const name = nameInp.value.trim();
+    if (!name) { toast('先起个名字'); return; }
+    try {
+      const d = await api('/api/machines/pairing', { method: 'POST', body: { name } });
+      machinesPair = { name, code: d.code, expires_at: d.expires_at };
+      drawMachinesSheet();
+    } catch (e) { toast(e.message); }
+  };
+  addRow.appendChild(addBtn);
+  body.appendChild(addRow);
+
+  if (machinesPair) {
+    const left = Math.max(0, Math.floor(machinesPair.expires_at - Date.now() / 1000));
+    body.appendChild(el('div', 'sheet-sec', '配对码 · ' + machinesPair.name + '（' + Math.ceil(left / 60) + ' 分钟内有效，用一次作废）'));
+    const codeBox = el('div', 'token-box', machinesPair.code);
+    codeBox.style.fontSize = '22px';
+    codeBox.style.textAlign = 'center';
+    codeBox.style.letterSpacing = '3px';
+    body.appendChild(codeBox);
+    body.appendChild(el('div', 'empty-sm', '在要配对的电脑上跑这一行（目录就是这台电脑允许 AI 动的白名单根）：'));
+    const cmd = `python examples/agent_bridge.py --pair ${machinesPair.code} --dir D:\\amo-work --base ${location.origin}`;
+    const box = document.createElement('pre');
+    box.className = 'prompt-box';
+    box.style.maxHeight = '110px';
+    box.textContent = cmd;
+    body.appendChild(box);
+    const bar = el('div', 'sheet-actions');
+    const cp = el('button', 'ghost', '复制命令');
+    cp.onclick = async () => {
+      try { await navigator.clipboard.writeText(cmd); toast('已复制'); }
+      catch (e) { toast('复制失败，长按选中'); }
+    };
+    bar.appendChild(cp);
+    body.appendChild(bar);
+  }
+
+  openSheet('我的电脑', body);
+  S.sheetKind = 'machines';
+}
 
 $('#meBtn').onclick = openMeMenu;
 $('#meScrim').onclick = closeMeMenu;

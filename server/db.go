@@ -151,6 +151,25 @@ CREATE TABLE IF NOT EXISTS routing_decisions (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_routing_room ON routing_decisions(room_id, id DESC);
+-- 电脑（本机执行端，照 agentes ADR 0025 connected computers）：配对的机器 + 一次性配对码
+CREATE TABLE IF NOT EXISTS machines (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL,
+  name       TEXT NOT NULL,
+  dir        TEXT NOT NULL DEFAULT '',      -- 配对时 runner 报上来的工作目录（展示用；真正的白名单在 runner 端）
+  host       TEXT NOT NULL DEFAULT '',
+  token_hash TEXT NOT NULL,                 -- sha256(agm_ 机器 token)
+  created_at INTEGER NOT NULL,
+  last_seen  INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_machines_user ON machines(user_id);
+CREATE TABLE IF NOT EXISTS machine_pairings (
+  code_hash  TEXT PRIMARY KEY,              -- sha256(8 位配对码，大写无横杠)
+  user_id    INTEGER NOT NULL,
+  name       TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
 `
 
 // ---- 模型 ----

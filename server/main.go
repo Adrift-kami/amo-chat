@@ -207,6 +207,16 @@ func main() {
 	mux.HandleFunc("POST /api/rooms/settings", auth(handleRoomSettings))
 	mux.HandleFunc("POST /api/rooms/admin", auth(handleRoomAdmin))
 	mux.HandleFunc("POST /api/rooms/kick", auth(handleRoomKick))
+	mux.HandleFunc("POST /api/machines/pairing", auth(handleMachinePairing))
+	mux.HandleFunc("POST /api/machines/pair", handleMachinePair)
+	mux.HandleFunc("GET /api/machines", auth(handleMachines))
+	mux.HandleFunc("POST /api/machines/delete", auth(handleMachineDelete))
+	mux.HandleFunc("GET /api/machines/connect", handleMachineConnect)
+	mux.HandleFunc("GET /api/agent/machines", agentAuth(handleAgentMachines))
+	mux.HandleFunc("POST /api/agent/exec", agentAuth(handleAgentExec))
+	mux.HandleFunc("POST /api/agent/fs/read", agentAuth(handleAgentFSRead))
+	mux.HandleFunc("POST /api/agent/fs/write", agentAuth(handleAgentFSWrite))
+	mux.HandleFunc("POST /api/agent/fs/list", agentAuth(handleAgentFSList))
 	mux.HandleFunc("GET /api/agent/context", agentAuth(handleAgentContext))
 
 	// 我的 AI 助手（谁都能建，建出来的只有自己能看见能用）

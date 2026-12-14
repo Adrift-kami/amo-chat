@@ -6,6 +6,33 @@
 
 ---
 
+## 0.57 - 2026-12-15
+
+### ② 电脑（本机执行端 / runner）：配对码 → 机器 token → 反向 WS → 目录白名单 op（照 agentes ADR 0025 §5 的简化版）
+
+- 服务端 `server/machine.go` + 两张表 `machines` / `machine_pairings`：
+  - `POST /api/machines/pairing {name}`（登录）→ `XXXX-XXXX` 一次性配对码（10 分钟，只存 sha256，同时只留一个）；
+    `POST /api/machines/pair {code,dir,host}`（无登录；码大小写/横杠宽容）→ 先 `DELETE … WHERE expires_at>?` 抢一次性 →
+    建机器行 → 返回 `agm_…` 机器 token（只存 sha256）
+  - `GET /api/machines`（在线状态来自内存表）/ `POST /api/machines/delete`（删行 + 关连接 + 清在途 op）
+  - `GET /api/machines/connect`（WS）：首帧 10s 内 `hello{token}` → 注册 → `welcome`；每 25s ping；`op_result` **必须来自受理那台机器**
+    （pending 里记 mid + op id 带 6 字节随机，防别的机器冒充）；同机器重连顶掉旧连接并真正 Close
+  - `callMachine` 通用转发 + 超时；agent 接口：`GET /api/agent/machines`、`POST /api/agent/exec`、`/api/agent/fs/read|write|list`
+    （只认 agent 归属者的电脑；`machine_id` 校验归属）
+- bridge（`examples/agent_bridge.py`，仍纯标准库）：
+  - `--pair CODE --dir DIR --base URL` → `do_pair()` 换 token 写 `~/.amo-runner.json`（600）；正常启动时 server 匹配就起
+    `MachineRunner` 线程：`MachineWS` 最小 WebSocket 客户端（握手/掩码帧/126·127 长度/ping→pong）→ hello → 收 op 回 op_result
+  - op：`exec`（shell、cwd 走 `_in_dir`、≤120s、输出截 60000 字）、`read_file`（≤256KB）、`write_file`、`list_files`；
+    `_in_dir`：realpath + 前缀判断，`..`/越界绝对路径/符号链接逃逸 → 拒
+  - op 放独立线程处理（读循环要能回 ping，不然长命令会被服务端 70s 读超时踢掉）；发帧加锁
+- 前端：头像菜单 →「我的电脑」：列电脑（在线/离线/上次在线/目录）、删除；起名字「生成配对码」→ 显示码 + 一行命令 + 复制；
+  WS `machine` 事件刷新（上线时把用掉的码清掉）；到期自动不再显示
+- **边界写明**：文件工具限目录；`exec` 是主人 Windows 用户身份的 shell（跟开终端一样），没做 OS 级沙箱
+- 测试：`tests/machine_test.py` **35 / 35**（含假 runner WS 客户端）；真 runner 端到端（scratch `runner_e2e.py`：配对 CLI → 线程 →
+  exec/写/读/列/越界拒绝）跑通；回归 smoke 20 / cards 36 / posts 51 / group_settings 42 / style_expiry 24 / agent_pkg 22 / mcp 44 全过
+- codex 复审 review-057：P1×2（exec 边界文案要诚实 / pending 要绑定机器）+ P2×3（长命令堵住 ping → op 放线程；delete 要真 Close；
+  过期配对码前端别留着）已修
+
 ## 0.56 - 2026-12-15
 
 ### ③ MCP server：让 Claude / Cursor 把墨聊当工具用（照 agentes ADR 0119 的简化版）
