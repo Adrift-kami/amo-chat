@@ -1894,28 +1894,28 @@ $('#btnMembers').onclick = async () => {
   if (!members.length) body.appendChild(el('div', 'empty', '没有成员信息'));
   const inRoom = new Set(members.map((u) => u.id));
   if (r.kind === 'group') {
-    // 群选项：自动应答（默认关）—— 没人 @ 时也先让 AI 判断要不要接话
+    // 群选项：照 agentes-chat 的说法（「他何时回复 → 自主回复 / 仅在被提及时回复」）
+    // + Element X Android 的 PreferenceSwitch 排布（标题 + 副标题在左、开关在右、整行可点）
     body.appendChild(el('div', 'sheet-sec', '群选项'));
     const canEdit = r.owner === S.me.id || S.meAdmin;
-    const opt = el('div', 'opt-row');
-    const ot = el('div', 'opt-text');
-    ot.appendChild(el('div', 'opt-name', '自动应答'));
-    ot.appendChild(el('div', 'sub', '没人 @ 时，也让 AI 先判断要不要接话（开了会多花模型调用）。' +
-      (canEdit ? '' : '只有群主能改。')));
+    const opt = el('button', 'pref-switch' + (r.auto_route ? ' on' : '') + (canEdit ? '' : ' disabled'));
+    opt.type = 'button';
+    opt.disabled = !canEdit;
+    const ot = el('div', 'pref-text');
+    ot.appendChild(el('div', 'pref-title', '自主回复'));
+    ot.appendChild(el('div', 'pref-sub', r.auto_route
+      ? '话题需要时就回复，无需 @（开了会多花模型调用）'
+      : '仅在被提及时回复' + (canEdit ? '' : '（只有群主能改）')));
     opt.appendChild(ot);
-    const sw = el('button', 'switch' + (r.auto_route ? ' on' : ''));
-    sw.type = 'button';
-    sw.disabled = !canEdit;
-    sw.title = r.auto_route ? '已开启' : '已关闭';
-    sw.onclick = async () => {
+    opt.appendChild(el('span', 'sw'));
+    opt.onclick = async () => {
       try {
         const d = await api('/api/rooms/route', { method: 'POST', body: { room_id: r.id, enabled: !r.auto_route } });
         r.auto_route = !!d.auto_route;
-        sw.classList.toggle('on', r.auto_route);
-        toast(r.auto_route ? '已开启自动应答' : '已关闭自动应答');
+        toast(r.auto_route ? '已开启自主回复' : '已改为仅在被提及时回复');
+        if (S.sheetKind === 'members' && !$('#sheet').classList.contains('hidden')) $('#btnMembers').click();
       } catch (e) { toast(e.message); }
     };
-    opt.appendChild(sw);
     body.appendChild(opt);
     body.appendChild(el('div', 'sheet-sec', `群成员（${members.length}）`));
   }

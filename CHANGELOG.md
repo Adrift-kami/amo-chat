@@ -6,6 +6,24 @@
 
 ---
 
+## 0.51.1 - 2026-12-15
+
+### 群选项 UI 返工：照抄 agentes-chat 的文案 + Element X 的 PreferenceSwitch
+
+卡密指出：群选项的按钮和界面又是自己原创的 —— 返工成抄现成的：
+
+- **文案/语义**抄 **agentes-chat**（`apps/mobile/src/features/chat/ChannelMembers.tsx` +
+  `packages/i18n/src/locales/zh-Hans.json` 的 `channelMembers.reply*`）：
+  「他何时回复 → 自主回复（话题需要时就回复，无需 @）/ 仅在被提及时回复」→
+  行标题改「自主回复」，副标题随开/关变：「话题需要时就回复，无需 @」/「仅在被提及时回复」
+- **布局/控件**抄 **element-x-android** `libraries/designsystem/.../preferences/PreferenceSwitch.kt`：
+  整行可点（不是只有开关本身能点）、左标题 + 副标题、右侧开关按 Material 3 规格
+  （52×32 轨道、未选圆点 16 / 选中 24、未选 2px 描边、选中实心强调色）
+- 删掉自创的 `.opt-row` / `.switch` 样式与「自动应答」文案（`style.css` 换 `.pref-switch` / `.sw`）
+- 验证：截图看过开/关两态；`node --check` 通过；线上 md5 `1e6767caba1062053f2ae47f61c98771` 一致、active，
+  线上 `app.js` 里 `grep -c 自主回复` → 3
+- 教训记进技能：**写任何功能点（包括 UI 小控件和文案）前先翻 `D:\amo-chat-refs` 的现成实现，别自己造**
+
 ## 0.51 - 2026-12-15
 
 ### 无 @ 路由改成「群选项 + 小模型打分」（默认关）

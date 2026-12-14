@@ -89,7 +89,8 @@
 - **问了就等**：回答最后一行是个问句（`？`），就自动改发「可以 / 先不用」的卡片，点了才继续
 - **`[[CHOICE]]` 选择卡**：想让人从几个选项里挑一个 → 单独一行 `[[CHOICE]] 问题 | 选项1 | 选项2`，
   变成一张选择卡（和 `[[ASK]]` 审批卡同一条链路，答案会带问题原文进 meta）
-- **无 @ 路由 / 自动应答**（**群选项，默认关**）：群主在「成员面板 → 群选项 → 自动应答」里打开后，
+- **无 @ 路由 / 自主回复**（**群选项，默认关**；文案照 agentes-chat「他何时回复」、控件照 Element X `PreferenceSwitch`）：
+  群主在「成员面板 → 群选项 → 自主回复」里打开后，
   群里没人 @ 的消息由「房间 id 最小的那个 AI」的 bridge 跑一次**小模型打分** ——
   给最近 12 条聊天 + 候选 AI 名单，模型输出 `{"pick":"@谁 或 none","score":0~1}`，
   分数 ≥ 0.5（`route_min_score`）才发一句 `@它 你来答一下`；闲聊、自言自语、在问人就不叫。
@@ -352,7 +353,7 @@ ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
 | POST | `/api/rooms/group` | `{name, members[]}` |
 | POST | `/api/rooms/members` | 群中途拉人 |
 | POST | `/api/rooms/hide` | 删除聊天（只影响自己） |
-| POST | `/api/rooms/route` | `{room_id, enabled}` 群选项「自动应答」（默认关；群主或管理员能改；WS 广播 `room_route`） |
+| POST | `/api/rooms/route` | `{room_id, enabled}` 群选项「自主回复」（默认关；群主或管理员能改；WS 广播 `room_route`） |
 | GET | `/api/messages` | `?room=&before=&after=&since=&limit=` |
 | GET | `/api/search` | `?q=&room=`（room 可选）→ `{hits:[...]}` |
 | POST | `/api/upload` | multipart `file` → `{url,name,size,image}` |
