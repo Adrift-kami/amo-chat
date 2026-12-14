@@ -1285,7 +1285,7 @@ func findRoomByDMKey(key string) (int64, error) {
 // userRooms 返回带未读数和最后一条消息的房间列表
 func userRooms(userID int64) ([]Room, error) {
 	q := `SELECT r.id, r.name, r.kind, r.owner, r.auto_route, r.description, r.owner_only, r.slow_interval, r.slow_max,
-	  COALESCE((SELECT m.body  FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_body,
+	  COALESCE((SELECT CASE WHEN m.revoked<>0 THEN '消息已撤回' WHEN m.kind='voice' THEN '[语音]' ELSE m.body END FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_body,
 	  COALESCE((SELECT m.file_name FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_file,
 	  COALESCE((SELECT m.kind  FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),'') AS last_kind,
 	  COALESCE((SELECT m.created_at FROM messages m WHERE m.room_id=r.id AND m.id>mem.join_msg ORDER BY m.id DESC LIMIT 1),0) AS last_ts,

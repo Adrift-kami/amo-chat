@@ -111,7 +111,15 @@
       <div class="pill">
         <textarea id="input" rows="1" placeholder="消息…"></textarea>
         <button id="btnEmoji" class="emoji-btn" title="表情" aria-label="表情" aria-controls="emojiPanel" aria-expanded="false">😀</button>
+        <button id="btnMic" class="emoji-btn mic-btn" title="语音" aria-label="发语音">🎤</button>
         <button id="btnSend" class="send-btn hidden" title="发送" aria-label="发送">➤</button>
+      </div>
+      <div id="recBar" class="pill rec hidden">
+        <span class="rec-dot" aria-hidden="true"></span>
+        <span id="recTime" class="rec-time">0:00</span>
+        <span class="rec-hint">正在录音…</span>
+        <button id="recCancel" class="rec-x" title="取消" aria-label="取消录音">×</button>
+        <button id="recSend" class="rec-send" title="发送" aria-label="发送语音">发送</button>
       </div>
       <input type="file" id="fileImg" accept="image/*" hidden>
       <input type="file" id="fileAny" hidden>

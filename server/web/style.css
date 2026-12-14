@@ -786,3 +786,29 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .choice-exp{flex-basis:100%;font-size:11.5px;color:var(--muted-2);margin-top:-2px}
 .choice-bar.expired .choice-btn{opacity:.42}
 .choice-bar.expired .choice-exp{color:var(--danger)}
+
+/* ---------------- 语音消息（照 Edgechat VoiceMessage.vue） ---------------- */
+.bubble.voice{position:relative;padding:6px 12px 17px 6px;min-width:152px;max-width:236px}
+.bubble.voice .btime{position:absolute;right:11px;bottom:3px;margin:0;font-size:10.5px}
+.vbub{display:flex;align-items:center;gap:8px;min-width:0;cursor:pointer;user-select:none;-webkit-user-select:none}
+.vplay{width:30px;height:30px;border-radius:50%;border:none;background:var(--accent);color:#fff;font-size:12px;line-height:1;display:flex;align-items:center;justify-content:center;flex:none;padding:0}
+.msg.me .vplay{background:#fff;color:var(--accent-ink)}
+.vwaves{display:flex;align-items:center;gap:1.5px;height:26px;flex:1;min-width:0;overflow:hidden}
+.vwaves i{flex:1 1 0;min-width:1px;border-radius:1px;background:currentColor;opacity:.38}
+.vbub.playing .vwaves i{opacity:.85}
+.vdur{font-size:12px;opacity:.65;flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
+.vbub.dead{cursor:default;opacity:.6}
+.vdead{font-size:13px}
+
+/* 录音条：播放那条被它顶掉的位置（隐藏输入区 + ＋），同一个圆角条风格 */
+#recBar{display:flex;align-items:center;gap:10px;padding:4px 6px 4px 16px}
+.composer.recording .pill:not(.rec),.composer.recording .add-btn,.composer.recording .emoji-panel{display:none}
+.rec-dot{width:9px;height:9px;border-radius:50%;background:#e5484d;flex:none;animation:recpulse 1.1s ease-in-out infinite}
+@keyframes recpulse{0%,100%{opacity:1}50%{opacity:.2}}
+.rec-time{font-variant-numeric:tabular-nums;font-size:15px;min-width:40px}
+.rec-hint{flex:1;font-size:13px;color:var(--muted-2)}
+.rec-x{width:34px;height:34px;border-radius:50%;border:none;background:transparent;color:var(--muted);font-size:20px;line-height:1;display:grid;place-items:center;padding:0;flex:none}
+.rec-x:hover{background:var(--hover)}
+.rec-send{flex:none;height:34px;padding:0 16px;border-radius:18px;border:none;background:var(--accent);color:#fff;font-size:14px}
+.rec-send:hover{background:var(--accent-strong)}
+.rec-send:active{transform:scale(.95)}

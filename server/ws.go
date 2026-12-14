@@ -57,6 +57,38 @@ type wsIn struct {
 	ReplyTo  int64  `json:"reply_to"`
 	FileName string `json:"file_name"`
 	FileSize int64  `json:"file_size"`
+	Duration int    `json:"duration"` // 语音时长（毫秒，只对 kind=voice 有意义）
+	Wave     string `json:"wave"`     // 语音波形：JSON 数组字符串，48 个 0-100 的整数
+}
+
+// 语音消息的附件只能是这些音频后缀（前端上传的就是 webm/ogg/m4a，其余是兜底）
+var voiceExtAllow = map[string]bool{".webm": true, ".ogg": true, ".m4a": true, ".mp3": true, ".wav": true, ".opus": true}
+
+func voiceBodyOK(body string) bool {
+	i := strings.LastIndexByte(body, '.')
+	if i < 0 {
+		return false
+	}
+	if !voiceExtAllow[strings.ToLower(body[i:])] || strings.ContainsAny(body, "\\?#") || strings.Contains(body, "..") || strings.Contains(body, "//") {
+		return false
+	}
+	return strings.HasPrefix(body, "/uploads/")
+}
+
+// parseVoiceWave 解析并校验波形：1–64 个 0–100 的数（小数四舍五入），别的都算不合法
+func parseVoiceWave(raw string) ([]int, bool) {
+	var f []float64
+	if err := json.Unmarshal([]byte(raw), &f); err != nil || len(f) == 0 || len(f) > 64 {
+		return nil, false
+	}
+	out := make([]int, 0, len(f))
+	for _, v := range f {
+		if v != v || v < 0 || v > 100 {
+			return nil, false
+		}
+		out = append(out, int(v+0.5))
+	}
+	return out, true
 }
 
 type Client struct {
@@ -435,7 +467,7 @@ func (c *Client) onSend(in wsIn) {
 	if kind == "" {
 		kind = "text"
 	}
-	if kind != "text" && kind != "image" && kind != "file" {
+	if kind != "text" && kind != "image" && kind != "file" && kind != "voice" {
 		return
 	}
 	body := strings.TrimSpace(in.Body)
@@ -444,6 +476,23 @@ func (c *Client) onSend(in wsIn) {
 	}
 	if (kind == "image" || kind == "file") && !strings.HasPrefix(body, "/uploads/") {
 		return
+	}
+	var voiceMetaStr string
+	if kind == "voice" {
+		// 语音：body 只能是 /uploads/ 下的音频文件；时长 1ms–10 分钟；波形必须是 0-100 的数
+		// （照 agentes 0100：时长另存毫秒，读不出元数据的播放器也能用）
+		if !voiceBodyOK(body) || in.Duration <= 0 || in.Duration > 600000 {
+			return
+		}
+		wave, ok := parseVoiceWave(in.Wave)
+		if !ok {
+			return
+		}
+		mj, err := json.Marshal(map[string]any{"voice": map[string]any{"ms": in.Duration, "wave": wave}})
+		if err != nil {
+			return
+		}
+		voiceMetaStr = string(mj)
 	}
 	// 按人限速（跨连接）：msgPace 是每条连接的，重连就清零；
 	// 这道按 user id 算，换成重连也绕不过去。
@@ -519,7 +568,13 @@ func (c *Client) onSend(in wsIn) {
 			fileSize = 0
 		}
 	}
-	m, err := insertMessageFull(in.Room, c.u.ID, kind, body, fileName, fileSize, replyTo)
+	var m *Message
+	var err error
+	if kind == "voice" {
+		m, err = insertMessageMeta(in.Room, c.u.ID, "voice", body, replyTo, voiceMetaStr, "app")
+	} else {
+		m, err = insertMessageFull(in.Room, c.u.ID, kind, body, fileName, fileSize, replyTo)
+	}
 	if err != nil {
 		log.Printf("insert message: %v", err)
 		return

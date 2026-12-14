@@ -27,6 +27,7 @@ const S = {
   autoScroll: false, // 正在由代码自己滚动：这段期间的 scroll 事件不算"用户翻走了"
   replyTo: 0,        // 正在引用的消息 id
   editing: 0,        // 正在编辑的消息 id
+  recording: false,   // 正在录音（语音条）
   agents: [],        // 我自己建的 AI（只有我能看到）
   friends: [],       // 我的好友
   requests: [],      // 别人申请加我的
@@ -388,6 +389,7 @@ function handleEvent(d) {
       delete S.msgs[d.room];
       delete S.loaded[d.room];
       if (S.cur === d.room) {
+        cancelRec();
         document.body.classList.remove('chat-open');
         S.cur = 0;
       }
@@ -452,7 +454,8 @@ function bumpRoomPreview(m) {
   r.last_body = m.revoked ? '消息已撤回'
     : m.kind === 'image' ? '[图片]'
       : m.kind === 'file' ? '📎 ' + (m.file_name || '文件')
-        : m.body;
+        : m.kind === 'voice' ? '[语音]'
+          : m.body;
   r.last_kind = m.kind;
   if (m.kind === 'file') r.last_file = m.file_name || ''; else r.last_file = '';
   r.last_ts = m.ts;
@@ -560,7 +563,8 @@ function renderRooms() {
     const name = r.kind === 'dm' ? (r.peer_nick || r.name) : r.name;
     const preview = r.last_kind === 'image' ? '[图片]'
       : r.last_kind === 'file' ? '📎 ' + (r.last_file || r.last_body || '文件')
-        : (r.last_body || '');
+        : r.last_kind === 'voice' ? '[语音]'
+          : (r.last_body || '');
     if (q && !(name || '').toLowerCase().includes(q) && !(preview || '').toLowerCase().includes(q)) continue;
 
     const row = el('div', 'room' + (r.id === S.cur ? ' active' : ''));
@@ -634,6 +638,7 @@ function updateChatHead() {
 }
 
 async function openRoom(id) {
+  cancelRec();               // 录音中切会话：直接作废（含还在等权限的那次）
   S.cur = id;
   hideMention();
   clearCompose();
@@ -727,7 +732,7 @@ function fillBubble(b, text, room) {
 function makeQuote(m) {
   const q = el('div', 'quote');
   q.appendChild(el('div', 'q-nick', m.reply_nick || '?'));
-  const txt = m.reply_gone ? '原消息已撤回' : (m.reply_kind === 'image' ? '[图片]' : (m.reply_body || ''));
+  const txt = m.reply_gone ? '原消息已撤回' : (m.reply_kind === 'image' ? '[图片]' : (m.reply_kind === 'voice' ? '[语音]' : (m.reply_body || '')));
   q.appendChild(el('div', 'q-body', txt));
   q.onclick = (e) => { e.stopPropagation(); jumpToMessage(m.reply_to); };
   return q;
@@ -769,6 +774,10 @@ function msgNode(m, prev, animate) {
   const b = el('div', 'bubble' + (m.kind === 'image' ? ' img' : '') + (m.kind === 'file' ? ' file' : ''));
   if (m.revoked) {
     b.textContent = mine ? '你撤回了一条消息' : `${m.nick || '?'} 撤回了一条消息`;
+  } else if (m.kind === 'voice') {
+    if (quote) w.appendChild(quote);
+    b.classList.add('voice');
+    b.appendChild(voiceBubble(m));
   } else if (m.kind === 'file') {
     if (quote) w.appendChild(quote);
     const fname = m.file_name || '文件';
@@ -1089,6 +1098,9 @@ function syncComposer() {
   const send = $('#btnSend');
   const emo = $('#btnEmoji');
   if (send) send.classList.toggle('hidden', !has);
+  // 有字时右边是发送，没字时是麦克风（Element X 同款规则）；录音中整条输入区被录音条顶掉
+  const mic = $('#btnMic');
+  if (mic) mic.classList.toggle('hidden', has || !!S.editing);
   // 表情面板开着时要把 😀 留着 —— 不然插一个表情后输入框有字了、按钮被换成发送，
   // 面板就没地方关（codex 审出来的 P2）。
   const panelOpen = emojiPanel && !emojiPanel.classList.contains('hidden');
@@ -1133,6 +1145,281 @@ document.addEventListener('click', (e) => {
   hideMention();
 }, true);
 $('#btnSend').onclick = doSend;
+$('#btnMic').onclick = () => startRec();
+$('#recCancel').onclick = () => cancelRec();
+$('#recSend').onclick = () => sendRec();
+document.addEventListener('visibilitychange', () => { if (document.hidden && (S.recording || REC.busy)) cancelRec(); });  // 切后台就别留麦了（等权限的那次也一起作废）
+
+/* ---------------- 语音消息（照 agentes ADR 0100 / Edgechat useVoiceRecorder） ----------------
+   流程：点 🎤 → getUserMedia → MediaRecorder(webm/opus) + Analyser 每 100ms 采一次能量 → 算 48 点波形
+   → 停下后上传附件（/api/upload）→ WS 发 kind=voice + duration + wave → 服务端存 meta.voice{ms,wave}
+   波形只作展示用（跟 Edgechat 一样：48 个 0-100 的数）；最多录 60 秒，到点自动发。 */
+
+const REC = { rec: null, stream: null, ac: null, an: null, timer: 0, chunks: [], samples: [], startedAt: 0, gen: 0, recGen: 0, ext: 'webm', busy: false, ending: false, room: 0 };
+
+function recFormat() {
+  if (!window.MediaRecorder) return null;
+  const fmts = [['audio/webm;codecs=opus', 'webm'], ['audio/ogg;codecs=opus', 'ogg'], ['audio/mp4', 'm4a']];
+  for (const [mime, ext] of fmts) {
+    try { if (MediaRecorder.isTypeSupported(mime)) return { mime, ext }; } catch (e) {}
+  }
+  return null;
+}
+
+function fmtVoiceMs(ms) {
+  const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+  return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+}
+
+function normalizeWave(samples, n = 48) {
+  const v = (samples || []).map((x) => Math.min(100, Math.max(0, Math.round(Number(x) || 0))));
+  if (!v.length) return [];
+  if (v.length === n) return v;
+  const out = [];
+  if (v.length < n) {
+    // 采样点比格子少（录得短）：按位置重采样把条数铺满，免得波形只有左边一小撮
+    for (let i = 0; i < n; i++) out.push(v[Math.min(v.length - 1, Math.floor((i * v.length) / n))]);
+    return out;
+  }
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor((i * v.length) / n);
+    const b = Math.max(a + 1, Math.floor(((i + 1) * v.length) / n));
+    const seg = v.slice(a, b);
+    out.push(Math.round(seg.reduce((s, x) => s + x, 0) / seg.length));
+  }
+  return out;
+}
+
+// 没有波形数据（老消息/录的时候拿不到 Analyser）就按 id 生成一串稳定的假波形，样子像就行
+function fallbackWave(seed, n = 48) {
+  let st = 2166136261;
+  for (const ch of String(seed || 'voice')) st = (Math.imul(st, 31) + ch.codePointAt(0)) >>> 0;
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    st = (Math.imul(st, 1664525) + 1013904223) >>> 0;
+    const env = 0.68 + 0.32 * Math.sin((i / Math.max(n - 1, 1)) * Math.PI);
+    out.push(Math.round((24 + (st % 68)) * env));
+  }
+  return out;
+}
+
+function recSample() {
+  if (!REC.an) return;
+  const arr = new Uint8Array(REC.an.fftSize);
+  REC.an.getByteTimeDomainData(arr);
+  let e = 0;
+  for (let i = 0; i < arr.length; i++) { const c = (arr[i] - 128) / 128; e += c * c; }
+  REC.samples.push(Math.min(100, Math.max(6, Math.round(Math.sqrt(e / arr.length) * 260))));
+}
+
+function recCloseDevices() {
+  if (REC.timer) clearInterval(REC.timer);
+  REC.timer = 0;
+  if (REC.stream) REC.stream.getTracks().forEach((t) => t.stop());
+  REC.stream = null;
+  if (REC.ac) { try { REC.ac.close(); } catch (e) {} }
+  REC.ac = null; REC.an = null;
+}
+
+function recUi(on) {
+  const c = document.querySelector('.composer');
+  if (c) c.classList.toggle('recording', on);
+  $('#recBar').classList.toggle('hidden', !on);
+}
+
+async function startRec() {
+  if (S.recording || REC.busy || REC.ending || !S.cur) return;
+  const fmt = recFormat();
+  if (!fmt || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    toast('这个环境不支持录音（要用 App 或者 https 打开）');
+    return;
+  }
+  const room = S.cur;      // 在等权限之前就把房间定下来：权限回来时用户可能已经切走了
+  const attempt = ++REC.gen;
+  REC.busy = true;
+  try {
+    const st = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    // 等权限期间被取消 / 切了会话 / 已经回到列表：迟到的授权不能在那边的页面上开始录
+    if (attempt !== REC.gen || S.cur !== room || !document.body.classList.contains('chat-open')) {
+      st.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    REC.stream = st;
+    // 波形：拿不到 Analyser（个别 WebView）就不画实时波形，也能录能发
+    try {
+      REC.ac = new (window.AudioContext || window.webkitAudioContext)();
+      await REC.ac.resume();
+      REC.an = REC.ac.createAnalyser();
+      REC.an.fftSize = 256;
+      REC.ac.createMediaStreamSource(st).connect(REC.an);
+    } catch (e) { REC.ac = null; REC.an = null; }
+    REC.ext = fmt.ext; REC.chunks = []; REC.samples = []; REC.room = room; REC.recGen = attempt;
+    const r = new MediaRecorder(st, { mimeType: fmt.mime, audioBitsPerSecond: 64000 });
+    r.addEventListener('dataavailable', (ev) => { if (ev.data && ev.data.size) REC.chunks.push(ev.data); });
+    r.start(250);
+    REC.rec = r; REC.startedAt = performance.now(); S.recording = true;
+    $('#recTime').textContent = '0:00';
+    recUi(true);
+    REC.timer = setInterval(() => {
+      const ms = Math.round(performance.now() - REC.startedAt);
+      $('#recTime').textContent = fmtVoiceMs(ms);
+      recSample();
+      if (ms >= 60000) sendRec();
+    }, 100);
+  } catch (err) {
+    recCloseDevices(); S.recording = false; recUi(false);
+    toast(err && err.name === 'NotAllowedError' ? '没给麦克风权限，发不了语音' : '打不开麦克风');
+  } finally {
+    if (attempt === REC.gen) REC.busy = false;
+  }
+}
+
+async function recStop() {
+  const r = REC.rec;
+  REC.rec = null;
+  if (r && r.state !== 'inactive') {
+    await new Promise((res) => { r.addEventListener('stop', res, { once: true }); try { r.stop(); } catch (e) { res(); } });
+  }
+}
+
+/* 收尾只有这一个入口：连点发送、60 秒到点、取消 撞在一起时，只有第一次进得去，
+   后面的直接拿 null（不会出现「发完又被取消」「取消后还被发出去」）。
+   cancel=true 只关设备丢数据；否则把 blob/wave 交给发送方。 */
+async function recFinalize(cancel) {
+  if (REC.ending || !S.recording) return null;
+  REC.ending = true;
+  const ms = Math.round(performance.now() - REC.startedAt);
+  await recStop();
+  const blob = cancel ? null : new Blob(REC.chunks, { type: (REC.chunks[0] && REC.chunks[0].type) || ('audio/' + REC.ext) });
+  const wave = cancel ? [] : normalizeWave(REC.samples, 48);
+  const ext = REC.ext;
+  const gen = REC.recGen;
+  S.recording = false;
+  recCloseDevices(); recUi(false);
+  REC.chunks = []; REC.samples = [];
+  REC.ending = false;
+  if (cancel) return null;
+  return { blob, ext, ms, wave, gen };
+}
+
+async function finishRec() {
+  return recFinalize(false);
+}
+
+async function cancelRec() {
+  REC.gen++;                       // 正在等权限的那次请求也一并作废
+  await recFinalize(true);
+}
+
+async function sendRec() {
+  if (!S.recording || REC.ending) return;
+  const room = REC.room;
+  const got = await finishRec();
+  if (!got) return;
+  if (got.gen !== REC.gen) return;  // 收尾这期间被取消了（切会话/切后台），这条不发
+  if (!got.blob.size || got.ms < 500) { toast('太短了，多录一会儿'); return; }
+  const ms = Math.min(Math.round(got.ms), 60000);
+  if (!S.ws || S.ws.readyState !== 1) { toast('还没连上服务器，这条没发出去'); return; }
+  const name = 'voice-' + Date.now() + '.' + got.ext;
+  const fd = new FormData();
+  fd.append('file', new File([got.blob], name, { type: got.blob.type || ('audio/' + got.ext) }));
+  toast('发送语音…');
+  try {
+    const d = await api('/api/upload', { method: 'POST', body: fd });
+    if (typeof d.url !== 'string' || d.image) throw new Error('上传失败');
+    const temp = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    // 拿不到 Analyser（个别 WebView）就没有波形点：服务端要求至少 1 个点，补一串按文件名生成的
+    const wave = (got.wave && got.wave.length) ? got.wave : fallbackWave(name, 48);
+    const meta = JSON.stringify({ voice: { ms, wave } });
+    const replyTo = (S.cur === room) ? (S.replyTo || 0) : 0;
+    const m = {
+      id: 0, room, user: S.me.id, kind: 'voice', body: d.url, meta,
+      ts: Math.floor(Date.now() / 1000), nick: S.me.nickname, avatar: S.me.avatar, temp,
+    };
+    if (replyTo) {
+      const src = (S.msgs[room] || []).find((x) => x.id === replyTo);
+      m.reply_to = replyTo;
+      if (src) {
+        m.reply_body = src.body; m.reply_kind = src.kind; m.reply_gone = src.revoked ? 1 : 0;
+        m.reply_nick = src.user === S.me.id ? S.me.nickname : (src.nick || '');
+      }
+    }
+    (S.msgs[room] = S.msgs[room] || []).push(m);
+    // 上传要时间：这期间切到别的会话了就别把气泡塞进当前屏幕，只更新旧房间的缓存
+    if (S.cur === room) { appendMsgDom(m); scrollBottom(); clearCompose(); }
+    bumpRoomPreview(m);
+    renderRooms();
+    wsSend({ t: 'send', room, kind: 'voice', body: d.url, temp, duration: ms, wave: JSON.stringify(wave), reply_to: replyTo });
+  } catch (err) {
+    toast((err.message || '上传失败') + '——这条录音没保存，再录一条吧');
+  }
+}
+
+/* 播放：全局只有一个 Audio，点第二条就把第一条停掉（Edgechat 同款「pauseOtherVoice」） */
+let voiceAudio = null;
+let voiceKey = '';
+
+function stopVoice() {
+  if (voiceAudio) { try { voiceAudio.pause(); } catch (e) {} voiceAudio.src = ''; }
+  voiceKey = '';
+  document.querySelectorAll('.vbub.playing').forEach((x) => {
+    x.classList.remove('playing');
+    const b = x.querySelector('.vplay');
+    if (b) b.textContent = '▶';
+  });
+}
+
+function playVoice(m, box) {
+  const key = String(m.id || m.temp || m.body);
+  if (voiceKey === key && voiceAudio && !voiceAudio.paused) { stopVoice(); return; }
+  stopVoice();
+  if (!voiceAudio) { voiceAudio = new Audio(); voiceAudio.preload = 'auto'; }
+  voiceAudio.onended = () => stopVoice();
+  voiceKey = key;
+  voiceAudio.src = m.body;
+  box.classList.add('playing');
+  const b = box.querySelector('.vplay');
+  if (b) b.textContent = '⏸';
+  const p = voiceAudio.play();
+  if (p && p.catch) p.catch(() => { stopVoice(); toast('播放不了这条语音'); });
+}
+
+function voiceBubble(m) {
+  const box = el('div', 'vbub' + (m.file_expired ? ' dead' : ''));
+  if (m.file_expired) { box.appendChild(el('span', 'vdead', '🎤 语音已过期')); return box; }
+  const mj = parseMeta(m.meta);
+  const vj = (mj && mj.voice && typeof mj.voice === 'object') ? mj.voice : {};
+  const ms = Number(vj.ms) || 0;
+  let wave = Array.isArray(vj.wave) ? vj.wave.map((x) => Number(x) || 0) : [];
+  if (!wave.length) wave = fallbackWave(m.id || m.body || 'voice', 48);
+  // 气泡里最多画 32 根柱子（48 根在小屏上挤成一团像素）
+  if (wave.length > 32) {
+    const b32 = [];
+    for (let i = 0; i < 32; i++) {
+      const a = Math.floor((i * wave.length) / 32);
+      const b = Math.max(a + 1, Math.floor(((i + 1) * wave.length) / 32));
+      const seg = wave.slice(a, b);
+      b32.push(Math.round(seg.reduce((s2, x) => s2 + x, 0) / seg.length));
+    }
+    wave = b32;
+  }
+  const top = Math.max(...wave, 1);
+  const btn = el('button', 'vplay', '▶');
+  btn.type = 'button';
+  const bars = el('div', 'vwaves');
+  wave.forEach((v) => {
+    const i = el('i');
+    i.style.height = Math.max(14, Math.round((v / top) * 100)) + '%';
+    bars.appendChild(i);
+  });
+  box.appendChild(btn);
+  box.appendChild(bars);
+  box.appendChild(el('span', 'vdur', fmtVoiceMs(ms || 1000)));
+  box.onclick = (e) => { e.stopPropagation(); playVoice(m, box); };
+  return box;
+}
 
 function doSend() {
   const text = input.value.trim();
@@ -2345,6 +2632,7 @@ async function inviteToGroup(r, u) {
 }
 
 $('#btnBack').onclick = () => {
+  cancelRec();
   document.body.classList.remove('chat-open');
   S.cur = 0;
   renderRooms();
@@ -3052,6 +3340,7 @@ window.amoBack = function () {
     return 'handled';
   }
   if (document.body.classList.contains('chat-open')) {
+    cancelRec();
     document.body.classList.remove('chat-open');
     S.cur = 0;
     renderRooms();

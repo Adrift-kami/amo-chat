@@ -3,6 +3,8 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 语音消息：网页里 getUserMedia 录音（WebView 的 onPermissionRequest 里再向用户申请） -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 下载文件到「下载」目录：Android 9 及以下需要，10+ 由 DownloadManager 自己处理 -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />

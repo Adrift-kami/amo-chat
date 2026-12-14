@@ -36,6 +36,8 @@ import android.webkit.WebViewClient;
 public class MainActivity extends Activity {
 
     private static final int REQ_FILE = 1001;
+    private static final int REQ_MIC = 1002;
+    private android.webkit.PermissionRequest pendingMicReq;   // 等系统麦克风权限弹窗结果的那次请求
 
     private WebView web;
     private SharedPreferences sp;
@@ -108,6 +110,29 @@ public class MainActivity extends Activity {
         web.addJavascriptInterface(new Bridge(), "Android");
 
         web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(final android.webkit.PermissionRequest request) {
+                // 语音消息要麦克风：WebView 默认拒绝 getUserMedia。只放行音频，别的（摄像头等）一律拒。
+                boolean wantAudio = false;
+                for (String r : request.getResources()) {
+                    if (android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) {
+                        wantAudio = true;
+                        break;
+                    }
+                }
+                if (!wantAudio) {
+                    request.deny();
+                    return;
+                }
+                if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    request.grant(new String[]{android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                    return;
+                }
+                pendingMicReq = request;
+                requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            }
+
             @Override
             public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams params) {
                 pendingFileCb = cb;
@@ -379,6 +404,24 @@ public class MainActivity extends Activity {
             web = null;
         }
         super.onDestroy();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms, int[] results) {
+        super.onRequestPermissionsResult(req, perms, results);
+        if (req != REQ_MIC) return;
+        android.webkit.PermissionRequest pr = pendingMicReq;
+        pendingMicReq = null;
+        if (pr == null) return;
+        try {
+            if (results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                pr.grant(new String[]{android.webkit.PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+            } else {
+                pr.deny();
+                Toast.makeText(this, "没给麦克风权限，发不了语音", Toast.LENGTH_SHORT).show();
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     @Override

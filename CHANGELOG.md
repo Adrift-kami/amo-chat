@@ -6,6 +6,31 @@
 
 ---
 
+## 0.58 - 2026-12-15
+
+### 语音消息（照 agentes ADR 0100 + Edgechat useVoiceRecorder / VoiceMessage.vue 抄）
+
+- 服务端 `server/ws.go`：新消息类型 `kind=voice`
+  - `body` 只认 `/uploads/` 下的音频附件（webm/ogg/m4a/mp3/wav/opus；带 `..`/`//`/`?`/`#` 拒）；
+    `duration` 1–600000ms；`wave` 只认 1–64 个 0–100 的数（小数四舍五入，NaN 拒）
+  - 元数据存进既有 `meta`：`{"voice":{"ms":3200,"wave":[…]}}`（不加列、不动 `msgSelect`/`scanMessages` 四联）
+  - 撤回/过期沿用老机制；引用/preview：`db.go` 的 `last_body` 对 voice 给 `[语音]`（撤回优先 `消息已撤回`）
+- 前端（`index.html` / `app.js` / `style.css`）：
+  - 输入条右边：有字=➤，没字=🎤（`syncComposer` 控）；点 🎤 → 录音条（红点 / 计时 / 正在录音… / 取消 × / 发送），`.composer.recording` 遮输入区
+  - `MediaRecorder`（webm/opus → ogg → mp4 兜底，64kbps）+ `AnalyserNode` 每 100ms 采 RMS → 0–100 → `normalizeWave` 定长 48 点；
+    最多 60 秒自动发送；<0.5 秒拒；`visibilitychange` 隐藏 → 取消（含还在等权限的那次）
+  - 收尾统一走 `recFinalize`（`REC.ending` 不可重入）：连点发送 / 60 秒到点 / 取消相撞不会重复发或取消后照发；
+    等权限期间切会话/回列表 → `openRoom`/`btnBack`/硬件返回/被踢/切后台都会 `cancelRec` 使代次失效；上传期间切会话不串屏（只在 `S.cur===room` 时 append）
+  - 气泡：圆角条 = ▶/⏸ + 32 根波形柱（>32 点平均压紧）+ 时长 `m:ss` + 右下沉底时间；没有 wave 的老消息按 id 生成稳定假波形；
+    全局单 `Audio`，播第二条自动停第一条；`file_expired` 显示「语音已过期」
+  - 引用语音显示 `[语音]`；语音消息可以引用别的消息（`reply_to`）
+- Android 壳：`RECORD_AUDIO` 权限 + `WebChromeClient.onPermissionRequest`（只放行 `RESOURCE_AUDIO_CAPTURE`，
+  未授权先 `requestPermissions`，结果回来 grant/deny + Toast）→ **APK 1.13（versionCode 14，需重装）**
+- 测试：`tests/voice_test.py` 15 / 15（上传 / 正常语音 / meta.voice 四舍五入 / 回读 / 预览 `[语音]` / 10 种脏数据全拒 / 未登录 401）；
+  Playwright 假麦克风端到端：录音条 → 发送 → 气泡 32 柱 → 重载回读 → 播放切换，无 page error
+- codex 复审 review-058：P1×3（收尾不可重入 / 等权限期间切会话 / 上传期间切会话串屏）+ P2×3（失败后录音丢了要说清 / 撤回优先 / 引用显示 `[语音]`）已修
+- 已知边界：AI 暂时「听不到」语音（bridge 只处理 text，语音条对 AI 忽略）；语音转写留到以后接本机模型
+
 ## 0.57 - 2026-12-15
 
 ### ② 电脑（本机执行端 / runner）：配对码 → 机器 token → 反向 WS → 目录白名单 op（照 agentes ADR 0025 §5 的简化版）
