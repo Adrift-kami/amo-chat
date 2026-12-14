@@ -324,7 +324,7 @@ func handleAddMembers(w http.ResponseWriter, r *http.Request, u *User) {
 	// 群里留一条系统消息
 	body := u.Nickname + " 邀请 " + strings.Join(names, "、") + " 加入了群聊"
 	var sysMsg *Message
-	if m, err := insertMessage(rm.ID, u.ID, "system", body, 0); err == nil {
+	if m, err := insertMessageMeta(rm.ID, u.ID, "system", body, 0, "", "system"); err == nil {
 		m.Nick = u.Nickname
 		m.Avatar = u.Avatar
 		sysMsg = m

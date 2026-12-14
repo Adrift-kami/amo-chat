@@ -305,11 +305,24 @@ class Agent:
         self.seen_set = set()
         self.seen_lock = threading.Lock()
         self.hist = {}      # room -> deque[(nick, body)]：群里刚才聊了什么
-        self.hops = {}      # room -> 连续 agent 互发的次数（断路器）
+        # stretch：agent 之间这一「段」连着接力了几次 / 从什么时候开始。
+        # 人的任何一句话都会把它清零（开新的一段）；agent 自己的回答不算。
+        # 到顶不是静默停，而是发一张「继续 / 停」的卡问人（见 check_stretch）。
+        self.stretch = {}   # room -> {"runs": int, "since": ts}
         self.members = {}   # room -> [昵称]：这个群里有谁
         self.retry = {}     # 卡片消息 id -> 失败的原任务（点「重试」时取回来）
-        self.pending = {}   # 卡片消息 id -> 等审批的任务（[[ASK]] 触发）
+        self.pending = {}   # 卡片消息 id -> 等审批/等选择/等继续的任务
         self.reset_at = {}  # room -> 消息 id：/new 划的线，line 之前的聊天不进上下文
+        # 软预算闸的阈值（放配置里，不写死）：一段最多接几轮、最长几分钟
+        b = cfg.get("budget") or {}
+        self.max_self_runs = int(b.get("self_runs") or 6)
+        self.budget_minutes = float(b.get("minutes") or 10)
+        # 连发合并：同一个人连着发几句，等这么多毫秒没再说话，就当一件事一起看
+        self.burst_ms = int(cfg.get("burst_ms") if cfg.get("burst_ms") is not None else 2500)
+        self.burst = {}     # (room, user) -> {"items": [(msg, body)], "timer": Timer, "gen": n}
+        self.state_lock = threading.Lock()   # 落盘互斥（worker / 轮询两个线程都会来存）
+        # 问句→卡：回答最后一行是个问句，就改发「可以 / 先不用」的卡（不写死答案）
+        self.question_card = cfg.get("question_card", True) is not False
         # 这条线得活过进程重启，否则"我不看了"重启就白说 —— 落盘到配置文件旁边的 .state.json
         _cp = cfg.get("_config_path") or ""
         self.state_path = (os.path.splitext(_cp)[0] + ".state.json") if _cp else ""
@@ -324,9 +337,13 @@ class Agent:
             with open(self.state_path, encoding="utf-8") as f:
                 d = json.load(f)
             self.reset_at = {int(k): int(v) for k, v in (d.get("reset_at") or {}).items()}
-            if self.reset_at:
+            self.pending = {int(k): v for k, v in list((d.get("pending") or {}).items())[-20:]}
+            self.retry = {int(k): v for k, v in list((d.get("retry") or {}).items())[-20:]}
+            self.stretch = {int(k): v for k, v in (d.get("stretch") or {}).items()}
+            if self.reset_at or self.pending or self.stretch:
                 self.log("[%s]" % self.name,
-                         "恢复状态：%d 个房间的 /new 线" % len(self.reset_at))
+                         "恢复状态：/new %d 条线，待答卡 %d 张，stretch %d 个房间"
+                         % (len(self.reset_at), len(self.pending), len(self.stretch)))
         except Exception as e:
             self.log("[%s]" % self.name,
                      "读状态失败 %s: %s" % (type(e).__name__, e))
@@ -334,14 +351,20 @@ class Agent:
     def _save_state(self):
         if not self.state_path:
             return
-        try:
-            tmp = self.state_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"reset_at": self.reset_at}, f, ensure_ascii=False)
-            os.replace(tmp, self.state_path)
-        except Exception as e:
-            self.log("[%s]" % self.name,
-                     "写状态失败 %s: %s" % (type(e).__name__, e))
+        # worker 线程和轮询线程都会来存：拿锁、写各自独立的 tmp，再原子替换
+        with self.state_lock:
+            try:
+                data = {"reset_at": dict(self.reset_at),
+                        "pending": {str(k): v for k, v in list(self.pending.items())},
+                        "retry": {str(k): v for k, v in list(self.retry.items())},
+                        "stretch": {str(k): v for k, v in list(self.stretch.items())}}
+                tmp = "%s.tmp.%d" % (self.state_path, threading.get_ident())
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False)
+                os.replace(tmp, self.state_path)
+            except Exception as e:
+                self.log("[%s]" % self.name,
+                         "写状态失败 %s: %s" % (type(e).__name__, e))
 
     def send(self, room, body, reply_to=0):
         r = amo(self.base, self.token, "/api/agent/send",
@@ -363,11 +386,14 @@ class Agent:
                 self.log("[%s]" % self.name, "分段 %d/%d (%d 字)" % (i + 1, len(parts), len(p)))
         return first
 
-    def send_choice(self, room, body, options, hint="", reply_to=0):
-        """发一张选择卡（前端渲染成气泡下面一排按钮）。options=[{id,label}]"""
+    def send_choice(self, room, body, options, hint="", reply_to=0, kind=""):
+        """发一张选择卡（前端渲染成气泡下面一排按钮）。options=[{id,label}]
+        kind 会一并进 meta（ask/stretch/confirm…），服务端靠它落 cards.kind。"""
         meta = {"type": "choice", "options": options}
         if hint:
             meta["hint"] = hint
+        if kind:
+            meta["kind"] = kind
         r = amo(self.base, self.token, "/api/agent/send",
                 {"room": room, "body": body, "reply_to": reply_to or 0, "meta": meta})
         if r.get("error"):
@@ -470,6 +496,7 @@ class Agent:
             # 只留最近 20 张，别无限涨
             while len(self.retry) > 20:
                 self.retry.pop(next(iter(self.retry)))
+            self._save_state()
 
     def run_task(self, m):
         room = m["room"]
@@ -548,17 +575,56 @@ class Agent:
                 self.send_long(room, before, m.get("id") or 0)
             cid = self.send_choice(room, "🔐 要你点头：" + clip(desc, 120),
                                    [{"id": o, "label": o} for o in opts],
-                                   hint="批准后我接着做", reply_to=m.get("id") or 0)
+                                   hint="批准后我接着做", reply_to=m.get("id") or 0, kind="ask")
             if cid:
                 self.pending[cid] = {"room": room, "room_name": m.get("room_name") or "",
-                                     "desc": desc, "task": m, "opts": list(opts)}
+                                     "desc": desc, "task": m, "opts": list(opts),
+                                     "kind": "ask"}
                 while len(self.pending) > 20:
                     self.pending.pop(next(iter(self.pending)))
+                self._save_state()
             self.log("[%s]" % self.name, "→ 发起审批：%s（%d 选项）" % (clip(desc, 40), len(opts)))
             return
 
+        # 问句→卡：回答最后一行是个问句（「要不要我顺手…？」），就别当纯文本发出去等人手打；
+        # 改发一张「可以 / 先不用」的卡，点了才继续 —— 用代码保证「问了就等」。
+        if self.question_card and self._is_question(answer):
+            last = [ln for ln in answer.strip().splitlines() if ln.strip()][-1].strip()
+            cid = self.send_choice(room, answer,
+                                   [{"id": "yes", "label": "可以"},
+                                    {"id": "no", "label": "先不用"}],
+                                   reply_to=m.get("id") or 0, kind="confirm")
+            if cid:
+                self.pending[cid] = {"room": room, "room_name": m.get("room_name") or "",
+                                     "kind": "confirm", "desc": clip(last, 120),
+                                     "task": m, "opts": ["可以", "先不用"]}
+                while len(self.pending) > 20:
+                    self.pending.pop(next(iter(self.pending)))
+                self._save_state()
+                self.log("[%s]" % self.name, "→ 问句改发卡：%s" % clip(last, 40))
+                return
+            # 发卡失败就退回普通消息
+
         self.send_long(room, answer, m.get("id") or 0)
         self.log("[%s]" % self.name, "← %s 用时 %.1fs，%d 字" % (where, cost, len(answer)))
+
+    # ---------- 问句 / 拒绝 的判定（纯代码，不需要模型） ----------
+
+    @staticmethod
+    def _is_question(text):
+        t = (text or "").strip()
+        if not t or len(t) > 1500 or "```" in t:
+            return False
+        lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+        return bool(lines) and lines[-1][-1] in "?？"
+
+    @staticmethod
+    def _is_deny(label):
+        s = (label or "").strip()
+        if s in ("拒绝", "不允许", "不同意", "算了", "不用", "不要", "先不用", "不行", "否",
+                 "no", "stop", "停", "停吧"):
+            return True
+        return any(w in s for w in ("拒绝", "不要", "不用", "不允许", "不同意"))
 
     def worker(self):
         while True:
@@ -618,15 +684,38 @@ class Agent:
                 p = self.pending[rt]
                 opts = p.get("opts") or []
                 if raw_body not in opts:
-                    self.log("[%s]" % self.name, "审批：%s 不在选项里，忽略" % clip(raw_body, 20))
+                    self.log("[%s]" % self.name, "卡片：%s 不在选项里，忽略" % clip(raw_body, 20))
                     continue
                 self.pending.pop(rt, None)
-                nt = {"id": 0, "room": p["room"], "room_name": p.get("room_name") or "",
+                self._save_state()
+                kind = p.get("kind") or "ask"
+                r0 = p["room"]
+                deny = self._is_deny(raw_body)
+                if kind == "stretch":
+                    # 接力到顶发的「继续 / 停」卡
+                    self.stretch.pop(r0, None)
+                    if deny:
+                        self.log("[%s]" % self.name, "接力：人点了停 %s" % describe(m))
+                        self.send(r0, "好，停了。")
+                    else:
+                        self.log("[%s]" % self.name, "接力：人点了继续 %s" % describe(m))
+                        task = p.get("task") or {}
+                        if task:
+                            task["_prompt"] = (task.get("_prompt") or "") + "\n（用户点了「继续」，接着做。）"
+                            self.enqueue(task, r0)
+                    continue
+                if deny:
+                    # 明确拒绝就停下，不再为一句「拒绝」重跑一遍子进程（费时费钱）。
+                    self.log("[%s]" % self.name, "卡片：被拒绝 %s → %s"
+                             % (clip(p.get("desc") or "", 30), raw_body))
+                    self.send(r0, "好，不做了。")
+                    continue
+                nt = {"id": 0, "room": r0, "room_name": p.get("room_name") or "",
                       "room_kind": "group", "nick": "系统",
-                      "_prompt": "（用户已确认「%s」→ %s）继续。" % (clip(p["desc"], 60), raw_body)}
-                self.log("[%s]" % self.name, "审批：%s → %s"
-                         % (clip(p["desc"], 30), raw_body))
-                self.enqueue(nt, p["room"])
+                      "_prompt": "（用户已确认「%s」→ %s）继续。" % (clip(p.get("desc") or "", 120), raw_body)}
+                self.log("[%s]" % self.name, "卡片：%s → %s"
+                         % (clip(p.get("desc") or "", 30), raw_body))
+                self.enqueue(nt, r0)
                 continue
 
             if len(raw_body) <= 2:
@@ -637,15 +726,9 @@ class Agent:
             h = self.hist.setdefault(room, collections.deque(maxlen=12))
             h.append((nick, clip(raw_body, 120)))
 
-            # hop 断路器：用户一说话就清零；agent 之间互相叫，最多接 3 跳
-            if role == "agent":
-                self.hops[room] = self.hops.get(room, 0) + 1
-                if self.hops[room] > 3:
-                    self.log("[%s]" % self.name,
-                             "skip %s：agent 接力到第 %d 跳，停" % (describe(m), self.hops[room]))
-                    continue
-            else:
-                self.hops[room] = 0
+            # 人一说话 → 这一「段」结束，接力计数清零（agent 的回答不算，见 check_stretch）
+            if role != "agent" and self.stretch.pop(room, None) is not None:
+                self._save_state()
 
             is_group = m.get("room_kind") == "group"
             body = raw_body
@@ -695,11 +778,102 @@ class Agent:
                 continue
             if not body:
                 continue
-            task = dict(m)
-            task["_prompt"] = self.build_prompt(m, body)
-            self.log("[%s]" % self.name, "收 %s %s: %s"
-                     % (describe(m), nick, clip(body, 80)))
-            self.enqueue(task, room)
+            # agent 接力（stretch）：到顶不再静默丢，发「继续 / 停」的卡等人点；
+            # 人点继续才接着做，点停就收工。阈值在配置 budget.{self_runs,minutes}。
+            if role == "agent" and not self.check_stretch(room, m, body):
+                continue
+            self._burst(m, body)      # 同一个人连发几句 → 等一个静默窗，合成一件事
+
+    def check_stretch(self, room, m, body):
+        """这一段 agent 接力是不是超预算了？超了就发『继续 / 停』的卡，返回 False。
+        预算 = 一段里最多 self_runs 次 或 最长 minutes 分钟（人的一句话开新的一段）。"""
+        st = self.stretch.setdefault(room, {"runs": 0, "since": 0})
+        if not st.get("since"):
+            st["since"] = int(time.time())
+        if st.get("paused"):
+            # 已经因为到顶停过一次、卡还没人点了 —— 再来的接力就安静跳过，别再发第二张卡
+            self.log("[%s]" % self.name, "skip %s：这一段的「继续/停」卡还等着人点" % describe(m))
+            return False
+        st["runs"] = int(st.get("runs") or 0) + 1
+        mins = (time.time() - float(st["since"] or time.time())) / 60.0
+        over_runs = st["runs"] > self.max_self_runs
+        over_time = mins > self.budget_minutes
+        if not (over_runs or over_time):
+            self._save_state()
+            return True
+        st["paused"] = True
+        st["since"] = st["since"] or int(time.time())
+        why = ("来回 %d 轮了" % st["runs"]) if over_runs else ("这一段已经聊了 %d 分钟" % max(1, int(mins)))
+        self.log("[%s]" % self.name, "接力到顶 %s：%s → 发「继续/停」卡"
+                 % (describe(m), why))
+        task = dict(m)
+        task["_prompt"] = self.build_prompt(m, body)
+        cid = self.send_choice(room, "%s，我先停在这儿。要我接着做吗？" % why,
+                               [{"id": "go", "label": "继续"}, {"id": "stop", "label": "停"}],
+                               hint="点「继续」我接着往下做，点「停」就到此为止",
+                               kind="stretch")
+        if cid:
+            self.pending[cid] = {"room": room, "room_name": m.get("room_name") or "",
+                                 "kind": "stretch", "desc": why, "task": task,
+                                 "opts": ["继续", "停"]}
+            while len(self.pending) > 20:
+                self.pending.pop(next(iter(self.pending)))
+            self._save_state()
+        else:
+            self.log("[%s]" % self.name, "发「继续/停」卡失败，这条就丢下不做了")
+        return False
+
+    # ---------- 连发合并 ----------
+
+    def _burst(self, m, body):
+        """同一个人连着发的几句并成一个任务：等 burst_ms 没再说话再入队。
+        像发微信那样「在吗」「帮我看个事」「就那个表」三连 → 回答一次。"""
+        if self.burst_ms <= 0:
+            self._submit(dict(m), body, 1)
+            return
+        room = m["room"]
+        key = (room, m.get("user") or 0)
+        slot = self.burst.get(key)
+        if not slot:
+            slot = {"items": [], "gen": 0}
+            self.burst[key] = slot
+        # 代次：旧 Timer 即使已被 cancel 也可能刚好在跑，它拿的是旧 gen，到期只能是空跑
+        slot["gen"] = int(slot.get("gen") or 0) + 1
+        gen = slot["gen"]
+        slot["items"].append((dict(m), body))
+        if slot.get("timer"):
+            slot["timer"].cancel()
+        t = threading.Timer(self.burst_ms / 1000.0, self._flush_burst, args=(key, gen))
+        t.daemon = True
+        t.start()
+        slot["timer"] = t
+
+    def _flush_burst(self, key, gen=None):
+        slot = self.burst.get(key)
+        if not slot or (gen is not None and slot.get("gen") != gen):
+            return          # 过期的定时器（被新消息顶掉了），什么也不做
+        self.burst.pop(key, None)
+        items = slot.get("items") or []
+        if not items:
+            return
+        m, body = items[-1]
+        if len(items) > 1:
+            lines = ["（他连着发了几句，当成一件事看；最后一句是现在这句）"]
+            for i, (_, b) in enumerate(items, 1):
+                lines.append("%d) %s" % (i, clip(b, 300)))
+            body = "\n".join(lines)
+        try:
+            self._submit(m, body, len(items))
+        except Exception as e:
+            self.log("[%s]" % self.name, "收合并消息出错 %s: %s" % (type(e).__name__, e))
+
+    def _submit(self, m, body, n):
+        task = dict(m)
+        task["_prompt"] = self.build_prompt(m, body)
+        note = "（合并 %d 条）" % n if n > 1 else ""
+        self.log("[%s]" % self.name, "收 %s %s: %s%s"
+                 % (describe(m), m.get("nick") or "?", clip(body, 80), note))
+        self.enqueue(task, m["room"])
 
     def build_prompt(self, m, body):
         """群上下文优先问服务端 /api/agent/context —— 成员和历史由服务端给，

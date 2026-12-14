@@ -90,6 +90,18 @@ CREATE TABLE IF NOT EXISTS messages (
   file_expired INTEGER NOT NULL DEFAULT 0   -- 附件已过保留期被清理
 );
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
+-- 选择卡/审批卡的待答状态：一条卡消息一行。首答生效靠条件 UPDATE
+-- （state='open' → 'answered'，0 行受影响就是别人先答了）。
+CREATE TABLE IF NOT EXISTS cards (
+  msg_id        INTEGER PRIMARY KEY,
+  room_id       INTEGER NOT NULL,
+  kind          TEXT NOT NULL DEFAULT '',      -- ask | stretch | confirm | choice …
+  question      TEXT NOT NULL DEFAULT '',
+  state         TEXT NOT NULL DEFAULT 'open',  -- open | answered
+  answered_by   INTEGER NOT NULL DEFAULT 0,
+  answered_at   INTEGER NOT NULL DEFAULT 0,
+  answer_msg_id INTEGER NOT NULL DEFAULT 0
+);
 `
 
 // ---- 模型 ----
@@ -152,6 +164,10 @@ type Message struct {
 	// 例：{"type":"choice","options":[{"id":"go","label":"继续"}]}
 	// 空字符串 = 普通消息。前端只有 meta 非空且 type 认识时才渲染额外 UI。
 	Meta string `json:"meta,omitempty"`
+	// Origin 这条消息是怎么来的（服务端写，客户端不可传）：
+	// app=人在界面手打 | agent=AI 发的 | card=点了选择卡 | system=服务端生成。
+	// 只有 app 的字算「本人要求」，其余在给模型的提示里只当资料。
+	Origin string `json:"origin,omitempty"`
 }
 
 // SearchHit 是搜索命中的一条消息（带房间信息，方便前端跳转）
@@ -196,6 +212,7 @@ func migrate() error {
 		{"reply_to", `ALTER TABLE messages ADD COLUMN reply_to INTEGER NOT NULL DEFAULT 0`},
 		{"file_expired", `ALTER TABLE messages ADD COLUMN file_expired INTEGER NOT NULL DEFAULT 0`},
 		{"meta", `ALTER TABLE messages ADD COLUMN meta TEXT NOT NULL DEFAULT ''`},
+		{"origin", `ALTER TABLE messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'app'`},
 	}
 	for _, a := range alter {
 		if have[a.col] {
@@ -645,6 +662,7 @@ type agentMsg struct {
 	Ts       int64  `json:"ts"`
 	Mine     bool   `json:"mine"`
 	ReplyTo  int64  `json:"reply_to"`   // 引用的是哪条（卡片按钮点击会带）
+	Origin   string `json:"origin"`     // app | agent | card | system（见 Message.Origin）
 }
 
 func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
@@ -652,7 +670,7 @@ func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
 		limit = 100
 	}
 	rows, err := db.Query(`SELECT m.id,m.room_id,COALESCE(r.name,''),r.kind,m.user_id,
-		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at,m.reply_to
+		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at,m.reply_to,m.origin
 		FROM messages m
 		JOIN rooms r ON r.id=m.room_id
 		JOIN members mem ON mem.room_id=m.room_id AND mem.user_id=?
@@ -668,7 +686,7 @@ func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
 	for rows.Next() {
 		var a agentMsg
 		if rows.Scan(&a.ID, &a.Room, &a.RoomName, &a.RoomKind, &a.User, &a.Nick,
-			&a.Role, &a.Kind, &a.Body, &a.Ts, &a.ReplyTo) != nil {
+			&a.Role, &a.Kind, &a.Body, &a.Ts, &a.ReplyTo, &a.Origin) != nil {
 			continue
 		}
 		a.Mine = a.User == userID
@@ -692,7 +710,7 @@ func recentMessages(roomID int64, n int, afterID int64) []agentMsg {
 		n = 15
 	}
 	rows, err := db.Query(`SELECT m.id,m.room_id,COALESCE(r.name,''),r.kind,m.user_id,
-		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at,m.reply_to
+		COALESCE(u.nickname,''),COALESCE(u.role,'user'),m.kind,m.body,m.created_at,m.reply_to,m.origin
 		FROM messages m
 		JOIN rooms r ON r.id=m.room_id
 		JOIN users u ON u.id=m.user_id
@@ -706,7 +724,7 @@ func recentMessages(roomID int64, n int, afterID int64) []agentMsg {
 	for rows.Next() {
 		var a agentMsg
 		if rows.Scan(&a.ID, &a.Room, &a.RoomName, &a.RoomKind, &a.User, &a.Nick,
-			&a.Role, &a.Kind, &a.Body, &a.Ts, &a.ReplyTo) != nil {
+			&a.Role, &a.Kind, &a.Body, &a.Ts, &a.ReplyTo, &a.Origin) != nil {
 			continue
 		}
 		tmp = append(tmp, a)
@@ -1078,18 +1096,19 @@ func insertMessageFull(roomID, userID int64, kind, body, fileName string, fileSi
 	}
 	id, _ := res.LastInsertId()
 	return &Message{ID: id, Room: roomID, User: userID, Kind: kind, Body: body,
-		FileName: fileName, FileSize: fileSize, Ts: ts, ReplyTo: replyTo}, nil
+		FileName: fileName, FileSize: fileSize, Ts: ts, ReplyTo: replyTo, Origin: "app"}, nil
 }
 
 func insertMessage(roomID, userID int64, kind, body string, replyTo int64) (*Message, error) {
-	return insertMessageMeta(roomID, userID, kind, body, replyTo, "")
+	return insertMessageMeta(roomID, userID, kind, body, replyTo, "", "app")
 }
 
 // insertMessageMeta 带结构化 meta 的消息（选择卡/审批卡）。meta 传空串等价于普通消息。
-func insertMessageMeta(roomID, userID int64, kind, body string, replyTo int64, meta string) (*Message, error) {
+// origin 由调用方给：agent 接口传 "agent"，点卡片的回复传 "card"，服务端生成的传 "system"。
+func insertMessageMeta(roomID, userID int64, kind, body string, replyTo int64, meta, origin string) (*Message, error) {
 	ts := now()
-	res, err := db.Exec(`INSERT INTO messages(room_id,user_id,kind,body,created_at,reply_to,meta) VALUES(?,?,?,?,?,?,?)`,
-		roomID, userID, kind, body, ts, replyTo, meta)
+	res, err := db.Exec(`INSERT INTO messages(room_id,user_id,kind,body,created_at,reply_to,meta,origin) VALUES(?,?,?,?,?,?,?,?)`,
+		roomID, userID, kind, body, ts, replyTo, meta, origin)
 	if err != nil {
 		return nil, err
 	}
@@ -1189,8 +1208,8 @@ func searchMessages(userID int64, q string, roomID int64, limit int) ([]SearchHi
 }
 
 const msgSelect = `SELECT m.id,m.room_id,m.user_id,m.kind,m.body,m.file_name,m.file_size,m.created_at,
-	m.revoked,m.revoked_at,m.edited_at,m.reply_to,m.file_expired,m.meta,
-	u.nickname,u.avatar,
+m.revoked,m.revoked_at,m.edited_at,m.reply_to,m.file_expired,m.meta,m.origin,
+u.nickname,u.avatar,
 	COALESCE(rq.body,''),COALESCE(rqu.nickname,''),COALESCE(rq.kind,''),COALESCE(rq.revoked,0)
 	FROM messages m JOIN users u ON u.id=m.user_id
 	LEFT JOIN messages rq ON rq.id=m.reply_to AND rq.id>?
@@ -1202,7 +1221,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 	for rows.Next() {
 		var m Message
 		if err := rows.Scan(&m.ID, &m.Room, &m.User, &m.Kind, &m.Body, &m.FileName, &m.FileSize, &m.Ts,
-			&m.Revoked, &m.RevokedAt, &m.EditedAt, &m.ReplyTo, &m.FileExpired, &m.Meta,
+			&m.Revoked, &m.RevokedAt, &m.EditedAt, &m.ReplyTo, &m.FileExpired, &m.Meta, &m.Origin,
 			&m.Nick, &m.Avatar, &m.ReplyBody, &m.ReplyNick, &m.ReplyKind, &m.ReplyGone); err != nil {
 			return nil, err
 		}

@@ -328,6 +328,10 @@ function handleEvent(d) {
     case 'patch':
       onPatch(d.m);
       break;
+    case 'send_fail':          // 服务端没收这条（比如选择卡已经被别人答了）
+      dropOptimistic(d.temp);
+      if (d.msg) toast(d.msg);
+      break;
     case 'presence':
       if (d.online) S.online.add(d.user); else S.online.delete(d.user);
       renderRooms();
@@ -360,6 +364,19 @@ function showTyping(nick) {
 }
 
 /* ---------------- 消息 ---------------- */
+
+/* 服务端退了这条（send_fail，比如选择卡已经被别人答了）：把乐观渲染的那条拿走 */
+function dropOptimistic(temp) {
+  if (!temp) return;
+  for (const rid in S.msgs) {
+    const list = S.msgs[rid];
+    const i = list.findIndex((x) => x.temp === temp);
+    if (i < 0) continue;
+    list.splice(i, 1);
+    if (Number(rid) === S.cur) rerenderMsgs();
+    return;
+  }
+}
 
 function onIncoming(m) {
   const list = S.msgs[m.room] || (S.msgs[m.room] = []);

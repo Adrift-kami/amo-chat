@@ -460,6 +460,37 @@ func (c *Client) onSend(in wsIn) {
 			replyTo = in.ReplyTo
 		}
 	}
+	// 选择卡作答：这条消息引用着某张还开着的卡，且正文正好是卡上某个选项的文字。
+	// 「首答生效」靠条件 UPDATE（claimCard）—— 抢不到就直接告诉客户端这条没发出去；
+	// 抢到了答案消息带 meta{question,label}，卡片 meta 写 picked 并广播 patch（按钮置灰）。
+	if replyTo > 0 && kind == "text" {
+		if card, ok := cardOf(replyTo, in.Room); ok {
+			if optID, matched := cardOptionMatch(replyTo, body); matched {
+				if card.State != "open" || !claimCard(replyTo, c.u.ID) {
+					b, _ := json.Marshal(map[string]any{"t": "send_fail", "temp": in.Temp,
+						"msg": "这张卡已经有人答过了"})
+					c.enqueue(b)
+					return
+				}
+				m, err := insertMessageMeta(in.Room, c.u.ID, kind, body, replyTo,
+					choiceAnswerMeta(card.Question, body), "card")
+				if err != nil {
+					reopenCard(replyTo) // 没存下来就把卡还回去
+					log.Printf("insert message: %v", err)
+					return
+				}
+				setCardAnswerMsgID(replyTo, m.ID)
+				setCardPicked(replyTo, in.Room, optID)
+				m.Nick = c.u.Nickname
+				m.Avatar = c.u.Avatar
+				m.Temp = in.Temp
+				unhideRoom(in.Room)
+				raw, _ := json.Marshal(map[string]any{"t": "msg", "m": m})
+				c.hub.broadcastRoom(in.Room, raw)
+				return
+			}
+		}
+	}
 	// 文件消息带上原始文件名和大小（文件名要清过，别让奇怪字符进库）
 	var fileName string
 	var fileSize int64
