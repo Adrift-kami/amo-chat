@@ -2047,11 +2047,21 @@ def wire_mcp(cmd, parser, base, token):
         return cmd
     url = base.rstrip("/") + "/mcp"
     if parser == "claude":
-        f = os.path.join(tempfile.gettempdir(), "amo-mcp-%d.json" % (abs(hash(token)) % 100000000))
+        # 这个文件里有 agent token：放 ~/.amo/（只给当前用户读写），并清掉旧的
+        d = os.path.join(os.path.expanduser("~"), ".amo")
+        f = os.path.join(d, "mcp-%d.json" % (abs(hash(token)) % 100000000))
         try:
-            with open(f, "w", encoding="utf-8") as fh:
+            os.makedirs(d, exist_ok=True)
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump({"mcpServers": {"amo": {"type": "http", "url": url,
                                                   "headers": {"Authorization": "Bearer " + token}}}}, fh)
+            try:
+                for nm in os.listdir(d):
+                    if nm.startswith("mcp-") and nm.endswith(".json") and os.path.join(d, nm) != f:
+                        os.remove(os.path.join(d, nm))
+            except OSError:
+                pass
             c = list(cmd)
             i = c.index("--output-format") + 2 if "--output-format" in c else 1
             return c[:i] + ["--mcp-config", f] + c[i:]
@@ -2086,12 +2096,18 @@ def do_connect(base, code, cli, workdir):
         "cmd": wire_mcp(cmd, parser, base, tok), "parse": parser,
         "log": os.path.join(os.path.expanduser("~"), ".amo-bridge.log"),
     }
-    with open(BRIDGE_CONFIG, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    # 原子写：先写同目录临时文件再替换；写不进去就直说（token 已经换了，让用户重新生成一枚码）
+    home = os.path.dirname(BRIDGE_CONFIG) or "."
     try:
-        os.chmod(BRIDGE_CONFIG, 0o600)
-    except OSError:
-        pass
+        tmp = BRIDGE_CONFIG + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, BRIDGE_CONFIG)
+    except Exception as e:
+        print("接入码已兑换，但写配置失败：%s: %s\n请回墨聊重新点一次「接入到我的电脑」拿新码再跑。" % (type(e).__name__, e),
+              file=sys.stderr)
+        return 1
     print("接好了：「%s」已绑定到这台电脑（CLI：%s，目录：%s）" % (cfg["name"], label, wd))
     print("配置写在 %s（token 只存本机）；以后直接跑：python examples/agent_bridge.py" % BRIDGE_CONFIG)
     return 0

@@ -23,7 +23,8 @@
 - **MCP 认 agent token**：`/mcp` 先试真人 token 再试 agent token；新增工具 `get_context`（最近消息 + 记忆本）、`remember`（仅 AI）；`send_message` 支持 `thread`
 - 测试：`tests/bridge_connect_test.py` **35 / 35**（接入码一次性/过期/越权/轮换旧 token 失效/心跳状态/ MCP agent token + 新工具 + thread / wire_mcp 两种 CLI 模板 / --connect 真进程写配置）；
   Playwright：面板状态从未接入 → 心跳后「正在回答… · codex · 目录 @主机」实时刷新
-- codex 复审：无独立复审轮次（见下一步 notes：实现按 review 要求仅暴露最小面，`remember` 仅 agent 可调、thread 校验与 WS 同规则）
+- codex 复审 review-062：P1（claude 的 mcp 配置文件含 token 写系统临时目录 → 改放 `~/.amo/mcp-*.json`、0600、清旧）+ P2×3
+  （匿名 /api/bridge/connect 没限流 → 按 IP 10 次/分 429；生成接入码改成唯一约束 + upsert 一行事务；接入后写配置改临时文件原子替换 + 失败明说重来）已修
 
 ## 0.61 - 2026-12-15
 

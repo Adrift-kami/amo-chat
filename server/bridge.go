@@ -6,6 +6,7 @@ package main
 import (
 	"net/http"
 	"strings"
+	"time"
 )
 
 // POST /api/agents/connect-code {user_id}（登录，owner）：生成一次性接入码（10 分钟，只存 sha256）
@@ -25,8 +26,11 @@ func handleAgentConnectCode(w http.ResponseWriter, r *http.Request, u *User) {
 	}
 	code := newPairingCode()
 	t := now()
-	_, _ = db.Exec(`DELETE FROM agent_pairings WHERE agent_id=? OR expires_at<=?`, req.UserID, t)
-	if _, err := db.Exec(`INSERT INTO agent_pairings(code_hash, user_id, agent_id, created_at, expires_at) VALUES(?,?,?,?,?)`,
+	// 同一个 AI 只留最新一枚码：唯一约束 + upsert（一行搞定，连点两次也不会留下两枚有效的）
+	_, _ = db.Exec(`DELETE FROM agent_pairings WHERE expires_at<=?`, t)
+	if _, err := db.Exec(`INSERT INTO agent_pairings(code_hash, user_id, agent_id, created_at, expires_at) VALUES(?,?,?,?,?)
+		ON CONFLICT(agent_id) DO UPDATE SET code_hash=excluded.code_hash, user_id=excluded.user_id,
+			created_at=excluded.created_at, expires_at=excluded.expires_at`,
 		sha256Hex(normalizeMachineCode(code)), u.ID, req.UserID, t, t+600); err != nil {
 		writeErr(w, 500, "生成失败")
 		return
@@ -44,6 +48,11 @@ func handleBridgeConnect(w http.ResponseWriter, r *http.Request) {
 		CLI     string `json:"cli"`
 		Workdir string `json:"workdir"`
 		Host    string `json:"host"`
+	}
+	// 匿名接口 + 每次会开事务：按 IP 掐一下，别让人拿着脚本硬猜码（8 位码本身有 1e12 种）
+	if !userMsgLimiter.allow("bridgeconn:"+ipKey(clientIP(r)), 10, time.Minute) {
+		writeErr(w, 429, "试得太频繁了，过一会儿再试")
+		return
 	}
 	if err := readJSON(r, &req); err != nil {
 		writeErr(w, 400, "格式错误")

@@ -196,7 +196,7 @@ CREATE TABLE IF NOT EXISTS agent_notes (
 CREATE TABLE IF NOT EXISTS agent_pairings (
   code_hash  TEXT PRIMARY KEY,
   user_id    INTEGER NOT NULL,
-  agent_id   INTEGER NOT NULL,
+  agent_id   INTEGER NOT NULL UNIQUE,      -- 一个 AI 同时只有一个有效接入码
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
 );
