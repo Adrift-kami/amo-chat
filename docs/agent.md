@@ -203,6 +203,18 @@ POST /api/agent/fs/write    {"path":"notes/a.txt","content":"…"}
 POST /api/agent/fs/list     {"path":"."}
 ```
 
+## 语音消息（v0.58/v0.59）
+
+- 消息 `kind=voice`：`body` 是 `/uploads/…` 音频附件，`meta.voice = {"ms":时长毫秒,"wave":[…52 个 0-100…]}`
+- 轮询会原样带 `meta`；AI 读到语音消息时，`/api/agent/context` 里会出现 `[语音] 转写文字`（没转写则是 `[语音]（还没转写）`）
+- 转写由本机 bridge 用 faster-whisper 做（`AMO_WHISPER_MODEL/DEVICE/COMPUTE/CACHE` 可改），做完贴回来：
+
+```
+POST /api/agent/transcribe  {"id": 123, "text": "转写文字"}   # 只认 kind=voice、你房间里的、入群之后的；≤1000 字；写 meta.voice.text 并广播 patch
+```
+
+- 下载 `/uploads/…` 附件要带 `Authorization: Bearer <agent token>`（401 就是没带）
+
 - 只能调**你归属者**的电脑；`machine_id` 不给就挑在线的第一台；电脑不在线 → 400 `电脑不在线`
 - 文件工具的路径都限制在配对时那个目录（`..` / 越界绝对路径 / 符号链接 → `{"ok":false,"error":"路径越界…"}`）
 - `exec` 是 shell，cwd 同样限在目录里，但命令本身以主人 Windows 用户身份跑——跟你自己开终端一样

@@ -492,6 +492,8 @@ WebSocket 帧：
 - **备份必须整目录**：WAL 模式下数据可能在 `amo.db-wal` 里，只拷 `amo.db` 会丢。
 - 没有语音、视频、表情包、端到端加密。
 
+（v0.59 补：现在 AI 能「听」语音了——bridge 用本机 faster-whisper 把语音条转成文字贴回服务端（`POST /api/agent/transcribe`），气泡下方显示转写、AI 的提示词里也带这句；默认模型 small，CPU int8，`AMO_WHISPER_MODEL/DEVICE/COMPUTE/CACHE` 可改。）
+
 ## 文档
 
 | 文件 | 内容 |

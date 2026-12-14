@@ -1418,6 +1418,15 @@ function voiceBubble(m) {
   box.appendChild(bars);
   box.appendChild(el('span', 'vdur', fmtVoiceMs(ms || 1000)));
   box.onclick = (e) => { e.stopPropagation(); playVoice(m, box); };
+  // AI 转写出来的文字（服务端 meta.voice.text；没转写就没这行）
+  const vt = (typeof vj.text === 'string') ? vj.text.trim() : '';
+  if (vt) {
+    box.classList.add('hastext');
+    box.appendChild(el('div', 'vtext', vt));
+    box.onclick = null;   // 有文字后整块别当播放键用，播放只认 ▶（不然点文字也想播）
+    const btn2 = btn;
+    btn2.onclick = (e) => { e.stopPropagation(); playVoice(m, box); };
+  }
   return box;
 }
 

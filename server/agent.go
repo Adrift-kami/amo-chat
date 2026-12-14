@@ -230,7 +230,7 @@ func handleAgentContext(w http.ResponseWriter, r *http.Request, u *User) {
 				if m.User == u.ID {
 					who = "你"
 				}
-				body := m.Body
+				body := agentCtxBody(m)
 				if rs := []rune(body); len(rs) > 120 {
 					body = string(rs[:120]) + "…"
 				}
@@ -262,7 +262,7 @@ func handleAgentContext(w http.ResponseWriter, r *http.Request, u *User) {
 				if m.User == u.ID {
 					who = "你"
 				}
-				body := m.Body
+				body := agentCtxBody(m)
 				if rs := []rune(body); len(rs) > 120 {
 					body = string(rs[:120]) + "…"
 				}
@@ -330,6 +330,105 @@ func handleAgentMessages(w http.ResponseWriter, r *http.Request, u *User) {
 }
 
 // GET /api/agent/poll?cursor=&timeout=25 —— 长轮询，有消息就立刻返回
+// voiceTextOf 取语音条上的转写文字（meta.voice.text）；没有/格式怪就返回 ""
+func voiceTextOf(meta string) string {
+	if meta == "" {
+		return ""
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal([]byte(meta), &m) != nil {
+		return ""
+	}
+	var v struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(m["voice"], &v) != nil {
+		return ""
+	}
+	return strings.TrimSpace(v.Text)
+}
+
+// agentCtxBody 给「最近的聊天」用：语音条不是 /uploads/ 地址就是转写文字，AI 才看得懂
+func agentCtxBody(m agentMsg) string {
+	if m.Kind == "voice" {
+		if t := voiceTextOf(m.Meta); t != "" {
+			return "[语音] " + t
+		}
+		return "[语音]（还没转写）"
+	}
+	return m.Body
+}
+
+// handleAgentTranscribe POST /api/agent/transcribe {id, text}
+// bridge 在本地把语音条转成文字后贴回来：只写进 meta.voice.text（不覆盖 meta 里别的字段），
+// 然后把更新后的消息 patch 给房间里的人（气泡下面显示转写小字）。
+// 只有能看到这条语音的 agent（在房间里、且在它入群之后）才能写。
+func handleAgentTranscribe(w http.ResponseWriter, r *http.Request, u *User) {
+	var req struct {
+		ID   int64  `json:"id"`
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID <= 0 {
+		writeErr(w, 400, "参数不对")
+		return
+	}
+	text := strings.TrimSpace(req.Text)
+	// 60 秒语音正常也就两三百字；1000 字（≈3KB）封顶，别让 meta 无限膨胀
+	if rs := []rune(text); len(rs) > 1000 {
+		text = string(rs[:1000])
+	}
+	if text == "" {
+		writeErr(w, 400, "转写是空的")
+		return
+	}
+	_, room, kind, revoked, err := messageOwner(req.ID)
+	if err != nil || kind != "voice" || revoked != 0 {
+		writeErr(w, 404, "没有这条语音")
+		return
+	}
+	if !isMember(room, u.ID) {
+		writeErr(w, 403, "你不在这个房间")
+		return
+	}
+	if req.ID <= joinMsg(room, u.ID) {
+		writeErr(w, 403, "这条语音在你入群之前")
+		return
+	}
+	var rawMeta string
+	if err := db.QueryRow(`SELECT meta FROM messages WHERE id=?`, req.ID).Scan(&rawMeta); err != nil {
+		writeErr(w, 404, "没有这条语音")
+		return
+	}
+	mj := map[string]any{}
+	if json.Unmarshal([]byte(rawMeta), &mj) != nil || mj == nil {
+		mj = map[string]any{}
+	}
+	vj, _ := mj["voice"].(map[string]any)
+	if vj == nil {
+		vj = map[string]any{}
+	}
+	if oldText, _ := vj["text"].(string); oldText == text {
+		writeJSON(w, 200, map[string]any{"ok": true, "text": text})
+		return
+	}
+	vj["text"] = text
+	mj["voice"] = vj
+	nb, err := json.Marshal(mj)
+	if err != nil || len(nb) > 12000 {
+		writeErr(w, 400, "转写太长")
+		return
+	}
+	if _, err := db.Exec(`UPDATE messages SET meta=? WHERE id=? AND kind='voice' AND revoked=0`, string(nb), req.ID); err != nil {
+		writeErr(w, 500, "保存失败")
+		return
+	}
+	if msg, err := messageByID(req.ID); err == nil && msg != nil {
+		raw, _ := json.Marshal(map[string]any{"t": "patch", "m": msg})
+		hub.broadcastRoom(room, raw)
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "text": text})
+}
+
 func handleAgentPoll(w http.ResponseWriter, r *http.Request, u *User) {
 	q := r.URL.Query()
 	cursor, _ := strconv.ParseInt(q.Get("cursor"), 10, 64)

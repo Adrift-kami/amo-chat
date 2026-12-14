@@ -14,8 +14,9 @@
     mine == true            → 自己发的
     role == "agent"         → 别的 AI 发的（防 agent 之间互相触发死循环）
     user != owner_id        → 只有归属者能指挥
-    kind != "text"          → 图片等不管
-    群聊且 body 里没有 @名  → 没叫它就不吭声
+    kind == "voice"         → 先用本机 faster-whisper 转成文字，再当 text 走下面同一套
+    kind 是图片/文件等       → 不管
+    群聊且 body 里没有 @名  → 没叫它就不吭声（语音没法 @：owner 在单 AI 群里发语音当叫它；开了「自主回复」就交给路由）
 
 命令：
     /stop                   → 杀掉这个 agent 当前在跑的子进程（群里写 "@codex /stop"）
@@ -37,6 +38,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -121,6 +123,76 @@ def amo(base, token, path, body=None, timeout=70):
             return {"error": "HTTP %d %s" % (e.code, raw[:120].decode("utf-8", "replace"))}
     except Exception as e:
         return {"error": "%s: %s" % (type(e).__name__, e)}
+
+
+# ---------------------------------------------------------------- 语音转写（本地 faster-whisper）
+
+# 语音条（kind=voice）AI 自己听不懂：bridge 下载附件 → 在本机用 faster-whisper 转成中文 →
+# 把文字贴回服务端（POST /api/agent/transcribe → meta.voice.text）→ 再当普通文字消息走同一条流程。
+# 模型默认 small（和 Hermes 的本地 STT 同一个，缓存在 D:\hf-cache），CPU int8 实测 3 秒语音约 1.4 秒。
+# 换模型/设备：环境变量 AMO_WHISPER_MODEL / AMO_WHISPER_DEVICE / AMO_WHISPER_COMPUTE / AMO_WHISPER_CACHE。
+_WSP = {"model": None, "tried_at": 0.0, "lock": threading.Lock(), "run_lock": threading.Lock()}  # run_lock：多个 agent 线程共用同一份模型要排队
+
+
+def _whisper():
+    """懒加载模型。加载失败（依赖/模型临时不在）不永久拉黑：60 秒后再试一次。"""
+    with _WSP["lock"]:
+        if _WSP["model"] is not None:
+            return _WSP["model"]
+        if _WSP["tried_at"] and time.time() - _WSP["tried_at"] < 60:
+            return None
+        _WSP["tried_at"] = time.time()
+        try:
+            from faster_whisper import WhisperModel
+            name = os.environ.get("AMO_WHISPER_MODEL") or "small"
+            device = os.environ.get("AMO_WHISPER_DEVICE") or "cpu"
+            ct = os.environ.get("AMO_WHISPER_COMPUTE") or ("int8" if device == "cpu" else "float16")
+            cache = os.environ.get("AMO_WHISPER_CACHE") or r"D:\hf-cache"
+            kw = {"download_root": cache} if os.path.isdir(cache) else {}
+            _WSP["model"] = WhisperModel(name, device=device, compute_type=ct, **kw)
+        except Exception as e:
+            print("语音转写暂不可用（稍后自动重试）：%s: %s" % (type(e).__name__, e), file=sys.stderr)
+            _WSP["model"] = None
+        return _WSP["model"]
+
+
+def transcribe_voice(base, url, token=""):
+    """下载语音附件 → 转写中文；任何一步失败都返回 ""（调用方记日志后忽略这条）。
+    附件在 /uploads/ 下面，要带 token 才给下载（401 就说明没带）。"""
+    model = _whisper()
+    if not model or not url:
+        return ""
+    path = ""
+    try:
+        if url.startswith("http"):
+            # 只许从自己的服务器下（不然 token 会被带去别的域名）；服务端本来就只收 /uploads/，这里再兜一层
+            if not url.startswith(base.rstrip("/") + "/uploads/"):
+                return ""
+            full = url
+        else:
+            full = base.rstrip("/") + url
+        suffix = os.path.splitext(urlparse(url).path)[1] or ".webm"
+        hdrs = {"Authorization": "Bearer " + token} if token else {}
+        rq = urllib.request.Request(full, headers=hdrs)
+        with urllib.request.urlopen(rq, timeout=30) as r:
+            data = r.read(12 * 1024 * 1024)          # 语音最多 60 秒，12MB 封顶
+        fd, path = tempfile.mkstemp(suffix=suffix, prefix="amo-voice-")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        with _WSP["run_lock"]:
+            # segments 是惰性迭代器：必须在这里面就消费完，不然锁放开了才开始真推理
+            segs, _info = model.transcribe(path, language="zh", beam_size=1, vad_filter=False)
+            text = "".join(x.text for x in segs).strip()
+        return text
+    except Exception as e:
+        print("语音转写失败：%s: %s" % (type(e).__name__, e), file=sys.stderr)
+        return ""
+    finally:
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- 文本工具
@@ -826,6 +898,61 @@ class Agent:
 
     # ---------- 过滤 + 分发
 
+    def _voice_as_text(self, m):
+        """语音消息 → 返回一条 kind=text、body=转写文字的副本；听不了/不归它听返回 None。
+        谁能让它听（和文字消息同一套逻辑，只是语音没法带 @）：
+          · 私聊：只有 owner（文字也一样）
+          · 群里别人的语音：只在群开了「自主回复」时转写，之后当没 @ 的消息交给路由
+          · 群里 owner 的语音：开了「自主回复」→ 交给路由（候选里也放我自己）；
+            没开 → 群里只有我一个 AI 就当「叫我」，不止一个 AI 就跳过（没法 @ 谁，免得好几个一起抢答）
+        meta.voice.text 已经有了就直接用（别的 AI 或之前转过的），不再重复跑模型。"""
+        is_group = m.get("room_kind") == "group"
+        from_owner = m.get("user") == self.owner_id
+        route_on = bool(self.room_auto_route.get(m.get("room")))
+        addressed = False
+        if not is_group:
+            if not from_owner and m.get("role") != "agent":
+                return None
+        else:
+            others = [x for x in (self.member_brief.get(m.get("room")) or [])
+                      if x.get("role") == "agent" and x.get("id") != self.me_id]
+            if not from_owner and m.get("role") != "agent":
+                if not route_on:
+                    return None
+            elif not route_on:
+                if others:
+                    self.log("[%s]" % self.name,
+                             "语音 %s：群里还有别的 AI，语音没法 @ 人，跳过（开自主回复或私聊我）" % describe(m))
+                    return None
+                addressed = True
+        text = ""
+        try:
+            mj = json.loads(m.get("meta") or "{}")
+            text = str(((mj.get("voice") or {}) if isinstance(mj, dict) else {}).get("text") or "").strip()
+        except Exception:
+            text = ""
+        mid = m.get("id") or 0
+        if not text and mid:
+            for attempt in (1, 2):            # 空结果再试一次：偶尔模型第一遍吐空白
+                text = transcribe_voice(self.base, m.get("body") or "", self.token)
+                if text:
+                    break
+            if text:
+                d = amo(self.base, self.token, "/api/agent/transcribe", {"id": mid, "text": text})
+                if d.get("error"):
+                    self.log("[%s]" % self.name, "转写回传失败：%s" % d["error"])
+        if not text:
+            self.log("[%s]" % self.name, "语音 %s 没听出来（转写为空/不可用），跳过" % describe(m))
+            return None
+        self.log("[%s]" % self.name, "语音 %s → 「%s」" % (describe(m), clip(text, 40)))
+        nm = dict(m)
+        nm["kind"] = "text"
+        nm["body"] = text
+        nm["is_voice"] = True
+        if addressed:
+            nm["_addressed"] = True
+        return nm
+
     def handle(self, msgs):
         for m in msgs:
             mid = m.get("id")
@@ -839,7 +966,12 @@ class Agent:
 
             if m.get("mine"):
                 continue
-            if m.get("kind") != "text":
+            if m.get("kind") == "voice":
+                # 语音条：AI 听不了 → 本地转写（失败/不归它听就跳过这条）
+                m = self._voice_as_text(m)
+                if not m:
+                    continue
+            elif m.get("kind") != "text":
                 continue
             raw_body = (m.get("body") or "").strip()
             if not raw_body:
@@ -943,22 +1075,27 @@ class Agent:
                         hit = tag
                         break
                 if not hit:
-                    # 没被 @ 就不吭声。唯一例外：群选项「自动应答」开着时，由 router 打分决定
-                    # 要不要叫某个 AI 来答（多个候选由模型挑；分数不够就当没人叫）。
-                    # owner 的消息在进handle 时已经提前判过一次（pre_routed），这里别重复判
-                    if not pre_routed:
-                        self._try_route(room, m, raw_body)
-                    continue
-                bare = body.replace(hit, "", 1).strip(" ，,：:、\n")
-                if bare.startswith("/"):
-                    # 指令优先：@全体成员 /new 得真的执行 /new，不能被标注污染成普通任务
-                    body = bare
-                elif hit in ("@全体成员", "@所有人"):
-                    # 「@全体成员」是"叫到群里每个 AI"，不是叫某一个人的名字 ——
-                    # 从正文里摘掉会丢掉"这是对全体说的"这层意思，所以换成标注保留下来。
-                    body = body.replace(hit, "（对群里全体说）", 1).strip(" ，,：:、\n")
-                else:
-                    body = bare
+                    if m.get("_addressed"):
+                        # 语音转写来的：owner 在只有一个 AI 的群里发语音没法 @ 人，当叫我自己
+                        pass
+                    else:
+                        # 没被 @ 就不吭声。唯一例外：群选项「自动应答」开着时，由 router 打分决定
+                        # 要不要叫某个 AI 来答（多个候选由模型挑；分数不够就当没人叫）。
+                        # owner 的消息在进handle 时已经提前判过一次（pre_routed），这里别重复判
+                        if not pre_routed:
+                            self._try_route(room, m, raw_body)
+                        continue
+                if hit:
+                    bare = body.replace(hit, "", 1).strip(" ，,：:、\n")
+                    if bare.startswith("/"):
+                        # 指令优先：@全体成员 /new 得真的执行 /new，不能被标注污染成普通任务
+                        body = bare
+                    elif hit in ("@全体成员", "@所有人"):
+                        # 「@全体成员」是"叫到群里每个 AI"，不是叫某一个人的名字 ——
+                        # 从正文里摘掉会丢掉"这是对全体说的"这层意思，所以换成标注保留下来。
+                        body = body.replace(hit, "（对群里全体说）", 1).strip(" ，,：:、\n")
+                    else:
+                        body = bare
             if body.startswith("/") and m.get("role") == "agent":
                 # agent 之间能 @ 彼此（协作要用），但不能互相发管理指令 ——
                 # 否则任何 agent 一句 "@别人 /stop" 就把别人的活掐了（codex 审出来的）。
@@ -1159,6 +1296,9 @@ class Agent:
                 return
         cands = [x for x in brief
                  if x.get("role") == "agent" and x.get("id") != self.me_id and x.get("nick")]
+        if m.get("is_voice") and m.get("user") == self.owner_id:
+            # 语音没法 @ 人：owner 的语音让路由也能挑到「我自己」（挑中就自己直接答，见 _route_decide_inner）
+            cands = cands + [{"id": self.me_id, "nick": self.nick, "role": "agent"}]
         if not cands:
             return
         # 频率闸：10 分钟内刚 @ 过的同事不进候选（省得模型白挑一个刚叫过的）
@@ -1217,6 +1357,14 @@ class Agent:
         self._route_log(room, m.get("id") or 0, cands, pick if ok else "", score,
                         (reason + "；" if reason else "") + ("" if ok else "未达阈值或已被频率闸过滤"))
         if not ok:
+            return
+        if picked_id == self.me_id:
+            # 路由选中了「我自己」（只有 owner 的语音会走到这）：不用发 @ 消息——自己发的是 mine，不会触发自己
+            self.log("[%s]" % self.name, "路由选中自己 → 直接答 %s" % describe(m))
+            task = dict(m)
+            task["kind"] = "text"
+            task["body"] = m.get("body") or raw_body
+            self.enqueue(task, room)
             return
         self.send(room, "@%s 你来答一下" % pick, reply_to=m.get("id") or 0)
         self._note_ping(room, picked_id)

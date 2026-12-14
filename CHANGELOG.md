@@ -6,6 +6,32 @@
 
 ---
 
+## 0.59 - 2026-12-15
+
+### 语音转写：AI 现在能「听」语音条（本机 faster-whisper → 贴回服务端 → 提示词里带文字）
+
+- 服务端 `server/agent.go` / `db.go` / `main.go`：
+  - 新接口 `POST /api/agent/transcribe {id, text}`（agentAuth）：只认 **kind=voice 且未撤回、你在的房间、在你入群之后**；text trim + 1000 字封顶；
+    只写 `meta.voice.text`（ms/wave 等原样保留），写完 `patch` 广播给房间（网页气泡立刻出现转写小字）；同一文本重复贴不重复广播
+  - `agentCtxBody()`：`/api/agent/context` 的「最近的聊天」里语音条显示为 `[语音] 转写文字`（没转写则 `[语音]（还没转写）`）；
+    `recentMessages` 的 `kind='text'` 放宽为 `IN ('text','voice')`
+- 网页 `app.js` / `style.css`：`meta.voice.text` 非空 → 气泡里波形行下方多一段 `.vtext`（13.5px，可换行，`textContent` 防注入），点文字不触发播放、点 ▶ 才播
+- bridge（`examples/agent_bridge.py`，仍标准库 + 可选 faster-whisper）：
+  - `_whisper()` 懒加载 `WhisperModel`（默认 `small` / `cpu` / `int8` / 缓存 `D:\hf-cache`；`AMO_WHISPER_MODEL/DEVICE/COMPUTE/CACHE` 可改；加载失败 60 秒后可重试）
+  - `transcribe_voice(base, url, token)`：**下载附件要带 Bearer**（`/uploads/` 要登录——第一版没带，401 才发现）；只许从自己服务器的 `/uploads/` 下；
+    临时文件用完删；`run_lock` 串行（segments 是惰性迭代器，必须在锁里消费完）
+  - `_voice_as_text()` 决定听不听（和文字同一套规矩，只是语音没法带 @）：私聊只认 owner；群里别人发的语音只在开「自主回复」时转写后交路由；
+    群里 owner 的语音：开了自主回复 → 交路由（候选里带上自己，路由选中自己就直接自己答，不再发 @ 消息）；
+    没开 → 群里只有我一个 AI 就当「叫我」答（`_addressed` 过 @ 闸），不止一个 AI 就跳过并记日志
+  - 转写空/失败再试一次；`meta.voice.text` 已有就直接用（不重复跑模型）
+- 文档：`docs/agent.md` 加「语音消息」节（含 transcribe 接口）；README「没有语音」那条改成已支持；bridge 头注释同步
+- 测试：`tests/voice_stt_test.py` **23 / 23**（SAPI 合成中文 wav → 上传 → 发语音 → transcribe → patch/不覆盖 ms+wave/落库/context 带 `[语音] …`/
+  401·400·1000 字截断·404·403·真人 token 401·文本消息不能转写 / 真转写含「日程」「开会」3.3s）；`bridge51_test` 28/28；
+  真 bridge 端到端（scratch `e2e_bridge_stt.py`：真 Agent + 假 CLI）私聊 1.3s 回、单 AI 群 owner 语音 1.3s 回，转写已回传入库；网页截图确认转写气泡排版
+- codex 复审 review-059：P1×3（群里非 owner 语音没走路由 / 转写阻塞轮询线程 / 失败永久跳过）+ P2×2（惰性迭代器没罩进锁、失败永久缓存、文档）
+  —— 路由/失败重试/惰性迭代器/文档已修；**同步转写保留**（语音本来就是要答它的，单 agent 线程阻塞几秒可接受，换来的实现简单）
+- 边界：默认 CPU int8（本机 cuda 缺 cublas64_12.dll 加载不了，想让 GPU 跑要设 `AMO_WHISPER_DEVICE=cuda` 并补齐 CUDA/cuDNN 库）
+
 ## 0.58 - 2026-12-15
 
 ### 语音消息（照 agentes ADR 0100 + Edgechat useVoiceRecorder / VoiceMessage.vue 抄）

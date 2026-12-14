@@ -890,7 +890,7 @@ func recentMessages(roomID int64, n int, afterID int64) []agentMsg {
 		FROM messages m
 		JOIN rooms r ON r.id=m.room_id
 		JOIN users u ON u.id=m.user_id
-		WHERE m.room_id=? AND m.kind='text' AND m.revoked=0 AND m.id>?
+		WHERE m.room_id=? AND m.kind IN ('text','voice') AND m.revoked=0 AND m.id>?
 		ORDER BY m.id DESC LIMIT ?`, roomID, afterID, n)
 	if err != nil {
 		return nil

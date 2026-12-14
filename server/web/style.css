@@ -788,7 +788,9 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .choice-bar.expired .choice-exp{color:var(--danger)}
 
 /* ---------------- 语音消息（照 Edgechat VoiceMessage.vue） ---------------- */
-.bubble.voice{position:relative;padding:6px 12px 17px 6px;min-width:152px;max-width:236px}
+.bubble.voice{position:relative;padding:6px 12px 17px 6px;min-width:152px;max-width:250px}
+.vbub.hastext{flex-wrap:wrap}
+.vtext{flex:1 0 100%;font-size:13.5px;line-height:1.38;color:var(--text);opacity:.88;margin:4px 0 0 2px;white-space:pre-wrap;word-break:break-word;cursor:auto}
 .bubble.voice .btime{position:absolute;right:11px;bottom:3px;margin:0;font-size:10.5px}
 .vbub{display:flex;align-items:center;gap:8px;min-width:0;cursor:pointer;user-select:none;-webkit-user-select:none}
 .vplay{width:30px;height:30px;border-radius:50%;border:none;background:var(--accent);color:#fff;font-size:12px;line-height:1;display:flex;align-items:center;justify-content:center;flex:none;padding:0}
