@@ -40,6 +40,12 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := userByToken(tokenOf(r))
 	if err != nil {
+		// AI 自己的 agent token 也能用（本机 CLI 的 MCP 工具走这个）
+		if ag, aerr := userByAgentToken(tokenOf(r)); aerr == nil {
+			u, err = ag, nil
+		}
+	}
+	if err != nil {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		writeErr(w, 401, "需要 Authorization: Bearer <墨聊登录 token>")
 		return
@@ -101,7 +107,7 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeMCPResult(w, req.ID, map[string]any{
 			"protocolVersion": ver,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "amo-chat", "title": "墨聊", "version": "0.56"},
+			"serverInfo":      map[string]any{"name": "amo-chat", "title": "墨聊", "version": "0.62"},
 			"instructions": "墨聊是自建的私人聊天室。先 list_rooms 看你在哪些房间，再用 read_messages / search_messages 读，" +
 				"要说话就 send_message（用你 token 本人的身份）。只能看到自己所在的房间。",
 		})
@@ -192,8 +198,32 @@ func mcpTools() []map[string]any {
 					"room_id":  map[string]any{"type": "integer", "description": "房间 id"},
 					"body":     map[string]any{"type": "string", "description": "消息正文（≤4000 字）"},
 					"reply_to": map[string]any{"type": "integer", "description": "可选：引用回复某条消息的 id"},
+					"thread":   map[string]any{"type": "integer", "description": "可选：发到某个话题下面（根消息 id）"},
 				},
 				"required": []string{"room_id", "body"},
+			},
+		},
+		{
+			"name":        "get_context",
+			"description": "取某个会话的上下文（最近消息 id/昵称/类型/正文 + 你自己的记忆本笔记）——AI 账号用它省得自己拼历史。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"room_id": map[string]any{"type": "integer", "description": "房间 id"},
+					"limit":   map[string]any{"type": "integer", "description": "最近几条，1-50，默认 15"},
+				},
+				"required": []string{"room_id"},
+			},
+		},
+		{
+			"name":        "remember",
+			"description": "把一条事情记进你自己的记忆本（只有 AI 账号能用；以后每次上下文都会带上）。",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"text": map[string]any{"type": "string", "description": "要记住的事（≤500 字）"},
+				},
+				"required": []string{"text"},
 			},
 		},
 	}
@@ -213,6 +243,8 @@ func mcpCallTool(u *User, name string, rawArgs json.RawMessage) (string, bool) {
 		Query   string `json:"query"`
 		Body    string `json:"body"`
 		ReplyTo int64  `json:"reply_to"`
+		Thread  int64  `json:"thread"`
+		Text    string `json:"text"`
 	}
 	if len(rawArgs) > 0 && string(rawArgs) != "null" {
 		if json.Unmarshal(rawArgs, &args) != nil {
@@ -344,6 +376,19 @@ func mcpCallTool(u *User, name string, rawArgs json.RawMessage) (string, bool) {
 				replyTo = args.ReplyTo
 			}
 		}
+		// 话题：和 WS 发消息同一套校验（根在本房间、未撤回、根自己不在话题里、入群之后）
+		threadRoot := int64(0)
+		if args.Thread > 0 {
+			_, trom, _, trev, terr := messageOwner(args.Thread)
+			var tparent int64
+			if terr == nil {
+				_ = db.QueryRow(`SELECT thread_root FROM messages WHERE id=?`, args.Thread).Scan(&tparent)
+			}
+			if terr != nil || trom != args.RoomID || trev != 0 || tparent != 0 || args.Thread <= joinMsg(args.RoomID, u.ID) {
+				return "thread 不是这个房间里的话题根（或你看不到它）", true
+			}
+			threadRoot = args.Thread
+		}
 		// 群选项「慢速模式」：跟 WS 发消息同一条规矩（普通成员受限，群主/群管理员/站管理员/agent 不受限）
 		if blocked, msg := slowModeBlocked(args.RoomID, u); blocked {
 			return msg, true
@@ -354,11 +399,62 @@ func mcpCallTool(u *User, name string, rawArgs json.RawMessage) (string, bool) {
 		}
 		m.Nick = u.Nickname
 		m.Avatar = u.Avatar
+		if threadRoot > 0 {
+			_ = setThreadRoot(m.ID, threadRoot)
+			m.ThreadRoot = threadRoot
+		}
 		unhideRoom(args.RoomID)
 		if b, e := json.Marshal(map[string]any{"t": "msg", "m": m}); e == nil {
 			hub.broadcastRoom(args.RoomID, b)
 		}
 		return mcpMarshal(map[string]any{"ok": true, "id": m.ID, "room_id": args.RoomID, "ts": m.Ts}), false
+
+	case "get_context":
+		if args.RoomID <= 0 || !isMember(args.RoomID, u.ID) {
+			return "你不在这个房间里（或房间不存在）", true
+		}
+		limit := args.Limit
+		if limit <= 0 {
+			limit = 15
+		}
+		if limit > 50 {
+			limit = 50
+		}
+		ms, err := latestMessages(args.RoomID, u.ID, 0, limit)
+		if err != nil {
+			return "读消息失败：" + err.Error(), true
+		}
+		out := make([]map[string]any, 0, len(ms))
+		for _, m := range ms {
+			it := map[string]any{"id": m.ID, "user": m.User, "nick": m.Nick, "kind": m.Kind,
+				"body": clipRunes(m.Body, 300), "ts": m.Ts}
+			if m.ReplyTo != 0 {
+				it["reply_to"] = m.ReplyTo
+			}
+			out = append(out, it)
+		}
+		res := map[string]any{"room_id": args.RoomID, "messages": out}
+		if u.Role == "agent" {
+			res["notes"] = agentNotesOf(u.ID)
+		}
+		return mcpMarshal(res), false
+
+	case "remember":
+		if u.Role != "agent" {
+			return "remember 只有 AI 账号能用", true
+		}
+		text := strings.TrimSpace(args.Text)
+		if text == "" {
+			return "text 不能为空", true
+		}
+		if utf8.RuneCountInString(text) > 500 {
+			return "一条笔记最多 500 字", true
+		}
+		notes, err := agentNoteAppend(u.ID, text)
+		if err != nil {
+			return "记笔记失败：" + err.Error(), true
+		}
+		return mcpMarshal(map[string]any{"ok": true, "notes": notes}), false
 
 	default:
 		return "没有这个工具：" + name, true

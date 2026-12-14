@@ -733,6 +733,7 @@ func handleMyAgents(w http.ResponseWriter, r *http.Request, u *User) {
 	for _, a := range ags {
 		b := agentBrief(a)
 		b["notes"] = agentNotesOf(a.ID)
+		b["bridge"] = agentBridgeOf(a.ID) // 接入状态：在线/正在回答、哪个 CLI、哪个目录（没接过就是 nil）
 		out = append(out, b)
 	}
 	writeJSON(w, 200, map[string]any{"agents": out})

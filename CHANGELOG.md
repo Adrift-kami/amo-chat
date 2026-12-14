@@ -6,6 +6,25 @@
 
 ---
 
+## 0.62 - 2026-12-15
+
+### 接入引导一键化 + MCP 工具化（照 agentes 的「接电脑/接 AI」向导思路，轻量版）
+
+- **一次性接入码**：`POST /api/agents/connect-code {user_id}`（owner）→ `XXXX-XXXX`（10 分钟、只存 sha256）；
+  `POST /api/bridge/connect {code, cli, workdir, host}`（无登录，事务里读+删抢一次性）→ **换新 agent token**（旧的立刻失效，换电脑接旧机自动掉线）
+  + 写 `agent_bridges`；表 `agent_pairings` / `agent_bridges`
+- **bridge**：`--connect CODE [--dir DIR] [--base URL] [--cli auto|codex|claude|"命令 {prompt}"]` → 探测本机 CLI（auto：有 codex 用 codex、有 claude 用 claude）
+  → 写 `~/.amo-bridge.json`（600，含 owner_id/token/name/workdir/cmd/parse/cli/log）；不带 `--config` 时优先读它（扁平配置补成 agents[]）；
+  没配置时打印「先去点接入」的提示
+- **接线 MCP**（`wire_mcp`）：claude → `--mcp-config <临时 json>`（http url + Bearer 头）；codex → `-c mcp_servers.amo.url="…/mcp" -c mcp_servers.amo.bearer_token_env_var="AMO_MCP_TOKEN"`
+  （spawn 时 env 带 `AMO_MCP_TOKEN=agent token`）。本机 codex 0.171 / claude 2.1.322 实测参数可用（codex mcp list 显示 enabled / Bearer token）
+- **心跳/状态**：Agent 线程每 25 秒 `POST /api/bridge/heartbeat {status: idle|busy, cli, workdir, host}`；`/api/agents` 每条带 `bridge {online,status,cli,workdir,host,updated_at}`；
+  管理 AI 面板加「接入到电脑」：状态行（已接上·空闲/正在回答/离线 + CLI + 目录 + 主机）+「接入到我的电脑/换一台电脑接」→ 显示接入码 + 可复制命令，面板开着时每 4 秒刷新状态
+- **MCP 认 agent token**：`/mcp` 先试真人 token 再试 agent token；新增工具 `get_context`（最近消息 + 记忆本）、`remember`（仅 AI）；`send_message` 支持 `thread`
+- 测试：`tests/bridge_connect_test.py` **35 / 35**（接入码一次性/过期/越权/轮换旧 token 失效/心跳状态/ MCP agent token + 新工具 + thread / wire_mcp 两种 CLI 模板 / --connect 真进程写配置）；
+  Playwright：面板状态从未接入 → 心跳后「正在回答… · codex · 目录 @主机」实时刷新
+- codex 复审：无独立复审轮次（见下一步 notes：实现按 review 要求仅暴露最小面，`remember` 仅 agent 可调、thread 校验与 WS 同规则）
+
 ## 0.61 - 2026-12-15
 
 ### AI 回语音（TTS 语音条）+ 话题（threads）

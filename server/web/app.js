@@ -1877,6 +1877,7 @@ $('#sheet').onclick = (e) => { if (e.target.id === 'sheet') closeSheet(); };
 
 function closeSheet() {
   S.sheetKind = '';
+  clearInterval(agPollTimer);
   if (S.threadView && S.threadView._sheetClosed !== true) S.threadView = null;
   $('#sheet').classList.add('hidden');
   $('#sheetFoot').innerHTML = '';
@@ -2441,6 +2442,53 @@ function openAgentDetail(ag) {
   };
   rn.appendChild(saveN);
   body.appendChild(rn);
+
+  // 接入状态（v0.62）：bridge 每 25 秒心跳上报；没接过就是「还没接上」
+  body.appendChild(el('div', 'sheet-sec', '接入到电脑'));
+  const stBox = el('div', 'token-box');
+  stBox.id = 'agBridgeBox';
+  paintBridgeBox(stBox, ag.bridge);
+  body.appendChild(stBox);
+  const connRow = el('div', 'sheet-actions');
+  const cb = el('button', 'ghost', ag.bridge ? '换一台电脑接' : '接入到我的电脑');
+  cb.onclick = async () => {
+    try {
+      const d = await api('/api/agents/connect-code', { method: 'POST', body: { user_id: ag.id } });
+      const cmd2 = 'python examples/agent_bridge.py --connect ' + d.code + ' --dir "D:\\amo-work" --base ' + location.origin;
+      const box = el('div');
+      box.appendChild(el('div', 'empty-sm',
+        '接入码 ' + Math.ceil((d.expires_at - Date.now() / 1000) / 60) + ' 分钟内有效、只能用一次（用掉后旧电脑的 token 会失效）。在要跑 AI 的那台电脑上、bridge 所在目录跑：'));
+      const pre = document.createElement('pre');
+      pre.className = 'prompt-box';
+      pre.style.maxHeight = '130px';
+      pre.textContent = cmd2;
+      box.appendChild(pre);
+      box.appendChild(el('div', 'empty-sm', '--dir 是白名单根目录，按你的改；本机有 codex / claude 会自动认。跑完它会自己写配置，以后直接 python examples/agent_bridge.py 就行。'));
+      const row2 = el('div', 'sheet-actions');
+      const cp = el('button', 'ghost', '复制命令');
+      cp.onclick = async () => { try { await navigator.clipboard.writeText(cmd2); toast('已复制'); } catch (e) { toast('复制失败，长按选中'); } };
+      row2.appendChild(cp);
+      box.appendChild(row2);
+      box.id = 'agConnBox';
+      const prev = $('#agConnBox');
+      if (prev) prev.remove();
+      body.insertBefore(box, connRow);
+      toast('接入码已生成');
+    } catch (e) { toast(e.message); }
+  };
+  connRow.appendChild(cb);
+  body.appendChild(connRow);
+
+  // 面板开着时每 4 秒看一眼状态（bridge 接上/在忙/掉线会自己变）
+  clearInterval(agPollTimer);
+  agPollTimer = setInterval(async () => {
+    if (S.sheetKind !== 'agent-detail' || $('#sheet').classList.contains('hidden')) { clearInterval(agPollTimer); return; }
+    try {
+      const d = await api('/api/agents');
+      const cur = (d.agents || []).find((x) => x.id === ag.id);
+      if (cur) paintBridgeBox($('#agBridgeBox'), cur.bridge);
+    } catch (e) {}
+  }, 4000);
 
   body.appendChild(el('div', 'sheet-sec', 'TOKEN'));
   const tokBox = el('div', 'token-box', ag.token_hint ? ag.token_hint + '（完整 token 只在创建或换的时候显示一次）' : '（还没有 token）');
@@ -3408,6 +3456,16 @@ async function openMachinesSheet() {
   closeMeMenu();
   S.sheetKind = 'machines';
   await drawMachinesSheet();
+}
+
+let agPollTimer = 0;
+
+function paintBridgeBox(elx, b) {
+  if (!elx) return;
+  if (!b) { elx.textContent = '还没接上。点下面按钮生成接入码，在电脑上跑一条命令就行。'; return; }
+  const when = b.online ? '' : '（' + fmtAgo(b.updated_at) + '停的）';
+  elx.textContent = (b.online ? (b.status === 'busy' ? '正在回答…' : '已接上 · 空闲') : '离线' + when)
+    + (b.cli ? ' · ' + b.cli : '') + (b.workdir ? ' · ' + b.workdir : '') + (b.host ? ' @' + b.host : '');
 }
 
 function fmtAgo(ts) {

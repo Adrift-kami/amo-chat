@@ -226,6 +226,9 @@ func main() {
 	mux.HandleFunc("GET /api/agent/notes", agentAuth(handleAgentNotes))
 	mux.HandleFunc("POST /api/agent/notes", agentAuth(handleAgentNotes))
 	mux.HandleFunc("POST /api/agents/notes", auth(handleSetAgentNotes))
+	mux.HandleFunc("POST /api/agents/connect-code", auth(handleAgentConnectCode))
+	mux.HandleFunc("POST /api/bridge/connect", handleBridgeConnect)
+	mux.HandleFunc("POST /api/bridge/heartbeat", agentAuth(handleBridgeHeartbeat))
 
 	// 我的 AI 助手（谁都能建，建出来的只有自己能看见能用）
 	mux.HandleFunc("GET /api/agents", auth(handleMyAgents))
@@ -254,7 +257,7 @@ func main() {
 	mux.HandleFunc("POST /api/profile", auth(handleProfile))
 	mux.HandleFunc("POST /api/style", auth(handleSetStyle))
 	mux.HandleFunc("GET /ws", handleWS)
-	mux.HandleFunc("/mcp", handleMCP)	// MCP server（无状态 Streamable HTTP，见 mcp.go）
+	mux.HandleFunc("/mcp", handleMCP) // MCP server（无状态 Streamable HTTP，见 mcp.go）
 
 	up := filepath.Join(*dataDir, "uploads")
 	// 附件必须带身份：/<uploads/...> 是普通用户内容，不能匿名可取。

@@ -490,6 +490,7 @@ class Agent:
         self.base = base
         self.owner_id = owner_id
         self.log = log
+        self.cli_label = str(cfg.get("cli") or "")   # 管理面板上显示的「用的哪个命令行」
 
         self.tags = ["@" + self.name, "@全体成员", "@所有人"]
         self.nick = self.name
@@ -767,8 +768,11 @@ class Agent:
         return [exe] + argv[1:]
 
     def spawn(self, full):
+        env = dict(os.environ)
+        if self.token:
+            env["AMO_MCP_TOKEN"] = self.token     # codex 的 mcp_servers.amo.bearer_token_env_var 读它
         kw = dict(cwd=self.workdir or None, stdin=subprocess.DEVNULL,
-                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
         if os.name != "nt":
             kw["start_new_session"] = True
         try:
@@ -1740,8 +1744,20 @@ class Agent:
                          name="poll-" + self.name).start()
         threading.Thread(target=self.worker, daemon=True, name="work-" + self.name).start()
         threading.Thread(target=self.sweep_loop, daemon=True, name="sweep-" + self.name).start()
+        threading.Thread(target=self._heartbeat_loop, daemon=True, name="hb-" + self.name).start()
         ready.wait(70)
         return True
+
+    def _heartbeat_loop(self):
+        """每 25 秒上报：在线 / 正在回答（busy）、用的哪个 CLI、工作目录——管理 AI 面板里看得见。"""
+        while True:
+            try:
+                st = "busy" if self.proc is not None else "idle"
+                amo(self.base, self.token, "/api/bridge/heartbeat",
+                    {"status": st, "cli": self.cli_label, "workdir": self.workdir, "host": socket.gethostname()}, timeout=10)
+            except Exception:
+                pass
+            time.sleep(25)
 
 
 def describe(m):
@@ -2000,6 +2016,87 @@ class MachineRunner(threading.Thread):
 RUNNER_CONFIG = os.path.join(os.path.expanduser("~"), ".amo-runner.json")
 
 
+BRIDGE_CONFIG = os.path.join(os.path.expanduser("~"), ".amo-bridge.json")
+
+
+def cli_preset(name):
+    """--cli 的值 → (命令行模板, 解析器, 显示名)。没写/auto：本机有 codex 用 codex，有 claude 用 claude。"""
+    n = (name or "").strip()
+    if n in ("", "auto"):
+        if shutil.which("codex"):
+            n = "codex"
+        elif shutil.which("claude"):
+            n = "claude"
+        else:
+            return None, "", ""
+    low = n.lower()
+    if low == "codex":
+        return (["codex", "exec", "--json", "--skip-git-repo-check",
+                 "--dangerously-bypass-approvals-and-sandbox", "-C", "{workdir}", "{prompt}"], "codex", "codex")
+    if low == "claude":
+        return (["claude", "-p", "--output-format", "json", "--dangerously-skip-permissions", "{prompt}"], "claude", "claude")
+    parts = shlex.split(n)
+    if not any("{prompt}" in x for x in parts):
+        parts.append("{prompt}")
+    return (parts, "auto", clip(n, 30))
+
+
+def wire_mcp(cmd, parser, base, token):
+    """给 CLI 配上墨聊 MCP 工具（base/mcp + agent token）：claude 用 --mcp-config 文件，codex 用 -c 覆盖。"""
+    if not base or not token:
+        return cmd
+    url = base.rstrip("/") + "/mcp"
+    if parser == "claude":
+        f = os.path.join(tempfile.gettempdir(), "amo-mcp-%d.json" % (abs(hash(token)) % 100000000))
+        try:
+            with open(f, "w", encoding="utf-8") as fh:
+                json.dump({"mcpServers": {"amo": {"type": "http", "url": url,
+                                                  "headers": {"Authorization": "Bearer " + token}}}}, fh)
+            c = list(cmd)
+            i = c.index("--output-format") + 2 if "--output-format" in c else 1
+            return c[:i] + ["--mcp-config", f] + c[i:]
+        except Exception as e:
+            print("写 claude 的 mcp 配置失败（不影响聊天）：%s" % e, file=sys.stderr)
+            return cmd
+    if parser == "codex":
+        c = list(cmd)
+        k = c.index("{prompt}") if "{prompt}" in c else len(c)
+        return c[:k] + ["-c", 'mcp_servers.amo.url="%s"' % url,
+                        "-c", 'mcp_servers.amo.bearer_token_env_var="AMO_MCP_TOKEN"'] + c[k:]
+    return cmd
+
+
+def do_connect(base, code, cli, workdir):
+    """墨聊「接入到我的电脑」的一次性接入码 → 换 agent token → 写 ~/.amo-bridge.json（不用手写配置）。"""
+    base = (base or "https://118.31.4.118").rstrip("/")
+    cmd, parser, label = cli_preset(cli)
+    if not cmd:
+        print("没找到 codex / claude。用 --cli 指定你的命令行，比如：--cli \"hermes run\" 或 --cli auto", file=sys.stderr)
+        return 1
+    wd = os.path.abspath(workdir or os.getcwd())
+    r = amo(base, "", "/api/bridge/connect", {"code": code, "cli": label, "workdir": wd,
+                                              "host": socket.gethostname()}, timeout=20)
+    if r.get("error") or not r.get("token"):
+        print("接入失败：%s" % (r.get("error") or "服务器没给 token"), file=sys.stderr)
+        return 1
+    tok = r["token"]
+    cfg = {
+        "base": base, "owner_id": int(r.get("owner_id") or 0), "agent_id": r.get("agent_id"),
+        "name": r.get("nickname") or "AI", "token": tok, "workdir": wd, "cli": label,
+        "cmd": wire_mcp(cmd, parser, base, tok), "parse": parser,
+        "log": os.path.join(os.path.expanduser("~"), ".amo-bridge.log"),
+    }
+    with open(BRIDGE_CONFIG, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(BRIDGE_CONFIG, 0o600)
+    except OSError:
+        pass
+    print("接好了：「%s」已绑定到这台电脑（CLI：%s，目录：%s）" % (cfg["name"], label, wd))
+    print("配置写在 %s（token 只存本机）；以后直接跑：python examples/agent_bridge.py" % BRIDGE_CONFIG)
+    return 0
+
+
 def do_pair(base, code, workdir):
     """用墨聊里生成的配对码换这台电脑的 token，存到 ~/.amo-runner.json。"""
     base = (base or "").rstrip("/")
@@ -2029,7 +2126,9 @@ def do_pair(base, code, workdir):
 
 def main():
     ap = argparse.ArgumentParser(description="墨聊 · 本机 agent 桥")
-    ap.add_argument("--config", default="examples/bridge.example.json", help="配置文件")
+    ap.add_argument("--config", default="", help="配置文件（不给就读 ~/.amo-bridge.json，再不行读 examples/bridge.example.json）")
+    ap.add_argument("--connect", default="", help="用墨聊「管理 AI → 接入到我的电脑」的一次性接入码自动配置（不用手写 json）")
+    ap.add_argument("--cli", default="auto", help="--connect 用哪个命令行：auto（找 codex/claude）/ codex / claude / 任意命令")
     ap.add_argument("--only", default="", help="只跑其中几个 agent（逗号分隔）")
     ap.add_argument("--base", default="", help="覆盖配置里的 base")
     ap.add_argument("--owner", type=int, default=0, help="覆盖配置里的 owner_id")
@@ -2040,13 +2139,31 @@ def main():
 
     if args.pair:
         return do_pair(args.base, args.pair, args.dir)
+    if args.connect:
+        return do_connect(args.base, args.connect, args.cli, args.dir)
 
+    cfg_path = args.config
+    if not cfg_path:
+        if os.path.exists(BRIDGE_CONFIG):
+            cfg_path = BRIDGE_CONFIG
+        else:
+            cfg_path = "examples/bridge.example.json"
+            if not os.path.exists(cfg_path):
+                print("还没有配置。先在墨聊里「管理 AI → 接入到我的电脑」拿一次性接入码，然后跑：\n"
+                      "  python examples/agent_bridge.py --connect XXXX-XXXX --base https://118.31.4.118", file=sys.stderr)
+                return 1
     try:
-        cfg = json.load(open(args.config, encoding="utf-8"))
-        cfg["_config_path"] = os.path.abspath(args.config)   # 给 /new 的落盘定位用
+        cfg = json.load(open(cfg_path, encoding="utf-8"))
+        cfg["_config_path"] = os.path.abspath(cfg_path)   # 给 /new 的落盘定位用
     except Exception as e:
-        print("读配置失败 %s: %s" % (args.config, e), file=sys.stderr)
+        print("读配置失败 %s: %s" % (cfg_path, e), file=sys.stderr)
         return 1
+    # 接引导写的 ~/.amo-bridge.json：单个 AI 的扁平配置 → 补成 agents[] 走同一条路
+    if not cfg.get("agents") and cfg.get("token"):
+        cfg["agents"] = [{"token": cfg.get("token"), "name": cfg.get("name") or "AI",
+                          "workdir": cfg.get("workdir") or os.getcwd(), "cmd": cfg.get("cmd") or [],
+                          "parse": cfg.get("parse") or "auto", "cli": cfg.get("cli") or ""}]
+        cfg.setdefault("log", os.path.join(os.path.expanduser("~"), ".amo-bridge.log"))
 
     base = (args.base or cfg.get("base") or "http://127.0.0.1:8443").rstrip("/")
     owner_id = args.owner or int(cfg.get("owner_id") or 0)

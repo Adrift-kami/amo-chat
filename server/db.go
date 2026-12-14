@@ -192,6 +192,22 @@ CREATE TABLE IF NOT EXISTS agent_notes (
   content    TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL DEFAULT 0
 );
+-- 接入引导（v0.62）：一次性接入码 + bridge 上报的在线状态
+CREATE TABLE IF NOT EXISTS agent_pairings (
+  code_hash  TEXT PRIMARY KEY,
+  user_id    INTEGER NOT NULL,
+  agent_id   INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_bridges (
+  agent_id   INTEGER PRIMARY KEY,
+  status     TEXT NOT NULL DEFAULT '',     -- idle | busy
+  cli        TEXT NOT NULL DEFAULT '',
+  workdir    TEXT NOT NULL DEFAULT '',
+  host       TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
 `
 
 // ---- 模型 ----
