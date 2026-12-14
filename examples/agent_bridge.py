@@ -57,10 +57,14 @@ if sys.stderr is None:
 ASK_RE = re.compile(r"\[\[ASK\]\]\s*(.+)")
 # 选择卡协议：模型想让对方从几个选项里挑一个，单独输出一行 `[[CHOICE]] 问题 | 选项1 | 选项2`
 CHOICE_RE = re.compile(r"\[\[CHOICE\]\]\s*(.+)")
+# 记忆本协议：模型想让「以后的自己」记住什么（主人偏好/教训/约定），单独输出一行 `[[REMEMBER]] 内容`；
+# bridge 抠出来存到服务端（/api/agent/notes），不发给对方，以后每次 context 的 prompt_hint 都会带上。
+REMEMBER_RE = re.compile(r"\[\[REMEMBER\]\][ \t]*(\S.*)")  # 只吃同一行的内容：光写个标记不能把下一行吞成笔记
 APPROVAL_HINT = ("（要做不可逆操作——删文件/覆盖/git reset——先单独输出一行："
                  "[[ASK]] 要做什么 | 允许 | 拒绝，然后停下等我确认；"
                  "要让人在几个选项里挑一个，就单独一行 [[CHOICE]] 问题 | 选项1 | 选项2，然后停下；"
-                 "其余情况别写这两行。）")
+                 "要长期记住一件事（主人的偏好、教训、约定），单独一行 [[REMEMBER]] 内容（不会发给对方，存进你的笔记，以后每次都会带上）；"
+                 "其余情况别写这几行。）")
 
 SPLIT = 3800       # 服务端 maxBodyLen = 4000 字符（rune），切分留点余量
 POLL_TIMEOUT = 25  # 长轮询挂多久（服务端上限 55）
@@ -809,6 +813,9 @@ class Agent:
             self.fail(room, m, "没拿到回答（%s）" % reason, m.get("id") or 0)
             return
 
+        # 记忆本协议：[[REMEMBER]] 行存进笔记，从回答里抠掉（先于 ASK/CHOICE 处理，免得占正文）
+        answer = self._take_remember(answer)
+
         # 审批协议：输出里有 [[ASK]] 就不直接执行，先让人点头
         ask = ASK_RE.search(answer)
         ch = CHOICE_RE.search(answer)
@@ -897,6 +904,20 @@ class Agent:
                 self.log("[%s]" % self.name, "内部错误 %s: %s" % (type(e).__name__, e))
 
     # ---------- 过滤 + 分发
+
+    def _take_remember(self, answer):
+        """抠出所有 [[REMEMBER]] 行 → POST /api/agent/notes；返回去掉这些行的正文。"""
+        rem = [x.strip() for x in REMEMBER_RE.findall(answer or "") if x.strip()]
+        if not rem:
+            return answer
+        for t in rem[:5]:
+            d = amo(self.base, self.token, "/api/agent/notes", {"text": t[:500], "mode": "append"})
+            if d.get("error"):
+                self.log("[%s]" % self.name, "记笔记失败：%s" % d["error"])
+            else:
+                self.log("[%s]" % self.name, "记下：%s" % clip(t, 40))
+        out = chr(10).join(ln for ln in (answer or "").splitlines() if not REMEMBER_RE.search(ln)).strip()
+        return out or "（记下了）"
 
     def _voice_as_text(self, m):
         """语音消息 → 返回一条 kind=text、body=转写文字的副本；听不了/不归它听返回 None。

@@ -286,6 +286,39 @@ function enter(d) {
   refreshMomentUnread();
   renderRooms();
   connectWS();
+  setTimeout(handleDeepLink, 350);   // ?c=<房间>&m=<消息>：永久链接打开后定位到那条
+}
+
+/* 永久链接：?c=房间id&m=消息id → 打开房间并把那条滚到中间闪一下；消息不在最近 50 条里就拉 around 补 */
+async function handleDeepLink() {
+  const sp = new URLSearchParams(location.search);
+  const c = parseInt(sp.get('c') || '0', 10);
+  const m = parseInt(sp.get('m') || '0', 10);
+  if (!c || !m) return;
+  try { history.replaceState(null, '', location.pathname); } catch (e) {}
+  await openLink(c, m);
+}
+
+async function openLink(roomId, msgId) {
+  try {
+    await openRoom(roomId);
+  } catch (e) { toast('打不开这个会话'); return; }
+  const list = S.msgs[roomId] || [];
+  if (!list.some((x) => x.id === msgId)) {
+    try {
+      const d = await api('/api/messages?room=' + roomId + '&around=' + msgId);
+      const got = d.messages || [];
+      // 就用「围绕目标这一整段」当缓存：别和原来那 50 条拼，两段中间缺的那截会被看成连着的历史
+      S.msgs[roomId] = got;
+      S.loaded[roomId] = true;
+      if (S.cur === roomId) rerenderMsgs();
+    } catch (e) {}
+  }
+  setTimeout(() => jumpToMessage(msgId), 150);
+}
+
+function msgLink(m) {
+  return location.origin + '/?c=' + m.room + '&m=' + m.id;
 }
 
 /* ---------------- WebSocket ---------------- */
@@ -378,6 +411,10 @@ function handleEvent(d) {
         updateChatHead();
         if (S.sheetKind === 'members' && !$('#sheet').classList.contains('hidden')) $('#btnMembers').click();
       });
+      break;
+    case 'machine_notice':    // 我的电脑真的断了 / 真的回来了（服务端去过抖）
+      toast('你的电脑「' + (d.name || '') + '」' + (d.online ? '上线了' : '离线了'));
+      if (S.sheetKind === 'machines' && !$('#sheet').classList.contains('hidden')) drawMachinesSheet();
       break;
     case 'machine':           // 我的电脑上线/下线
       if (d.online) machinesPair = null;   // 配对码用掉了，别再显示
@@ -2249,6 +2286,31 @@ function openAgentDetail(ag) {
   body.appendChild(fp);
   body.appendChild(el('div', 'empty-sm', '设定最多 2000 个字。导出 AI 包时会跟着走。'));
 
+  // 记忆本：它自己用 [[REMEMBER]] 记的（服务端存，prompt_hint 每次带上），主人能看/改/清空
+  body.appendChild(el('div', 'sheet-sec', '记忆本'));
+  const fn = el('div', 'field');
+  fn.appendChild(el('div', '', '它自己记下的（每次回答都会带上；让它「记一下…」就会往这里加）'));
+  const tan = document.createElement('textarea');
+  tan.value = ag.notes || '';
+  tan.maxLength = 4000;
+  tan.rows = 4;
+  tan.placeholder = '还没有笔记';
+  fn.appendChild(tan);
+  body.appendChild(fn);
+  const rn = el('div', 'sheet-actions');
+  const saveN = el('button', 'ghost', '保存笔记');
+  saveN.onclick = async () => {
+    try {
+      const d = await api('/api/agents/notes', { method: 'POST', body: { user_id: ag.id, notes: tan.value } });
+      ag.notes = d.notes || '';
+      tan.value = ag.notes;
+      toast('笔记存好了');
+      refreshAgents();
+    } catch (e) { toast(e.message); }
+  };
+  rn.appendChild(saveN);
+  body.appendChild(rn);
+
   body.appendChild(el('div', 'sheet-sec', 'TOKEN'));
   const tokBox = el('div', 'token-box', ag.token_hint ? ag.token_hint + '（完整 token 只在创建或换的时候显示一次）' : '（还没有 token）');
   body.appendChild(tokBox);
@@ -2809,6 +2871,7 @@ function openMsgMenu(m, x, y) {
   };
   if (!m.revoked) add('↩', '回复', false, () => setReply(m));
   if (!m.revoked && m.kind === 'text') add('⧉', '复制', false, () => copyText(m.body));
+  if (!m.revoked && m.id) add('🔗', '复制链接', false, () => copyText(msgLink(m)));
   if (!m.revoked && mine && m.kind === 'text') add('✎', '编辑', false, () => startEdit(m));
   if (!m.revoked && mine) add('⌫', '撤回', true, () => doRevoke(m));
   if (!menu.children.length) return;
@@ -2929,10 +2992,17 @@ async function openSearch(q) {
   const body = el('div');
   body.appendChild(el('div', 'empty', '搜索中…'));
   openSheet(`搜“${q}”`, body);
+  const tipText = '过滤：from:昵称　in:群名　has:image|file|voice　可以和关键词一起写，比如 from:小墨 has:image';
+  const addTip = () => {
+    const t = el('div', 'empty-sm', tipText);
+    t.style.margin = '0 0 8px';
+    body.appendChild(t);
+  };
   try {
     const d = await api('/api/search?q=' + encodeURIComponent(q));
     const hits = d.hits || [];
     body.innerHTML = '';
+    addTip();
     if (!hits.length) { body.appendChild(el('div', 'empty', '没找到相关消息')); return; }
     for (const h of hits) {
       const row = el('div', 'hit');
@@ -2941,7 +3011,7 @@ async function openSearch(q) {
       if (h.room_kind !== 'dm') top.appendChild(el('span', '', h.nick));
       top.appendChild(el('span', '', fmtTime(h.ts)));
       row.appendChild(top);
-      row.appendChild(el('div', 'hit-body', h.kind === 'image' ? '[图片]' : h.body));
+      row.appendChild(el('div', 'hit-body', h.kind === 'image' ? '[图片]' : h.kind === 'voice' ? '[语音]' : h.body));
       row.onclick = async () => {
         $('#sheet').classList.add('hidden');
         if (S.cur !== h.room) await openRoom(h.room);
@@ -3289,6 +3359,144 @@ async function drawMachinesSheet() {
   openSheet('我的电脑', body);
   S.sheetKind = 'machines';
 }
+
+/* ---------------- 定时活（routines）：到点服务端以我的身份往房间发一句话 ---------------- */
+
+function openRoutinesSheet() {
+  closeMeMenu();
+  S.sheetKind = 'routines';
+  drawRoutinesSheet();
+}
+
+function routineWhenText(r) {
+  return r.sched_kind === 'daily' ? '每天 ' + r.sched_time : '每 ' + r.sched_min + ' 分钟';
+}
+
+function routineNextText(r) {
+  if (!r.enabled) return '已暂停';
+  const left = Math.max(0, r.next_at - Math.floor(Date.now() / 1000));
+  if (left < 3600) return '下次 ' + Math.max(1, Math.round(left / 60)) + ' 分钟后';
+  return '下次 ' + Math.round(left / 3600) + ' 小时后';
+}
+
+async function drawRoutinesSheet() {
+  const body = el('div');
+  body.appendChild(el('div', 'empty-sm',
+    '到点服务端会以你的身份往那个房间发一条普通消息：「每天 8:00　@小墨 给我发今天的重点」。'
+    + '在群里记得 @ AI（或开群的「自主回复」），它才会接活。'));
+
+  let list = [];
+  try {
+    const d = await api('/api/routines');
+    list = d.routines || [];
+  } catch (e) { toast(e.message); }
+
+  body.appendChild(el('div', 'sheet-sec', `我的定时活（${list.length}）`));
+  if (!list.length) body.appendChild(el('div', 'empty-sm', '还没有。'));
+  for (const rt of list) {
+    const row = el('div', 'pick');
+    const info = el('div', 'pick-info');
+    const nm = el('div', 'pick-name', rt.title + '  ');
+    nm.appendChild(el('span', 'tag' + (rt.enabled ? '' : ' ai'), rt.enabled ? '开着' : '暂停'));
+    info.appendChild(nm);
+    info.appendChild(el('div', 'sub', routineWhenText(rt) + ' · ' + (rt.room_name || '（房间没了）') + ' · ' + routineNextText(rt)));
+    info.appendChild(el('div', 'sub', rt.prompt));
+    row.appendChild(info);
+    row.appendChild(miniBtn(rt.enabled ? '暂停' : '启用', '', async () => {
+      try {
+        await api('/api/routines', { method: 'POST', body: {
+          id: rt.id, room_id: rt.room_id, title: rt.title, prompt: rt.prompt,
+          sched_kind: rt.sched_kind, sched_time: rt.sched_time, sched_min: rt.sched_min, enabled: !rt.enabled,
+        } });
+        drawRoutinesSheet();
+      } catch (e) { toast(e.message); }
+    }));
+    row.appendChild(miniBtn('删除', '', async () => {
+      if (!window.confirm('删掉「' + rt.title + '」？')) return;
+      try {
+        await api('/api/routines/delete', { method: 'POST', body: { id: rt.id } });
+        drawRoutinesSheet();
+      } catch (e) { toast(e.message); }
+    }));
+    body.appendChild(row);
+  }
+
+  // 新建
+  body.appendChild(el('div', 'sheet-sec', '新建定时活'));
+  const fRoom = el('div', 'field');
+  fRoom.appendChild(el('div', '', '发到哪个会话'));
+  const sel = document.createElement('select');
+  for (const r of (S.rooms || [])) {
+    if (r.kind === 'group') {
+      const o = document.createElement('option');
+      o.value = r.id;
+      o.textContent = '群：' + r.name;
+      sel.appendChild(o);
+    }
+  }
+  const ot_ = document.createElement('option');
+  ot_.value = '0';
+  ot_.textContent = '（挑一个群）';
+  sel.insertBefore(ot_, sel.firstChild);
+  sel.value = '0';
+  fRoom.appendChild(sel);
+  body.appendChild(fRoom);
+
+  const fWhen = el('div', 'field');
+  fWhen.appendChild(el('div', '', '什么时候'));
+  const selK = document.createElement('select');
+  [['daily', '每天几点'], ['every', '每隔几分钟']].forEach(([v, t]) => {
+    const o = document.createElement('option'); o.value = v; o.textContent = t; selK.appendChild(o);
+  });
+  const inpTime = document.createElement('input');
+  inpTime.type = 'time'; inpTime.value = '08:00';
+  const inpMin = document.createElement('input');
+  inpMin.type = 'number'; inpMin.min = '1'; inpMin.max = '1440'; inpMin.value = '60'; inpMin.placeholder = '分钟';
+  const whenRow = el('div', 'slow-row');
+  whenRow.appendChild(selK); whenRow.appendChild(inpTime); whenRow.appendChild(inpMin);
+  fWhen.appendChild(whenRow);
+  const syncWhen = () => { inpTime.style.display = selK.value === 'daily' ? '' : 'none'; inpMin.style.display = selK.value === 'daily' ? 'none' : ''; };
+  selK.onchange = syncWhen; syncWhen();
+  body.appendChild(fWhen);
+
+  const fTitle = el('div', 'field');
+  fTitle.appendChild(el('div', '', '名字（可不写）'));
+  const inpTitle = document.createElement('input');
+  inpTitle.maxLength = 30; inpTitle.placeholder = '比如：早上提醒';
+  fTitle.appendChild(inpTitle);
+  body.appendChild(fTitle);
+
+  const fPrompt = el('div', 'field');
+  fPrompt.appendChild(el('div', '', '到点替我发的话'));
+  const ta = document.createElement('textarea');
+  ta.rows = 3; ta.maxLength = 500; ta.placeholder = '比如：@小墨 给我发今天要背的 3 条重点';
+  fPrompt.appendChild(ta);
+  body.appendChild(fPrompt);
+
+  const act = el('div', 'sheet-actions');
+  const addBtn = el('button', 'ghost', '保存这条');
+  addBtn.onclick = async () => {
+    const roomId = parseInt(sel.value, 10) || 0;
+    const prompt = ta.value.trim();
+    if (!roomId) return toast('先选一个群');
+    if (!prompt) return toast('写点要发的话');
+    try {
+      await api('/api/routines', { method: 'POST', body: {
+        room_id: roomId, title: inpTitle.value.trim(), prompt,
+        sched_kind: selK.value, sched_time: inpTime.value, sched_min: parseInt(inpMin.value, 10) || 0, enabled: true,
+      } });
+      toast('定好了');
+      drawRoutinesSheet();
+    } catch (e) { toast(e.message); }
+  };
+  act.appendChild(addBtn);
+  body.appendChild(act);
+
+  openSheet('定时活', body);
+  S.sheetKind = 'routines';
+}
+
+$('#mmRoutines').onclick = () => openRoutinesSheet();
 
 $('#meBtn').onclick = openMeMenu;
 $('#meScrim').onclick = closeMeMenu;

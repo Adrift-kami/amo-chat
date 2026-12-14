@@ -711,6 +711,16 @@ func handleMessages(w http.ResponseWriter, r *http.Request, u *User) {
 		writeJSON(w, 200, map[string]any{"messages": ms})
 		return
 	}
+	// around：永久链接定位用 —— 给「中间这条 + 前后各一段」
+	if around, _ := strconv.ParseInt(q.Get("around"), 10, 64); around > 0 {
+		ms, err := messagesAround(roomID, u.ID, around, 25)
+		if err != nil {
+			writeErr(w, 404, "这条消息不在你能看的历史里")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"messages": ms})
+		return
+	}
 	ms, err := latestMessages(roomID, u.ID, before, limit)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -727,12 +737,26 @@ func handleSearch(w http.ResponseWriter, r *http.Request, u *User) {
 		writeErr(w, 400, "搜点什么")
 		return
 	}
-	if utf8.RuneCountInString(q) > 50 {
+	if utf8.RuneCountInString(q) > 100 {
 		writeErr(w, 400, "关键词太长")
 		return
 	}
+	// 过滤器（照 Slack/Element 的 from:/in:/has:）：from:昵称 in:群名 has:image|file|voice + 关键词
+	f := parseSearchQuery(q)
+	if f.Has != "" && f.Has != "image" && f.Has != "file" && f.Has != "voice" && f.Has != "audio" {
+		writeErr(w, 400, "has: 只支持 image / file / voice")
+		return
+	}
+	if utf8.RuneCountInString(f.Kw) > 50 {
+		writeErr(w, 400, "关键词太长")
+		return
+	}
+	if f.Kw == "" && f.From == "" && f.In == "" && f.Has == "" {
+		writeErr(w, 400, "搜点什么")
+		return
+	}
 	roomID, _ := strconv.ParseInt(r.URL.Query().Get("room"), 10, 64)
-	hits, err := searchMessages(u.ID, q, roomID, 100)
+	hits, err := searchMessagesFiltered(u.ID, f, roomID, 100)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

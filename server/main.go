@@ -150,6 +150,7 @@ func main() {
 	}
 
 	hub = newHub()
+	startRoutines() // 定时活：每 10 秒看一次到点的
 	// agent 靠接口活动算在线，没人动就标离线
 	go func() {
 		t := time.NewTicker(20 * time.Second)
@@ -219,6 +220,12 @@ func main() {
 	mux.HandleFunc("POST /api/agent/fs/list", agentAuth(handleAgentFSList))
 	mux.HandleFunc("GET /api/agent/context", agentAuth(handleAgentContext))
 	mux.HandleFunc("POST /api/agent/transcribe", agentAuth(handleAgentTranscribe))
+	mux.HandleFunc("GET /api/routines", auth(handleRoutines))
+	mux.HandleFunc("POST /api/routines", auth(handleRoutines))
+	mux.HandleFunc("POST /api/routines/delete", auth(handleRoutineDelete))
+	mux.HandleFunc("GET /api/agent/notes", agentAuth(handleAgentNotes))
+	mux.HandleFunc("POST /api/agent/notes", agentAuth(handleAgentNotes))
+	mux.HandleFunc("POST /api/agents/notes", auth(handleSetAgentNotes))
 
 	// 我的 AI 助手（谁都能建，建出来的只有自己能看见能用）
 	mux.HandleFunc("GET /api/agents", auth(handleMyAgents))

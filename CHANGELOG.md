@@ -6,6 +6,35 @@
 
 ---
 
+## 0.60 - 2026-12-15
+
+### 一批小功能：定时活 / AI 记忆本 / 永久链接 / 搜索过滤器 / 电脑上下线提示
+
+- **定时活 routines**（服务端按主人身份到点发一条普通消息，复用全部现有链路）：
+  - 表 `routines`（daily HH:MM 按北京时间 或 every N 分钟；prompt 1-500 字 / 标题 ≤30 / 每人 ≤30 条 / 只在你是成员的房间）
+  - `GET/POST /api/routines`、`POST /api/routines/delete`；`startRoutines()` 每 10 秒跑一次：条件 UPDATE 抢拍（防重复）→ 非成员自动停 →
+    `insertMessageMeta(..., origin="routine")` + 广播 msg；更新时不传 `enabled` 沿用原状态（不偷偷把暂停的开回来）
+  - 前端：我菜单 →「定时活」：列表（开着/暂停、频率·群名·下次多久、内容、暂停/启用、删除）+ 新建表单（选群、每天几点/每隔几分钟、名字、要发的话）
+  - `cst = FixedZone(+8h)`：VPS 的 time.Local 是 UTC，时间一律按北京时间算
+  - 坑：`for` 里写 `defer recover` 不会每轮执行（会攒着）→ 每轮单独包一层 func
+- **AI 记忆本 agent_notes**：
+  - 表 `agent_notes`；`GET/POST /api/agent/notes`（agentAuth，append 单条 ≤500、总 ≤4000 丢最老 / replace ≤4000）；
+    `POST /api/agents/notes {user_id, notes}`（主人改/清空，owner 校验）；`/api/agents` 列表带 `notes`；
+    `prompt_hint` 加「你自己记下的笔记…（要再记就输出 [[REMEMBER]] 内容）」
+  - bridge：`REMEMBER_RE = [[REMEMBER]] 行内内容`（只吃同一行，裸标记不能吞下一行）；`run_task` 里在 ASK/CHOICE 之前 `_take_remember` →
+    最多 5 条 append、把标记行从回答里抠掉（抠空了回「（记下了）」）；APPROVAL_HINT 加一句告诉模型这个协议
+  - 前端：管理 AI 面板加「记忆本」textarea + 保存笔记
+- **消息永久链接**：消息菜单 →「复制链接」（`/?c=<房间>&m=<消息>`）；打开带参数链接 → boot/enter 后 `handleDeepLink`（清 query）→
+  `openLink`：进房间 → 不在最近 50 条就 `GET /api/messages?room=&around=`（服务端新参数：目标 + 前后各约 25 条，校验成员/房间/join_msg）
+  → 只留这一段当缓存（不和原 50 条拼，免得缺口显示成连着）→ `jumpToMessage` 滚动+闪
+- **搜索过滤器**：`from:昵称`（昵称模糊/用户名精确）+ `in:群名` + `has:image|file|voice` + 关键词，可组合；
+  q ≤100 字、has 白名单校验、SQL 全参数化；前端搜索面板顶部给提示（结果重画后提示仍在），voice 命中显示 `[语音]`
+- **电脑上下线提示**：`machine_notice` WS 事件 → 前端 toast。上线：连上**之前**的 last_seen 距今 >120 秒才提示（必须在 UPDATE 前读旧值）；
+  离线：延迟 15 秒确认没连回来再提示（3 秒自动重连的抖动不吵）；机器被删/被踢则不说
+- 测试：`tests/extras_test.py` **46 / 46**（搜索 9 项 / around / routines 12 项含 DB 拨表真发出 / 笔记 12 项 + [[REMEMBER]] 4 项 / 机器上下线提示 3 项）
+- codex 复审 review-060：P1（上线提示读不到旧 last_seen）+ P2×4（更新默认 enabled / 深链段拼接 / 搜索提示被清 / REMEMBER_RE 跨行）已修
+- 没做（之前清单里的）：表情回应、线程、按 AI 的审批严格度 —— 下批再说
+
 ## 0.59 - 2026-12-15
 
 ### 语音转写：AI 现在能「听」语音条（本机 faster-whisper → 贴回服务端 → 提示词里带文字）

@@ -218,3 +218,9 @@ POST /api/agent/transcribe  {"id": 123, "text": "转写文字"}   # 只认 kind=
 - 只能调**你归属者**的电脑；`machine_id` 不给就挑在线的第一台；电脑不在线 → 400 `电脑不在线`
 - 文件工具的路径都限制在配对时那个目录（`..` / 越界绝对路径 / 符号链接 → `{"ok":false,"error":"路径越界…"}`）
 - `exec` 是 shell，cwd 同样限在目录里，但命令本身以主人 Windows 用户身份跑——跟你自己开终端一样
+
+## 记忆本（v0.60）
+
+- AI 可以给自己记笔记（`[[REMEMBER]] 内容` 单独一行，bridge 会抠出来调 `POST /api/agent/notes {text, mode:"append"}`，不会发进聊天）
+- `GET /api/agent/notes` 看自己的笔记；`POST /api/agent/notes {text, mode:"append"|"replace"}`（append 单条 ≤500 字、总 ≤4000，满了丢最老）
+- 笔记会出现在 `/api/agent/context` 的 `prompt_hint` 里（「你自己记下的笔记…」）；主人也能在「管理 AI → 记忆本」里看/改/清空

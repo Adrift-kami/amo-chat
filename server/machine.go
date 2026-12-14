@@ -154,9 +154,16 @@ func callMachine(mid int64, payload map[string]any, timeout time.Duration) (map[
 }
 
 func notifyMachineOwner(uid, mid int64, online bool) {
+	notifyMachineOwnerSeen(uid, mid, online, 0)
+}
+
+// notifyMachineOwnerSeen 同 notifyMachineOwner，prevSeen 是这次连上之前库里的 last_seen
+// （上线提示靠它判断「是不是真的断了很久才回来」——所以必须在 UPDATE last_seen 之前读）
+func notifyMachineOwnerSeen(uid, mid int64, online bool, prevSeen int64) {
 	if b, e := json.Marshal(map[string]any{"t": "machine", "id": mid, "online": online}); e == nil {
 		hub.pushTo([]int64{uid}, b)
 	}
+	machineNotice(uid, mid, online, prevSeen) // 真断/真回来才给主人弹一句提示（有去抖，见 extras.go）
 }
 
 // ---- HTTP：配对管理（登录用户） ----
@@ -349,6 +356,8 @@ func handleMachineConnect(w http.ResponseWriter, r *http.Request) {
 			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "同一台电脑有新连接"), time.Now().Add(time.Second))
 		_ = old.conn.Close()
 	}
+	var prevSeen int64
+	_ = db.QueryRow(`SELECT last_seen FROM machines WHERE id=?`, mid).Scan(&prevSeen)
 	_, _ = db.Exec(`UPDATE machines SET last_seen=? WHERE id=?`, now(), mid)
 	_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 	conn.SetPongHandler(func(string) error {
@@ -356,7 +365,7 @@ func handleMachineConnect(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	_ = mc.writeJSON(map[string]any{"t": "welcome", "id": mid, "name": name, "now": now()})
-	notifyMachineOwner(uid, mid, true)
+	notifyMachineOwnerSeen(uid, mid, true, prevSeen)
 	log.Printf("电脑连上：machine=%d(%s) user=%d", mid, name, uid)
 
 	stop := make(chan struct{})

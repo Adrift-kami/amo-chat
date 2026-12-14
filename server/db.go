@@ -170,6 +170,28 @@ CREATE TABLE IF NOT EXISTS machine_pairings (
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
 );
+-- 定时活（v0.60）：到点服务端以主人身份往房间发一条普通文本消息
+CREATE TABLE IF NOT EXISTS routines (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL,
+  room_id    INTEGER NOT NULL,
+  title      TEXT NOT NULL DEFAULT '',
+  prompt     TEXT NOT NULL,
+  sched_kind TEXT NOT NULL DEFAULT 'daily', -- daily | every
+  sched_time TEXT NOT NULL DEFAULT '',      -- daily 的 HH:MM
+  sched_min  INTEGER NOT NULL DEFAULT 0,    -- every 的分钟数
+  next_at    INTEGER NOT NULL DEFAULT 0,
+  last_run   INTEGER NOT NULL DEFAULT 0,
+  enabled    INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_routines_due ON routines(enabled, next_at);
+-- AI 记忆本（v0.60）：每个 AI 一本笔记，AI 自己记（[[REMEMBER]]），主人可看/改
+CREATE TABLE IF NOT EXISTS agent_notes (
+  user_id    INTEGER PRIMARY KEY,
+  content    TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
 `
 
 // ---- 模型 ----
