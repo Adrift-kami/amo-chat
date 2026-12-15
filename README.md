@@ -20,6 +20,7 @@
 - 图片（页内查看器：← → 翻图、Esc 关、看原图）、任意白名单后缀的文件，**单文件 50MB**
 - **撤回 / 编辑**：右键（电脑）或长按（手机）自己的消息；撤回后正文在服务端即被清空
 - **引用回复**：气泡上方显示被引用的人与内容，点引用块跳回原消息
+- **Markdown 渲染（v0.63）**：气泡里认标题 / 粗斜体 / 删除线 / 行内码 / 列表 / 引用 / 分隔线 / 代码块 / 链接 / 表格 —— 表格是卡片（可横向滚动、首列冻结、复制 TSV、>10 行折 8 行），代码块带语言标签和复制；纯文本消息原样显示
 - **跨会话搜索**：只看得到自己所在房间，已撤回/已过期的搜不到
 - 往上翻时来新消息：右下「N 条新消息」悬浮按钮
 - 长按会话 → **删除聊天**（只影响自己，来新消息会回来）
@@ -506,7 +507,7 @@ WebSocket 帧：
 | [docs/notify.md](docs/notify.md) | 后台推送复盘：试过什么、为什么没成 |
 | [deploy/](deploy/) | 服务器初始化脚本、systemd 单元、Caddyfile、备份脚本 |
 
-## 最近几版（v0.58 – v0.62，说明见 CHANGELOG.md 与 docs/agent.md）
+## 最近几版（v0.58 – v0.63，说明见 CHANGELOG.md 与 docs/agent.md）
 
 - **v0.58 语音消息**：`kind=voice`（附件 + `meta.voice{ms,wave}`），点 🎤 录音条 → 波形气泡；APK 1.13 加了 `RECORD_AUDIO` + WebView 麦克风授权
 - **v0.59 语音转写**：bridge 本机 faster-whisper（`small`/cpu/int8）转写 → `POST /api/agent/transcribe` 写 `meta.voice.text` → 气泡下显示、AI 上下文带 `[语音] 文字`
@@ -517,4 +518,6 @@ WebSocket 帧：
 - **v0.62 接入引导 + MCP 工具化**：管理 AI →「接入到我的电脑」→ 一次性接入码 → `python examples/agent_bridge.py --connect XXXX-XXXX --dir ... --base ...`
   → 自动识别 codex/claude、写 `~/.amo-bridge.json`（含 MCP 接线）、旧 token 立刻失效；bridge 25s 心跳 → 面板显示在线/正在回答/离线；
   `/mcp` 认 agent token，新增 `get_context` / `remember`，`send_message` 支持 `thread`
-- 测试都在 `tests/`（voice/voice_stt/extras/thread_voice/bridge_connect/machine/group_settings/style_expiry/cards/posts/mcp/agent_pkg/smoke）；参考仓库在 `D:mo-chat-refs\`，本地笔记 `DESIGN-NOTES.md`
+- **v0.63 气泡 Markdown 渲染**：标题/粗斜体/删除线/行内码/列表/引用/分隔线/代码块/链接/表格卡片（横滚+首列冻结+复制 TSV+>10 行折 8 行）；
+  全程 DOM API 防 XSS，链接只认 http(s) 且走 `Android.openUrl`（APK 1.14）交系统浏览器；纯文本走老路径零回归；测试 `tests/markdown_test.py` 59 项
+- 测试都在 `tests/`（markdown/voice/voice_stt/extras/thread_voice/bridge_connect/machine/group_settings/style_expiry/cards/posts/mcp/agent_pkg/smoke）；参考仓库在 `D:mo-chat-refs\`，本地笔记 `DESIGN-NOTES.md`

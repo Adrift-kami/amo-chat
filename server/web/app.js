@@ -506,7 +506,10 @@ function threadRow(m) {
     const vj = mj.voice || {};
     body = '🎤 语音 ' + fmtVoiceMs(vj.ms || 0) + (vj.text ? '：' + vj.text : '');
   }
-  row.appendChild(el('div', 'tmsg-body', body));
+  const tb = el('div', 'tmsg-body');
+  if (!m.revoked && m.kind === 'text') fillBubble(tb, body, m.room);
+  else tb.textContent = body;
+  row.appendChild(tb);
   return row;
 }
 
@@ -725,7 +728,7 @@ function renderRooms() {
     const preview = r.last_kind === 'image' ? '[图片]'
       : r.last_kind === 'file' ? '📎 ' + (r.last_file || r.last_body || '文件')
         : r.last_kind === 'voice' ? '[语音]'
-          : (r.last_body || '');
+          : mdPreview(r.last_body || '');
     if (q && !(name || '').toLowerCase().includes(q) && !(preview || '').toLowerCase().includes(q)) continue;
 
     const row = el('div', 'room' + (r.id === S.cur ? ' active' : ''));
@@ -860,41 +863,523 @@ function mentionsMe(text) {
   return re.test(text);
 }
 
-/* 把 @昵称 渲染成高亮块，其余走纯文本，不拼 HTML。
+/* ---------------- Markdown 渲染（v0.63） ----------------
+   照 agentes 0259 的移动端表格规则：表格/代码进「纸」卡片、列宽先压再横滚、
+   首列冻结、>10 行折 8 行 + 「查看全部」、复制 TSV。
+   安全：全部用 DOM API 造节点（textContent），绝不拼 innerHTML；
+   链接只认 http(s)，优先 Android.openUrl 交给系统浏览器，其次新窗口，最后复制。
+   支持子集：``` 代码块 / 表格 / # 标题 / 列表（可缩进嵌套）/ > 引用 / --- 分隔线 /
+   **粗** *斜* ~~删~~ `行内码` [文字](链接) 裸链接 @提及。纯文本仍走老路径（零回归）。 */
+
+const MD_LIST_RE = /^([ \t]*)([-*+]|\d{1,3}[.)])[ \t]+(.*)$/;
+const MD_HR_RE = /^[ \t]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const MD_TSEP_RE = /^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)+\|?[ \t]*$/;
+const MD_LINK_RE = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/iy;
+const MD_URL_RE = /https?:\/\//iy;
+
+/* 围栏开头：``` 或 ~~~（3 个以上），后面的 info 里不能再出现同种围栏字符。
+   isFence() 与真正解析代码块必须用同一个判据，否则会出现「认得是块、却又不解析」把整行吞掉。 */
+function mdFenceOpen(line) {
+  const m = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!m) return null;
+  if (m[2].indexOf(m[1][0]) >= 0) return null;
+  const lang = ((m[2].trim().split(/\s+/)[0] || '').replace(/[^\w+#.-]/g, '')).slice(0, 20);
+  return { fence: m[1], lang };
+}
+
+function mdNames(room) {
+  return [...nickSet(room)].sort((a, c) => c.length - a.length);
+}
+
+function mentionHit(str, i, names) {
+  if (str[i] !== '@') return '';
+  const prev = i > 0 ? str[i - 1] : '';
+  if (prev && RE_WORD.test(prev)) return '';
+  for (const n of names) {
+    if (str.startsWith(n, i + 1) && !RE_WORD.test(str[i + 1 + n.length] || '')) return n;
+  }
+  return '';
+}
+
+/* 老路径：把 @昵称 渲染成高亮块，其余走纯文本，不拼 HTML。
    用最长昵称匹配（昵称里可能有空格），并要求 @ 前面是词边界、
    昵称后面不是字母数字——这样 @张三 不会吃掉 @张三丰。 */
-function fillBubble(b, text, room) {
-  const names = [...nickSet(room)].sort((a, c) => c.length - a.length);
-  const str = String(text);
+function fillMentionText(b, str, names) {
   let buf = '';
   const flush = () => {
     if (buf) { b.appendChild(document.createTextNode(buf)); buf = ''; }
   };
   let i = 0;
   while (i < str.length) {
-    if (str[i] === '@') {
-      const prev = i > 0 ? str[i - 1] : '';
-      if (!prev || !RE_WORD.test(prev)) {
-        const hit = names.find((n) => str.startsWith(n, i + 1) && !RE_WORD.test(str[i + 1 + n.length] || ''));
-        if (hit) {
-          flush();
-          const sp = el('span', 'mention', '@' + hit);
-          if (S.me && hit === S.me.nickname) sp.classList.add('self');
-          b.appendChild(sp);
-          i += 1 + hit.length;
-          continue;
-        }
-      }
+    const hit = mentionHit(str, i, names);
+    if (hit) {
+      flush();
+      const sp = el('span', 'mention', '@' + hit);
+      if (S.me && hit === S.me.nickname) sp.classList.add('self');
+      b.appendChild(sp);
+      i += 1 + hit.length;
+      continue;
     }
     buf += str[i++];
   }
   flush();
 }
 
+/* 有没有 markdown 特征？没有就照老路走纯文本（性能 + 零回归） */
+function mdLooksRich(s) {
+  if (!s) return false;
+  if (/^[ \t]{0,3}(?:`{3,}|~{3,})/m.test(s)) return true;
+  if (/^[ \t]{0,3}(?:#{1,6}[ \t]+\S|>[ \t]?\S|(?:[-*+]|\d{1,3}[.)])[ \t]+\S)/m.test(s)) return true;
+  if (/(^|\n)[ \t]{0,3}([-*_])(?:[ \t]*\2){2,}[ \t]*(?=\n|$)/.test(s)) return true;
+  if (/^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)+\|?[ \t]*$/m.test(s)) return true;
+  if (/`[^`\n]+`/.test(s)) return true;
+  if (/\*\*[^\n]+?\*\*|__[^\n]+?__|~~[^\n]+?~~/.test(s)) return true;
+  if (/\*[^\s*][^\n*]*\*/.test(s)) return true;
+  if (/(^|[^\p{L}\p{N}_*])_(?![\s_])[^\n_]+_(?=$|[^\p{L}\p{N}_])/um.test(s)) return true;
+  if (/https?:\/\//i.test(s)) return true;
+  return false;
+}
+
+function fillBubble(b, text, room) {
+  const raw = String(text == null ? '' : text);
+  const norm = raw.replace(/\r\n?/g, '\n');     // 检测/渲染用归一化副本；纯文本老路径仍用原文
+  if (mdLooksRich(norm)) { mdRender(b, norm, room); return; }
+  fillMentionText(b, raw, mdNames(room));
+}
+
+function mdLink(label, url) {
+  const a = el('a', 'md-link', label);
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.addEventListener('pointerdown', (e) => e.stopPropagation());
+  a.onclick = (e) => { e.preventDefault(); e.stopPropagation(); mdOpenLink(url); };
+  return a;
+}
+
+function mdOpenLink(url) {
+  if (!/^https?:\/\//i.test(url)) return;
+  if (window.Android) {
+    if (typeof window.Android.openUrl === 'function') { window.Android.openUrl(url); return; }
+    copyText(url);   // 旧版 APK 还没有 openUrl：复制链接，别让 WebView 把聊天页导走
+    return;
+  }
+  let w = null;
+  try { w = window.open(url, '_blank'); } catch (e) {}
+  if (w) { try { w.opener = null; } catch (e) {} return; }
+  copyText(url);     // 弹窗被拦（如 WebView）：退回复制
+}
+
+/* 行内：行内码、链接、粗体、斜体、删除线、裸链接、@提及。全部 DOM 节点 */
+function mdInline(parent, text, names) {
+  const s = String(text == null ? '' : text);
+  const n = s.length;
+  let buf = '';
+  const flush = () => { if (buf) { parent.appendChild(document.createTextNode(buf)); buf = ''; } };
+  const boundary = (i) => i <= 0 || !RE_WORD.test(s[i - 1]);
+  let i = 0;
+  while (i < n) {
+    const ch = s[i];
+    if (ch === '`') {
+      const e = s.indexOf('`', i + 1);
+      if (e > i + 1) { flush(); parent.appendChild(el('code', 'md-ic', s.slice(i + 1, e))); i = e + 1; continue; }
+    }
+    if (ch === '[') {
+      MD_LINK_RE.lastIndex = i;
+      const m = MD_LINK_RE.exec(s);
+      if (m) { flush(); parent.appendChild(mdLink(m[1], m[2])); i = MD_LINK_RE.lastIndex; continue; }
+    }
+    if (ch === '*' && s[i + 1] === '*') {
+      const e = s.indexOf('**', i + 2);
+      if (e > i + 2) {
+        flush();
+        const b = el('strong');
+        mdInline(b, s.slice(i + 2, e), names);
+        parent.appendChild(b);
+        i = e + 2; continue;
+      }
+    }
+    if (ch === '_' && s[i + 1] === '_') {
+      const e = s.indexOf('__', i + 2);
+      if (e > i + 2 && boundary(i)) {
+        flush();
+        const b = el('strong');
+        mdInline(b, s.slice(i + 2, e), names);
+        parent.appendChild(b);
+        i = e + 2; continue;
+      }
+    }
+    if (ch === '~' && s[i + 1] === '~') {
+      const e = s.indexOf('~~', i + 2);
+      if (e > i + 2) {
+        flush();
+        const d = el('del');
+        mdInline(d, s.slice(i + 2, e), names);
+        parent.appendChild(d);
+        i = e + 2; continue;
+      }
+    }
+    if ((ch === '*' || ch === '_') && s[i + 1] !== ch && (ch !== '_' || boundary(i)) && i + 1 < n && !/\s/.test(s[i + 1])) {
+      const nl = s.indexOf('\n', i);
+      const lineEnd = nl < 0 ? n : nl;
+      let e = -1;
+      if (s.indexOf(ch, i + 2) >= 0 && s.indexOf(ch, i + 2) < lineEnd) {
+        for (let j = i + 2; j < lineEnd; j++) {
+          if (s[j] !== ch) continue;
+          if (s[j + 1] === ch || s[j - 1] === ch) continue;
+          if (ch === '_' && j + 1 < lineEnd && RE_WORD.test(s[j + 1])) continue;
+          if (/\s/.test(s[j - 1])) continue;
+          e = j; break;
+        }
+      }
+      if (e > i + 1) {
+        flush();
+        const em = el('em');
+        mdInline(em, s.slice(i + 1, e), names);
+        parent.appendChild(em);
+        i = e + 1; continue;
+      }
+    }
+    MD_URL_RE.lastIndex = i;
+    if ((ch === 'h' || ch === 'H') && (i <= 0 || !/[A-Za-z0-9_.\-]/.test(s[i - 1])) && MD_URL_RE.test(s)) {
+      let j = i;
+      while (j < n && !/[\s<>"']/.test(s[j])) j++;
+      let url = s.slice(i, j);
+      let trail = '';
+      while (url.length > 8 && /[.,;:!?，。；：！？、]/.test(url[url.length - 1])) {
+        trail = url[url.length - 1] + trail;
+        url = url.slice(0, -1);
+      }
+      while (url.endsWith(')') && url.split('(').length < url.split(')').length) {
+        trail = ')' + trail;
+        url = url.slice(0, -1);
+      }
+      if (url.length > 8) { flush(); parent.appendChild(mdLink(url, url)); buf += trail; i = j; continue; }
+    }
+    const hit = mentionHit(s, i, names);
+    if (hit) {
+      flush();
+      const sp = el('span', 'mention', '@' + hit);
+      if (S.me && hit === S.me.nickname) sp.classList.add('self');
+      parent.appendChild(sp);
+      i += 1 + hit.length; continue;
+    }
+    buf += ch; i++;
+  }
+  flush();
+}
+
+/* 按 | 切单元格：\| 是转义、行内码里的竖线不切（复制的 TSV 才不会错位）；
+   反斜杠按奇偶算：\\| = 字面反斜杠 + 列分隔，\| = 字面竖线 */
+function mdCells(line) {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) {
+    let nb = 0;
+    for (let k = s.length - 2; k >= 0 && s[k] === '\\'; k--) nb++;
+    // 行尾边框 |：偶数个反斜杠时是分隔符（顺带把成对反斜杠折半，和行内处理一致）；奇数个是被转义的字面竖线
+    if (nb % 2 === 0) s = s.slice(0, -1 - nb) + '\\'.repeat(nb / 2);
+  }
+  const out = [];
+  let cur = '';
+  let inCode = false;
+  let k = 0;
+  while (k < s.length) {
+    const c = s[k];
+    if (c === '\\') {
+      let j = k;
+      while (j < s.length && s[j] === '\\') j++;
+      const nb = j - k;
+      if (s[j] === '|') {
+        if (inCode) {   // 代码范围内的竖线永远不分列
+          cur += '\\'.repeat(nb % 2 ? (nb - 1) / 2 : nb / 2) + '|';
+          k = j + 1;
+          continue;
+        }
+        if (nb % 2 === 1) { cur += '\\'.repeat((nb - 1) / 2) + '|'; k = j + 1; continue; }
+        cur += '\\'.repeat(nb / 2);
+        out.push(cur.trim()); cur = '';
+        k = j + 1; continue;
+      }
+      cur += '\\'.repeat(nb);
+      k = j; continue;
+    }
+    if (c === '`') {
+      if (inCode) { inCode = false; }
+      else if (s.indexOf('`', k + 1) >= 0) { inCode = true; }   // 没有配对的闭合反引号就按普通字符
+      cur += c; k++; continue;
+    }
+    if (c === '|' && !inCode) { out.push(cur.trim()); cur = ''; k++; continue; }
+    cur += c; k++;
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+function mdPlain(s) {
+  return String(s == null ? '' : s)
+    .replace(/`([^`\n]*)`/g, '$1')
+    .replace(/\*\*([^\n]+?)\*\*/g, '$1')
+    .replace(/__([^\n]+?)__/g, '$1')
+    .replace(/~~([^\n]+?)~~/g, '$1')
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1 $2');
+}
+
+/* 列表预览 / 引用里只显示纯文本（去掉 markdown 记号、压成一行） */
+function mdPreview(s) {
+  const t = mdPlain(String(s == null ? '' : s).replace(/\r\n?/g, '\n'));
+  const out = [];
+  for (const ln of t.split('\n')) {
+    if (/^[ \t]{0,3}(`{3,}|~{3,})/.test(ln)) continue;                 // 围栏行
+    if (MD_TSEP_RE.test(ln) || MD_HR_RE.test(ln)) continue;           // 表格分隔行 / 分隔线
+    out.push(ln.replace(/^[ \t]{0,3}(#{1,6}[ \t]+|>[ \t]?|(?:[-*+]|\d{1,3}[.)])[ \t]+)/, '').replace(/\s*\|\s*/g, ' '));
+  }
+  return out.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+/* 复制 TSV 用纯文本（去掉 markdown 记号），粘到表格软件直接对齐 */
+function mdTableTsv(head, rows) {
+  const out = [head.map(mdPlain).join('\t')];
+  for (const r of rows) out.push(r.map(mdPlain).join('\t'));
+  return out.join('\n');
+}
+
+function mdCopyBtn(text) {
+  const cp = el('button', 'md-copy', '复制');
+  cp.type = 'button';
+  cp.addEventListener('pointerdown', (e) => e.stopPropagation());
+  cp.onclick = (e) => { e.stopPropagation(); copyText(text); };
+  return cp;
+}
+
+/* 表格卡片：头部「表格 · N 行」+ 复制 TSV；先压列宽再横向滚动；首列冻结；>10 行折 8 行 */
+function mdTableNode(head, aligns, rows, names) {
+  const cols = Math.max(head.length, aligns.length, ...rows.map((r) => r.length));
+  while (head.length < cols) head.push('');
+  while (aligns.length < cols) aligns.push('left');
+  for (const r of rows) while (r.length < cols) r.push('');
+
+  const box = el('div', 'md-table');
+  const bar = el('div', 'md-table-h');
+  bar.appendChild(el('span', 'md-tcap', '表格 · ' + rows.length + ' 行'));
+  bar.appendChild(mdCopyBtn(mdTableTsv(head, rows)));
+  box.appendChild(bar);
+
+  const sc = el('div', 'md-table-sc');
+  const tb = el('table');
+  const thead = el('thead');
+  const htr = el('tr');
+  for (let c = 0; c < cols; c++) {
+    const th = el('th');
+    if (aligns[c] === 'right') th.classList.add('md-num');
+    else if (aligns[c] === 'center') th.classList.add('md-a-c');
+    mdInline(th, head[c], names);
+    htr.appendChild(th);
+  }
+  thead.appendChild(htr);
+  tb.appendChild(thead);
+
+  // 数字列右对齐不换行（纯数字/金额/百分比）
+  const numRe = /^[-+\s]*[¥$€]?[-+]?[\d,]+(?:\.\d+)?%?$/;
+  const numeric = [];
+  for (let c = 0; c < cols; c++) {
+    numeric[c] = rows.length > 0 && rows.every((r) => numRe.test(r[c] || ''));
+  }
+
+  const tbody = el('tbody');
+  const fold = rows.length > 10;
+  rows.forEach((r, ri) => {
+    const tr = el('tr');
+    if (fold && ri >= 8) tr.classList.add('md-row-x', 'hidden');
+    for (let c = 0; c < cols; c++) {
+      const td = el('td');
+      if (aligns[c] === 'right' || (numeric[c] && aligns[c] !== 'left')) td.classList.add('md-num');
+      else if (aligns[c] === 'center') td.classList.add('md-a-c');
+      else if (r[c] && r[c].length <= 12 && r[c].indexOf('\n') < 0) td.classList.add('md-short');   // 短词不换行（照 0259）
+      mdInline(td, r[c], names);
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  });
+  tb.appendChild(tbody);
+  sc.appendChild(tb);
+  box.appendChild(sc);
+
+  if (fold) {
+    const more = el('button', 'md-more', '查看全部 ' + rows.length + ' 行');
+    more.type = 'button';
+    more.addEventListener('pointerdown', (e) => e.stopPropagation());
+    more.onclick = (e) => {
+      e.stopPropagation();
+      box.querySelectorAll('.md-row-x').forEach((x) => x.classList.remove('hidden'));
+      more.remove();
+      if (S.pinBottom) scrollBottom();
+    };
+    box.appendChild(more);
+  }
+  return box;
+}
+
+function mdCodeNode(code, lang) {
+  const box = el('div', 'md-code');
+  const head = el('div', 'md-code-h');
+  head.appendChild(el('span', 'md-clang', lang || '代码'));
+  head.appendChild(mdCopyBtn(code));
+  box.appendChild(head);
+  const pre = el('pre');
+  pre.appendChild(el('code', '', code));
+  box.appendChild(pre);
+  return box;
+}
+
+function mdList(wrap, lines, i, names) {
+  const n = lines.length;
+  const indentOf = (s) => s.replace(/\t/g, '  ').length;
+  const first = MD_LIST_RE.exec(lines[i]);
+  const baseInd = indentOf(first[1]);
+  const top = el(/\d/.test(first[2]) ? 'ol' : 'ul', 'md-list');
+  wrap.appendChild(top);
+  const stack = [{ ind: baseInd, node: top, ordered: /\d/.test(first[2]), li: null }];
+  while (i < n) {
+    const line = lines[i];
+    if (!line.trim()) break;
+    const m = MD_LIST_RE.exec(line);
+    if (!m) {
+      const cur0 = stack[stack.length - 1];
+      if (/^[ \t]+\S/.test(line) && cur0.li) {
+        cur0.li.appendChild(el('br'));
+        mdInline(cur0.li, line.trim(), names);
+        i++;
+        continue;
+      }
+      break;
+    }
+    const ind = indentOf(m[1]);
+    const ordered = /\d/.test(m[2]);
+    while (stack.length > 1 && ind < stack[stack.length - 1].ind) stack.pop();
+    let cur = stack[stack.length - 1];
+    if (ind > cur.ind) {
+      const sub = el(ordered ? 'ol' : 'ul', 'md-list');
+      (cur.li || cur.node).appendChild(sub);
+      cur = { ind, node: sub, ordered, li: null };
+      stack.push(cur);
+    } else if (ordered !== cur.ordered) {
+      const nl = el(ordered ? 'ol' : 'ul', 'md-list');
+      if (cur.node.parentNode) cur.node.parentNode.insertBefore(nl, cur.node.nextSibling);
+      else wrap.appendChild(nl);
+      cur = { ind, node: nl, ordered, li: null };
+      stack[stack.length - 1] = cur;
+    }
+    const li = el('li');
+    mdInline(li, m[3], names);
+    cur.node.appendChild(li);
+    cur.li = li;
+    i++;
+  }
+  return i;
+}
+
+function mdRender(bubble, src, room) {
+  bubble.classList.add('md-on');
+  const names = mdNames(room);
+  const wrap = el('div', 'md');
+  const lines = String(src).replace(/\r\n?/g, '\n').split('\n');
+  const n = lines.length;
+  let i = 0;
+  const isFence = (s) => !!mdFenceOpen(s);
+  const isHeading = (s) => /^[ \t]{0,3}#{1,6}[ \t]+\S/.test(s);
+  const isQuote = (s) => /^[ \t]{0,3}>/.test(s);
+  const isTableStart = (k) => k + 1 < n && lines[k].indexOf('|') >= 0 && MD_TSEP_RE.test(lines[k + 1]);
+  const isBlock = (s, k) => isFence(s) || isHeading(s) || isQuote(s) || MD_HR_RE.test(s) || MD_LIST_RE.test(s) || isTableStart(k);
+
+  while (i < n) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    const fm = mdFenceOpen(line);
+    if (fm) {
+      const fence = fm.fence;
+      const lang = fm.lang || '';
+      const code = [];
+      i++;
+      while (i < n) {
+        const cm = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(lines[i]);
+        if (cm && cm[1][0] === fence[0] && cm[1].length >= fence.length) { i++; break; }
+        code.push(lines[i]);
+        i++;
+      }
+      wrap.appendChild(mdCodeNode(code.join('\n'), lang));
+      continue;
+    }
+
+    if (isTableStart(i)) {
+      const head = mdCells(lines[i]);
+      const aligns = mdCells(lines[i + 1]).map((c) => {
+        if (/^:.*:$/.test(c)) return 'center';
+        if (/:$/.test(c)) return 'right';
+        return 'left';
+      });
+      const rows = [];
+      i += 2;
+      while (i < n && lines[i].trim() && lines[i].indexOf('|') >= 0 && !isFence(lines[i])) {
+        rows.push(mdCells(lines[i]));
+        i++;
+      }
+      wrap.appendChild(mdTableNode(head, aligns, rows, names));
+      continue;
+    }
+
+    const hm = /^[ \t]{0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/.exec(line);
+    if (hm) {
+      const h = el('div', 'md-h md-h' + Math.min(hm[1].length, 3));
+      mdInline(h, hm[2], names);
+      wrap.appendChild(h);
+      i++;
+      continue;
+    }
+
+    if (MD_HR_RE.test(line)) {
+      wrap.appendChild(el('hr', 'md-hr'));
+      i++;
+      continue;
+    }
+
+    if (isQuote(line)) {
+      const q = el('div', 'md-quote');
+      let firstq = true;
+      while (i < n && isQuote(lines[i])) {
+        if (!firstq) q.appendChild(el('br'));
+        firstq = false;
+        mdInline(q, lines[i].replace(/^[ \t]{0,3}>[ \t]?/, ''), names);
+        i++;
+      }
+      wrap.appendChild(q);
+      continue;
+    }
+
+    if (MD_LIST_RE.test(line)) {
+      i = mdList(wrap, lines, i, names);
+      continue;
+    }
+
+    const p = el('div', 'md-p');
+    let firstp = true;
+    while (i < n && lines[i].trim() && !isBlock(lines[i], i)) {
+      if (!firstp) p.appendChild(el('br'));
+      firstp = false;
+      mdInline(p, lines[i], names);
+      i++;
+    }
+    if (!firstp) wrap.appendChild(p);
+    else i++;   // 兜底防死循环
+  }
+  bubble.appendChild(wrap);
+}
+
 function makeQuote(m) {
   const q = el('div', 'quote');
   q.appendChild(el('div', 'q-nick', m.reply_nick || '?'));
-  const txt = m.reply_gone ? '原消息已撤回' : (m.reply_kind === 'image' ? '[图片]' : (m.reply_kind === 'voice' ? '[语音]' : (m.reply_body || '')));
+  const txt = m.reply_gone ? '原消息已撤回' : (m.reply_kind === 'image' ? '[图片]' : (m.reply_kind === 'voice' ? '[语音]' : mdPreview(m.reply_body || '')));
   q.appendChild(el('div', 'q-body', txt));
   q.onclick = (e) => { e.stopPropagation(); jumpToMessage(m.reply_to); };
   return q;

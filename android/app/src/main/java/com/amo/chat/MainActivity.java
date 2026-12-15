@@ -322,6 +322,23 @@ public class MainActivity extends Activity {
 
 
 
+        /** 网页点外部链接调这个：交给系统浏览器打开（别让 WebView 自己跳走） */
+        @JavascriptInterface
+        public void openUrl(final String url) {
+            if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) return;
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(i);
+                    } catch (Exception e) {
+                        Log.w("amo", "打不开链接: " + e);
+                    }
+                }
+            });
+        }
+
         @JavascriptInterface
         public void reload() {
             runOnUiThread(new Runnable() {

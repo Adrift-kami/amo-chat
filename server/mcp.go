@@ -107,7 +107,7 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeMCPResult(w, req.ID, map[string]any{
 			"protocolVersion": ver,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "amo-chat", "title": "墨聊", "version": "0.62"},
+			"serverInfo":      map[string]any{"name": "amo-chat", "title": "墨聊", "version": "0.63"},
 			"instructions": "墨聊是自建的私人聊天室。先 list_rooms 看你在哪些房间，再用 read_messages / search_messages 读，" +
 				"要说话就 send_message（用你 token 本人的身份）。只能看到自己所在的房间。",
 		})

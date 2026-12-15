@@ -6,6 +6,25 @@
 
 ---
 
+## 0.63 - 2026-12-15
+
+### 气泡 Markdown 渲染（照 agentes 0259 的移动端表格规则）
+
+- 前端 `server/web/app.js` 新增 Markdown 渲染，`fillBubble` 用 `mdLooksRich` 分流；**纯文本仍走老的 `fillMentionText`（零回归）**：
+  围栏代码块（``` / ~~~，语言标签 + 复制）、标题 `#`、列表（`- * +` / `1.`，可缩进嵌套，同层换类型另起列表）、引用 `>`、分隔线 `---`、
+  `**粗**` / `__粗__`、`*斜*` / `_斜_`（`_` 要词边界；`*` 按 CommonMark 允许中文紧贴）、`~~删~~`、`` `行内码` ``、
+  `[文字](https://…)` 与裸链接（只认 http/https，自动剥句尾标点和多余右括号）、`@提及` 高亮（沿用最长昵称匹配，词边界规则同旧实现）
+- **表格卡片**：头部「表格 · N 行」+ 复制（TSV，去掉 markdown 记号）、先压列宽再横向滚动、首列 sticky、数字列右对齐不换行、
+  短词（≤12 字）不换行、>10 行折 8 行 + 「查看全部 N 行」；单元格分列认 `\|` 转义与行内码里的竖线、反斜杠按奇偶算
+- **安全**：全程 DOM API（textContent）造节点，不拼 innerHTML；链接 href 只认 http(s)；点击依次走
+  `Android.openUrl`（`MainActivity` 新增 @JavascriptInterface，交系统浏览器）→ `window.open` 新标签 → 复制链接 + toast，绝不把聊天页导走；
+  按钮/链接都 stopPropagation，不触发气泡长按菜单
+- 话题面板（`threadRow` 的 `.tmsg-body`）同样渲染；会话列表预览、引用块用 `mdPreview`、复制表格用 `mdPlain` 去记号
+- 测试 `tests/markdown_test.py` **59 项**（Playwright）：块/行内/表格/链接/@/XSS/纯文本回归/话题面板/手机 390px 不横向溢出与 8 列宽表可横滚；
+  codex 复审 5 轮（P1×1 围栏判据不一致会把整行吞掉、P2×6 含 CRLF 检测/中文紧贴斜体/单元格竖线/预览块记号/性能、P3×3），全部已修
+- 验证：`BASE=http://127.0.0.1:9556 HOST=127.0.0.1 PORT=9556 CODE_A=amo-m5 CODE_B=amo-m6 python tests/markdown_test.py` → `59 通过 / 0 失败`；
+  `node --check server/web/app.js` 通过；390px Playwright 截图（标题/列表/引用/代码块/表格卡片/宽表横滚）人工看过
+
 ## 0.62 - 2026-12-15
 
 ### 接入引导一键化 + MCP 工具化（照 agentes 的「接电脑/接 AI」向导思路，轻量版）
