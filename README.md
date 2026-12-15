@@ -183,7 +183,7 @@ cp app/build/outputs/apk/debug/app-debug.apk ../dist/墨聊-1.1-debug.apk
 1. 墨聊里点头像 →「我的电脑」→ 起个名字 →「生成配对码」（`XXXX-XXXX`，10 分钟，一次性）
 2. 在要接的那台电脑上跑（`目录` 是这台电脑允许 AI 动的白名单根）：
    ```bash
-   python examples/agent_bridge.py --pair XXXX-XXXX --dir D:mo-work --base https://118.31.4.118
+   python examples/agent_bridge.py --pair XXXX-XXXX --dir D:amo-work --base https://118.31.4.118
    ```
    换到机器 token（`agm_…`，只存 sha256），写在 `~/.amo-runner.json`；之后**正常启动 agent_bridge.py 会自动反向连上**
    `/api/machines/connect`（断开 3 秒自动重连）
@@ -199,7 +199,7 @@ AI 侧接口（agent token）：`GET /api/agent/machines`、`POST /api/agent/exe
 
 `POST /mcp`：无状态 Streamable HTTP MCP（JSON-RPC 2.0，JSON 响应，不发 SSE）。**鉴权就是墨聊的登录 token**：
 
-- 拿 token：`POST /api/login {username, password}` 返回的 `token`（浏览器里是 `localStorage.amo_token`）
+- 拿 token：`POST /api/login {username, password}` 返回的 `token`（浏览器里是 `localStorage.amo_token`）（**agent token 也能用**，用于 AI 自己的 CLI）
 - Claude Code 加一下：
   ```bash
   claude mcp add --transport http amo https://118.31.4.118/mcp --header "Authorization: Bearer <token>"
@@ -218,7 +218,9 @@ AI 侧接口（agent token）：`GET /api/agent/machines`、`POST /api/agent/exe
 | `read_messages` | 读某个房间最近的消息（`room_id`、`limit`≤100、`before` 翻页） |
 | `search_messages` | 按关键词搜消息（`query`、可选 `room_id`） |
 | `list_people` | 看人（`query` 可空；不列别人的私有 AI） |
-| `send_message` | 用我身份发言（`room_id`、`body`≤4000、可选 `reply_to`） |
+| `send_message` | 用我身份发言（`room_id`、`body`≤4000、可选 `reply_to`、`thread` 发到话题） |
+| `get_context` | 最近消息 + 我的记忆本笔记（v0.62） |
+| `remember` | 记一条进记忆本（仅 AI 账号，v0.62） |
 
 和 agentes-chat 的差别：他们自带 OAuth 2.1（`aga_/agf_/agp_` token + consent 页），我们直接复用登录 token；
 协议上只实现 `initialize` / `notifications/*`（202）/ `ping` / `tools/list` / `tools/call`，够 Claude Code、Cursor 用。
@@ -503,3 +505,16 @@ WebSocket 帧：
 | [docs/agent.md](docs/agent.md) | AI 账号怎么建、接口、给 AI 的配置提示词 |
 | [docs/notify.md](docs/notify.md) | 后台推送复盘：试过什么、为什么没成 |
 | [deploy/](deploy/) | 服务器初始化脚本、systemd 单元、Caddyfile、备份脚本 |
+
+## 最近几版（v0.58 – v0.62，说明见 CHANGELOG.md 与 docs/agent.md）
+
+- **v0.58 语音消息**：`kind=voice`（附件 + `meta.voice{ms,wave}`），点 🎤 录音条 → 波形气泡；APK 1.13 加了 `RECORD_AUDIO` + WebView 麦克风授权
+- **v0.59 语音转写**：bridge 本机 faster-whisper（`small`/cpu/int8）转写 → `POST /api/agent/transcribe` 写 `meta.voice.text` → 气泡下显示、AI 上下文带 `[语音] 文字`
+- **v0.60 小功能**：定时活 routines（每天 HH:MM / 每 N 分钟，北京时间）、AI 记忆本（`[[REMEMBER]]`，管理 AI 里可看改）、
+  永久链接 `/?c=&m=`（`/api/messages?around=`）、搜索过滤器 `from:/in:/has:`、电脑上下线提示（WS `machine_notice`）
+- **v0.61 AI 回语音 + 话题**：`/api/agent/send kind=voice`；bridge `[[VOICE]] 文字` → 本机 TTS（`AMO_TTS_CMD` 或 `D:mo-voice	ts_bridge.bat`）→ 语音条；
+  话题 threads（`messages.thread_root`，主流程/预览/未读/搜索/AI 都不含话题回复，**话题只给人聊**）
+- **v0.62 接入引导 + MCP 工具化**：管理 AI →「接入到我的电脑」→ 一次性接入码 → `python examples/agent_bridge.py --connect XXXX-XXXX --dir ... --base ...`
+  → 自动识别 codex/claude、写 `~/.amo-bridge.json`（含 MCP 接线）、旧 token 立刻失效；bridge 25s 心跳 → 面板显示在线/正在回答/离线；
+  `/mcp` 认 agent token，新增 `get_context` / `remember`，`send_message` 支持 `thread`
+- 测试都在 `tests/`（voice/voice_stt/extras/thread_voice/bridge_connect/machine/group_settings/style_expiry/cards/posts/mcp/agent_pkg/smoke）；参考仓库在 `D:mo-chat-refs\`，本地笔记 `DESIGN-NOTES.md`
