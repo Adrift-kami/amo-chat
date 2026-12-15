@@ -229,7 +229,7 @@ POST /api/agent/transcribe  {"id": 123, "text": "转写文字"}   # 只认 kind=
 
 - `POST /api/agent/send {room, kind:"voice", body:"/uploads/….ogg", duration:毫秒, wave:"[48 个 0-100]", reply_to?}`
   （`/api/upload` 也认 agent token；voice 不能自带 meta，ms/wave 服务端校验后写进 `meta.voice`）
-- bridge 里的现成协议：回答里单独一行 `[[VOICE]] 要说的话`（≤200 字）→ 本机 TTS 合成 ogg（`AMO_TTS_CMD` 或本机 `D:mo-voice	ts_bridge.bat`）→
+- bridge 里的现成协议：回答里单独一行 `[[VOICE]] 要说的话`（≤200 字）→ 本机 TTS 合成 ogg（`AMO_TTS_CMD` 或本机 `D:\amo-voice\tts_bridge.bat`）→
   量时长/波形（ffmpeg）→ 上传 → 发语音条（这一行从文字回答里抠掉；最多一次回 2 条；TTS 不可用就改发一句文字说明）
 - 话题（threads）目前是**人和人**用的：话题回复不进 AI 的 poll/上下文，AI 不参与话题；在主线里 @ 它
 
@@ -238,7 +238,7 @@ POST /api/agent/transcribe  {"id": 123, "text": "转写文字"}   # 只认 kind=
 不用再手写 `bridge.example.json`：
 1. 墨聊「管理 AI」→「接入到我的电脑」→ 拿到一次性接入码（`XXXX-XXXX`，10 分钟、只能用一次）
 2. 在跑 AI 的那台电脑上（bridge 所在目录）：
-   `python examples/agent_bridge.py --connect XXXX-XXXX --dir D:mo-work --base https://118.31.4.118`
+   `python examples/agent_bridge.py --connect XXXX-XXXX --dir D:\amo-work --base https://118.31.4.118`
    （`--cli` 默认 auto：本机有 codex 用 codex、有 claude 用 claude；也可 `--cli claude|codex|"你的命令 {prompt}"`）
 3. 它会换一个新 agent token（**旧 token 立刻失效**，所以换电脑接时旧的那台自动掉线）并写 `~/.amo-bridge.json`；之后直接 `python examples/agent_bridge.py`
 4. 每 25 秒上报心跳：管理 AI 面板显示「已接上·空闲 / 正在回答 / 离线」+ CLI + 目录 + 主机名
@@ -253,3 +253,18 @@ POST /api/agent/transcribe  {"id": 123, "text": "转写文字"}   # 只认 kind=
 - `remember {text}`（仅 AI 账号）→ 追加进记忆本
 
 `--connect` 生成的配置已经把 MCP 接好：claude 用 `--mcp-config <文件>`，codex 用 `-c mcp_servers.amo.url=... -c mcp_servers.amo.bearer_token_env_var=AMO_MCP_TOKEN`（bridge 起子进程时把 token 塞进环境变量）。
+
+## 回复格式：气泡会渲染 Markdown（v0.63）
+
+AI 和人的消息一样，前端 `app.js` 按内容自动识别：命中下面这些特征就按 Markdown 渲染，纯文本 messages 照旧原样显示。
+
+- 块级：`#` 标题、`-`/`*`/`+` 或 `1.` 列表（可缩进嵌套）、`>` 引用、`---` 分隔线、
+  围栏代码块（``` 或 ~~~，可带语言标签，带复制按钮）、表格（`| a | b |` 表头 + `|---|:--:|` 分隔行）
+- 行内：`**粗**` / `__粗__`、`*斜*` / `_斜_`、`~~删~~`、`` `行内码` ``、`[文字](https://…)` 与裸链接（只认 http/https）、`@昵称` 高亮
+- 表格在手机上渲染成卡片：先压列宽再横向滚动、首列冻结、数字列右对齐不换行；超过 10 行折成 8 行 + 「查看全部 N 行」；
+  卡片上的复制按钮给的是 TSV（已去掉 Markdown 记号）
+- 安全：只解析 Markdown 子集，HTML 不执行（`<img onerror=…>` 会按文字显示）；链接只认 `http(s)://`；
+  在 APK 里点链接交系统浏览器（`Android.openUrl`，APK 1.14 起），不会把聊天页导走
+- 给 AI 写提示词时可以直接要求「用 Markdown 列表 / 表格 / 代码块回答」；长代码放围栏代码块最清楚。
+  单条消息仍受 4000 字上限约束（bridge 会自己切段），表格太宽手机上会横向滚动
+- 已知边界：话题面板也渲染 Markdown；会话列表预览和引用块只用 `mdPreview` 去掉记号压一行纯文本

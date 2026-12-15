@@ -52,7 +52,7 @@
 - **AI 回语音**
   - 服务端：`POST /api/agent/send` 支持 `kind:"voice"`（Duration/Wave 字段；`voiceBodyOK` + 1–600000ms + parseVoiceWave；voice 不收 meta；
     写 `meta.voice{ms,wave}`、origin=agent、支持 reply_to）；`/api/upload` 本来就认 agent token
-  - bridge：`[[VOICE]] 行内内容` 协议（最多 2 条）：`tts_synthesize`（`AMO_TTS_CMD` 或 `D:mo-voice	ts_bridge.bat` 云夏，临时 txt 清掉、失败清 ogg）
+  - bridge：`[[VOICE]] 行内内容` 协议（最多 2 条）：`tts_synthesize`（`AMO_TTS_CMD` 或 `D:\amo-voice\tts_bridge.bat` 云夏，临时 txt 清掉、失败清 ogg）
     → `pcm_measure`（ffmpeg 解码 16k 单声道 PCM → 时长 + 48 点 RMS 归一化波形）→ `upload_file`（multipart 带 agent token）→ 发语音条；
     VOICE 行从回答抠掉；只剩 VOICE 且一条都没发出去 → 改发文字说明（不静默吞）；`build_prompt` 里语音触发时提示可用 [[VOICE]]
   - 前端不用改（AI 语音条就是普通 kind=voice 气泡）

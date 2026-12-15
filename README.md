@@ -513,11 +513,11 @@ WebSocket 帧：
 - **v0.59 语音转写**：bridge 本机 faster-whisper（`small`/cpu/int8）转写 → `POST /api/agent/transcribe` 写 `meta.voice.text` → 气泡下显示、AI 上下文带 `[语音] 文字`
 - **v0.60 小功能**：定时活 routines（每天 HH:MM / 每 N 分钟，北京时间）、AI 记忆本（`[[REMEMBER]]`，管理 AI 里可看改）、
   永久链接 `/?c=&m=`（`/api/messages?around=`）、搜索过滤器 `from:/in:/has:`、电脑上下线提示（WS `machine_notice`）
-- **v0.61 AI 回语音 + 话题**：`/api/agent/send kind=voice`；bridge `[[VOICE]] 文字` → 本机 TTS（`AMO_TTS_CMD` 或 `D:mo-voice	ts_bridge.bat`）→ 语音条；
+- **v0.61 AI 回语音 + 话题**：`/api/agent/send kind=voice`；bridge `[[VOICE]] 文字` → 本机 TTS（`AMO_TTS_CMD` 或 `D:\amo-voice\tts_bridge.bat`）→ 语音条；
   话题 threads（`messages.thread_root`，主流程/预览/未读/搜索/AI 都不含话题回复，**话题只给人聊**）
 - **v0.62 接入引导 + MCP 工具化**：管理 AI →「接入到我的电脑」→ 一次性接入码 → `python examples/agent_bridge.py --connect XXXX-XXXX --dir ... --base ...`
   → 自动识别 codex/claude、写 `~/.amo-bridge.json`（含 MCP 接线）、旧 token 立刻失效；bridge 25s 心跳 → 面板显示在线/正在回答/离线；
   `/mcp` 认 agent token，新增 `get_context` / `remember`，`send_message` 支持 `thread`
 - **v0.63 气泡 Markdown 渲染**：标题/粗斜体/删除线/行内码/列表/引用/分隔线/代码块/链接/表格卡片（横滚+首列冻结+复制 TSV+>10 行折 8 行）；
   全程 DOM API 防 XSS，链接只认 http(s) 且走 `Android.openUrl`（APK 1.14）交系统浏览器；纯文本走老路径零回归；测试 `tests/markdown_test.py` 59 项
-- 测试都在 `tests/`（markdown/voice/voice_stt/extras/thread_voice/bridge_connect/machine/group_settings/style_expiry/cards/posts/mcp/agent_pkg/smoke）；参考仓库在 `D:mo-chat-refs\`，本地笔记 `DESIGN-NOTES.md`
+- 测试都在 `tests/`（markdown/voice/voice_stt/extras/thread_voice/bridge_connect/machine/group_settings/style_expiry/cards/posts/mcp/agent_pkg/smoke）；参考仓库在 `D:\amo-chat-refs\`，本地笔记 `DESIGN-NOTES.md`
