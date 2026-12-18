@@ -898,6 +898,7 @@ func agentFeed(userID, after int64, limit int) ([]agentMsg, int64) {
 		JOIN members mem ON mem.room_id=m.room_id AND mem.user_id=?
 		JOIN users u ON u.id=m.user_id
 		WHERE m.id>? AND m.id>mem.join_msg AND m.revoked=0 AND m.thread_root=0
+		  AND m.meta NOT LIKE '%"trace":%'
 		ORDER BY m.id ASC LIMIT ?`, userID, after, limit)
 	if err != nil {
 		return nil, after
@@ -938,6 +939,7 @@ func recentMessages(roomID int64, n int, afterID int64) []agentMsg {
 		JOIN rooms r ON r.id=m.room_id
 		JOIN users u ON u.id=m.user_id
 		WHERE m.room_id=? AND m.kind IN ('text','voice') AND m.revoked=0 AND m.thread_root=0 AND m.id>?
+		  AND m.meta NOT LIKE '%"trace":%'
 		ORDER BY m.id DESC LIMIT ?`, roomID, afterID, n)
 	if err != nil {
 		return nil

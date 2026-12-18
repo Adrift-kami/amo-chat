@@ -203,6 +203,7 @@ func main() {
 	mux.HandleFunc("POST /api/agent/send", agentAuth(handleAgentSend))
 	mux.HandleFunc("POST /api/agent/read", agentAuth(handleAgentRead))
 	mux.HandleFunc("POST /api/agent/typing", agentAuth(handleAgentTyping))
+	mux.HandleFunc("POST /api/agent/trace", agentAuth(handleAgentTrace))
 	mux.HandleFunc("POST /api/agent/route-log", agentAuth(handleAgentRouteLog))
 	mux.HandleFunc("POST /api/rooms/route", auth(handleRoomRoute))
 	mux.HandleFunc("POST /api/rooms/settings", auth(handleRoomSettings))
@@ -258,6 +259,7 @@ func main() {
 	mux.HandleFunc("POST /api/style", auth(handleSetStyle))
 	mux.HandleFunc("GET /ws", handleWS)
 	mux.HandleFunc("/mcp", handleMCP) // MCP server（无状态 Streamable HTTP，见 mcp.go）
+	mux.HandleFunc("GET /bridge/agent_bridge.py", handleBridgePy) // v0.65 标准接入：托管 bridge 脚本
 
 	up := filepath.Join(*dataDir, "uploads")
 	// 附件必须带身份：/<uploads/...> 是普通用户内容，不能匿名可取。

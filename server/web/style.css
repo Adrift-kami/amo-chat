@@ -872,3 +872,41 @@ input,textarea{font:inherit;color:inherit;background:none;border:0;outline:none}
 .md-more:active{background:var(--accent-soft)}
 /* 话题面板里的消息也吃同一套渲染 */
 .tmsg-body.md-on{white-space:normal}
+
+/* ---------------- 执行过程卡片（v0.65）：气泡里一条「终端回放」 ----------------
+   meta.trace = {state:run|ok|fail, secs, steps:[...], tail}，bridge 每 1.5 秒 patch 一次 */
+.bubble.trace-b{padding:0;background:transparent;white-space:normal}
+.msg.me .bubble.trace-b{background:transparent}
+.trace-card{
+  background:var(--bubble);border-radius:16px;overflow:hidden;
+  font-size:13px;line-height:1.45;max-width:100%;min-width:min(240px,62vw);
+  border:1px solid transparent;text-align:left
+}
+.msg.me .trace-card{background:var(--bubble-me)}
+.trace-card.ok{border-color:var(--line)}
+.trace-head{
+  display:flex;align-items:center;gap:4px;padding:9px 12px;cursor:pointer;
+  -webkit-user-select:none;user-select:none;color:var(--text);font-weight:600;font-size:13.5px
+}
+.trace-head:active{background:var(--accent-soft)}
+.trace-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.trace-caret{color:var(--muted);font-size:12px;margin-left:6px}
+.trace-card.run .trace-head{color:var(--accent-ink)}
+.trace-card.fail .trace-head{color:var(--danger)}
+.trace-body{padding:0 12px 10px;display:flex;flex-direction:column;gap:6px}
+.trace-empty{color:var(--muted)}
+.trace-step{min-width:0}
+.trace-step.say{color:var(--muted);font-size:12.5px}
+.trace-cmd,.trace-file{
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;
+  white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text)
+}
+.trace-file{color:var(--accent-ink)}
+.trace-card.fail .trace-cmd{color:var(--danger)}
+.trace-out{
+  margin:3px 0 0;padding:6px 8px;border-radius:8px;background:var(--panel-2);
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.4;
+  white-space:pre-wrap;overflow-wrap:anywhere;max-height:190px;overflow:auto;
+  -webkit-user-select:text;user-select:text
+}
+.trace-tail{padding:0 12px 10px;color:var(--muted);font-size:12.5px}

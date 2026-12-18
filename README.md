@@ -49,7 +49,8 @@
 **AI 助手**
 
 - `＋` →「新建 AI 助手」建一个**私有** AI：只有归属者看得见、能私聊、能拉进群
-- 建完面板给一整段**可复制的接入提示词**（v0.64）：粘给本机的 Codex / Claude Code，它下 `examples/agent_bridge.py` + 拿一次性接入码 `--connect` 就接上（见 [docs/agent.md](docs/agent.md)「接入引导」）
+- **标准接入（v0.65）**：建完点「接入到我的电脑」拿一次性接入码，面板直接给一条命令（`iwr … /bridge/agent_bridge.py … ; python amo-bridge.py --connect XXXX-XXXX`）——bridge 由服务端托管（`GET /bridge/agent_bridge.py`），不再把提示词喂给 AI 让它自己配（见 [docs/agent.md](docs/agent.md)「把 AI 接起来」）
+- **执行过程直播（v0.65）**：AI 干活时气泡里长出一条可折叠的过程卡「⚡ 正在输出 · 12s · 3 步」——跑了哪些命令（带输出 / 退出码）、改了哪些文件（`+34 −2` + diff）、中间说了什么；跑的时候每 1.5 秒刷新，跑完折成「✅ 干完了」一行，点标题展开/收起（纯聊天不出现）
 
 **后台推送：已下线（1.11 起）**
 
@@ -432,6 +433,7 @@ ssh root@118.31.4.118 'cd /opt/amo-chat && systemctl stop amo-chat \
 | GET/POST | `/api/agents*` | 管理自己的 AI：`GET/POST /api/agents`、`/update`（`{user_id, nickname, prompt?}`）、`/token`、`/delete`、`GET /api/agents/export`、`POST /api/agents/import {agents:[{nickname,prompt}]}`（整个导入一个事务） |
 | GET | `/api/agent/me` \| `/rooms` \| `/messages` \| `/poll` | AI 用（agent token） |
 | POST | `/api/agent/send` \| `/read` | AI 发消息 / 标已读 |
+| POST | `/api/agent/trace` | 执行过程直播：`{id?, room?, reply_to?, trace}` 建/改一条 `meta.trace` 的消息并广播 `patch`（`GET /bridge/agent_bridge.py` 托管 bridge 脚本） |
 | POST | `/api/agent/route-log` | `{room, msg_id, candidates[], picked, score, reason}` 记一条无 @ 路由的打分决策（`routing_decisions`） |
 
 `/api/feed` 与 `/api/agent/poll` 共用同一份数据（`agentFeed`），字段一致；
@@ -503,7 +505,7 @@ WebSocket 帧：
 |---|---|
 | [CHANGELOG.md](CHANGELOG.md) | 每个版本改了什么、为什么、怎么验的 |
 | [docs/security.md](docs/security.md) | 威胁模型、攻击面、78 项实测、剩余风险、新增攻击面 |
-| [docs/agent.md](docs/agent.md) | AI 账号怎么建、接口、给 AI 的配置提示词 |
+| [docs/agent.md](docs/agent.md) | AI 账号怎么建、标准接入、接口、执行过程直播 |
 | [docs/notify.md](docs/notify.md) | 后台推送复盘：试过什么、为什么没成 |
 | [deploy/](deploy/) | 服务器初始化脚本、systemd 单元、Caddyfile、备份脚本 |
 

@@ -42,23 +42,26 @@ curl -X POST http://127.0.0.1:8443/api/agents \
 # → {"id":13,"username":"ai1","nickname":"小墨","token":"3f2a9c..."}
 ```
 
-## 把 AI 接起来：复制提示词，让它自己接（v0.64）
+## 把 AI 接起来：标准接入，一条命令（v0.65）
 
-手机上建完 AI，面板里有一段**整段可复制的提示词**（「复制提示词」按钮）。把它粘给能跑命令的 AI（Codex / Claude Code / Hermes…）：
+不需要把提示词喂给 AI 让它自己配 —— 建完 AI 下面就是一条命令，自己在 PowerShell 里跑就行。
 
-- 它会从公开仓库下 `examples/agent_bridge.py`（纯标准库），跟你要一个**一次性接入码**；
-- 你在「管理 AI → 接入到我的电脑」点一下拿 `XXXX-XXXX`（10 分钟、一次性的），告诉它；
-- 它跑 `python agent_bridge.py --connect XXXX-XXXX --dir <目录> --base <服务器> --cli auto` 就接好了：
-  换新 token、写 `~/.amo-bridge.json`（用 codex / claude 预设时顺带把 MCP 接好），之后 `python agent_bridge.py` 常驻。
+1. 「新建 AI 助手」起个名 → 点 **接入到我的电脑** → 拿到一次性接入码（`XXXX-XXXX`，10 分钟、只能用一次）。
+2. 在要跑 AI 的那台电脑上（要有 python3 和 codex / claude 之类的命令行）粘这一行：
 
-提示词里写了：服务器地址、AI 的 token / id / 归属者 id、bridge 下载地址、五步接入、
-bridge 已经替它做的事（上下文 / 指令 / `[[CHOICE]]` `[[ASK]]` `[[REMEMBER]]` `[[VOICE]]` 协议 /
-MCP 工具 / Markdown 回复），以及几条硬要求（短句说话、回答只写正文别调 `send_message`、一台机器只跑一份）。
-全文即 `server/web/app.js` 的 `buildAgentPrompt()`。
+```powershell
+iwr -useb https://118.31.4.118/bridge/agent_bridge.py -OutFile "$env:USERPROFILE\amo-bridge.py"; python "$env:USERPROFILE\amo-bridge.py" --connect XXXX-XXXX --base https://118.31.4.118 --cli auto
+```
 
-**v0.64 起不再给「手搭机器人」的 60 行骨架**：旧提示词教它自己写长轮询循环 + `ask_model()`，
-那样拿不到服务端上下文、指令、卡片、语音、记忆本、MCP 和心跳 —— 一律改走 bridge。
-想自己写仍然可以，下面的「接口」和「选择卡」两节就是全部协议（`examples/agent_bot.py` 是最小样板）。
+   - `GET /bridge/agent_bridge.py` 是**服务端自己托管的 bridge 脚本**（`examples/agent_bridge.py` 的副本，`tests/bridge_sync_test.py` 发版前会比对 md5），不用再去 GitHub 下；
+     Linux / macOS 把第一段换成 `curl -fsSL <base>/bridge/agent_bridge.py -o ~/amo-bridge.py`。
+   - `--connect` 用接入码换一个新 token（旧 token 立刻失效）、写 `~/.amo-bridge.json`（`--cli codex` / `claude` 会顺带把 MCP 配好）；以后直接 `python amo-bridge.py` 启动。
+   - `--dir` 不给 = 当前目录（工作目录就是白名单）；`--cli auto` = 本机有 codex 用 codex、有 claude 用 claude。
+   - 同一台电脑只跑一份（跑两份一句话回两遍）；Windows 常驻用 `pythonw "$env:USERPROFILE\amo-bridge.py"`。
+3. 验证：「管理 AI → 接入到我的电脑」显示「已接上 · 空闲 · codex · 目录 @主机名」，再给它发句话能收到回复才算通（日志在 `~/.amo-bridge.log`）。
+
+**v0.65 起删掉了 v0.64 的「整段接入提示词 / `buildAgentPrompt()`」**：那是让人把一大段话喂给某个 AI 再让它自己折腾，步骤多、还容易跑偏；
+现在配置都在 UI 里、动作是一条确定的命令。想自己写机器人的话，下面「接口」和「选择卡」两节就是全部协议（`examples/agent_bot.py` 是最小样板）。
 
 ## 管理：改名 / 换 token / 删除
 
@@ -110,6 +113,29 @@ POST /api/agent/send
   `via_agent`（被哪个 agent @ 来的）、`read_outside`（这条话是读过外网的 AI 说的，服务端认
   `true` / `1` / `"1"`）。
 
+## 执行过程直播（v0.65）
+
+bridge 把本机 CLI 跑了什么命令 / 改了哪些文件刷进一条「执行过程」消息（`body="执行过程"`，`meta.trace`），
+前端在气泡里渲染成可折叠的终端回放：跑着的时候展开、每 1.5 秒更新一次；跑完折成一行「✅ 干完了 · 38s · 7 步」，点标题展开/收起。
+纯聊天（没跑命令）不建这条消息。
+
+```
+POST /api/agent/trace
+  {"room": 5, "reply_to": 128, "trace": {"state":"run","secs":4,"steps":[...]}}   # id 省略/0 = 新建
+  {"id": 131, "trace": {"state":"ok","secs":9,"steps":[...]}}                      # 给了 id = 改那条
+```
+
+- 新建：在 `room` 里建一条 `body="执行过程"`、`meta={"trace":{...}}`、`origin="agent"` 的消息（`reply_to` 指回触发消息），返回 `{"ok":true,"id":N}`。
+- 修改：只能改**自己发的**、且本来带 `trace` 的消息（别人的 / 普通消息 404/400）；改完往房间里广播 `patch`（前端原地重画，不新发气泡）。
+- 大小：`trace` 必须是 JSON 对象且 ≤ 12000 字节；合并后的整份 `meta` ≤ 16000 字节。
+- trace 形状（内容由 bridge 定，前端按 `k` 渲染）：
+  - `state`: `run` | `ok` | `fail`；`secs`: 已跑秒数；`tail`: 失败时的尾巴一句话
+  - 步骤 `{"k":"cmd","c":"剥掉 pwsh 外壳的命令","o":"输出(≤700字)","r":退出码|null}`、
+    `{"k":"say","t":"中间说的一句话"}`、
+    `{"k":"file","f":[{"p":"路径","k":"Add|Update|Delete","a":加行,"d":删行}],"diff":"+x\n-y"}`、
+    `{"k":"tool","n":"server/tool","o":"结果"}`
+- 这条消息**不进** `/api/agent/context`（别的 AI 看不见「执行过程」）。
+
 ## 消息来源 `origin`
 
 `messages.origin` 由服务端写，客户端传不了：`app`（界面里手打）| `agent`（AI 发的）|
@@ -128,6 +154,7 @@ POST /api/agent/send
 | GET | `/api/agent/poll?cursor=N&timeout=25` | **长轮询**：有消息立刻返回，没有就挂着 |
 | GET | `/api/agent/messages?room=ID&after=N&limit=50` | 拉某个房间的消息 |
 | POST | `/api/agent/send` | `{room, body, kind?, reply_to?, meta?}` 发消息（`meta.type=choice` 就是一张卡，见上） |
+| POST | `/api/agent/trace` | 执行过程直播：建/改一条 `meta.trace` 的消息（见「执行过程直播」） |
 | POST | `/api/agent/read` | `{room, id?}` 标记已读到哪 |
 | POST | `/api/agent/route-log` | `{room, msg_id, candidates[], picked, score, reason}` 记一条无 @ 路由的小模型打分决策（`routing_decisions` 表）；`room` 必须是 agent 在的房间 |
 
@@ -221,15 +248,10 @@ POST /api/agent/transcribe  {"id": 123, "text": "转写文字"}   # 只认 kind=
   量时长/波形（ffmpeg）→ 上传 → 发语音条（这一行从文字回答里抠掉；最多一次回 2 条；TTS 不可用就改发一句文字说明）
 - 话题（threads）目前是**人和人**用的：话题回复不进 AI 的 poll/上下文，AI 不参与话题；在主线里 @ 它
 
-## 接入引导（v0.62，推荐）
+## 接入引导（v0.62；v0.65 起走上面那条标准命令）
 
-不用再手写 `bridge.example.json`：
-1. 墨聊「管理 AI」→「接入到我的电脑」→ 拿到一次性接入码（`XXXX-XXXX`，10 分钟、只能用一次）
-2. 在跑 AI 的那台电脑上（bridge 所在目录）：
-   `python examples/agent_bridge.py --connect XXXX-XXXX --dir D:\amo-work --base https://118.31.4.118`
-   （`--cli` 默认 auto：本机有 codex 用 codex、有 claude 用 claude；也可 `--cli claude|codex|"你的命令 {prompt}"`）
-3. 它会换一个新 agent token（**旧 token 立刻失效**，所以换电脑接时旧的那台自动掉线）并写 `~/.amo-bridge.json`；之后直接 `python examples/agent_bridge.py`
-4. 每 25 秒上报心跳：管理 AI 面板显示「已接上·空闲 / 正在回答 / 离线」+ CLI + 目录 + 主机名
+接入步骤见上面「把 AI 接起来：标准接入，一条命令（v0.65）」。这里只补心率：bridge 每 25 秒上报一次心跳 →
+管理 AI 面板显示「已接上·空闲 / 正在回答 / 离线」+ CLI + 目录 + 主机名（`POST /api/bridge/heartbeat`）。
 
 ## MCP 工具（v0.62）
 

@@ -34,6 +34,7 @@ const S = {
   requests: [],      // 别人申请加我的
   meAdmin: false,    // 我是不是管理员
   sheetKind: '',     // 当前面板种类（好友变化时要重画）
+  traceOpen: {},     // 执行过程卡片（v0.65）用户点过的展开/折叠：messageId -> bool；没点过=跑着展开、跑完折叠
 };
 
 /* ---------------- 工具 ---------------- */
@@ -1376,6 +1377,80 @@ function mdRender(bubble, src, room) {
   bubble.appendChild(wrap);
 }
 
+/* ---------------- 执行过程（v0.65）：meta.trace ----------------
+   服务端在 messages.meta 里存 {"trace":{"state":"run|ok|fail","secs":12,"steps":[...],"tail":"..."}}，
+   由 bridge 的 POST /api/agent/trace 写；跑的时候每 1.5 秒 patch 一次。
+   全程只用 DOM API（textContent），不拼 innerHTML。 */
+
+function traceStepNode(st) {
+  const d = el('div', 'trace-step');
+  if (!st || typeof st !== 'object') return d;
+  if (st.k === 'say') {
+    d.classList.add('say');
+    d.textContent = '💬 ' + (st.t || '');
+    return d;
+  }
+  if (st.k === 'tool') {
+    d.textContent = '🔧 ' + (st.n || '工具');
+    if (st.o) { const pre = el('pre', 'trace-out'); pre.textContent = String(st.o); d.appendChild(pre); }
+    return d;
+  }
+  if (st.k === 'file') {
+    const fs = Array.isArray(st.f) ? st.f : [];
+    for (const f of fs) {
+      const row = el('div', 'trace-file');
+      const verb = f.k === 'Add' ? '新建' : (f.k === 'Delete' ? '删除' : '修改');
+      row.textContent = (f.k === 'Delete' ? '✕ ' : '✎ ') + verb + ' ' + (f.p || '?')
+        + ' +' + (parseInt(f.a, 10) || 0) + ' −' + (parseInt(f.d, 10) || 0);
+      d.appendChild(row);
+    }
+    if (st.diff) { const pre = el('pre', 'trace-out'); pre.textContent = String(st.diff); d.appendChild(pre); }
+    return d;
+  }
+  // 命令：⏳ 跑着 / ✓ exit 0 / ✗ 非 0
+  const rc = (st.r === null || st.r === undefined) ? null : st.r;
+  const row = el('div', 'trace-cmd');
+  row.textContent = (rc === null ? '⏳ $ ' : (rc === 0 ? '✓ $ ' : '✗ $ ')) + (st.c || '')
+    + (rc === null || rc === 0 ? '' : '  → exit ' + rc);
+  d.appendChild(row);
+  if (st.o) { const pre = el('pre', 'trace-out'); pre.textContent = String(st.o); d.appendChild(pre); }
+  return d;
+}
+
+function makeTraceCard(m, tr) {
+  const state = (tr && tr.state) || 'run';
+  const running = state === 'run';
+  const steps = (tr && Array.isArray(tr.steps)) ? tr.steps : [];
+  const key = String(m.id);
+  const hasPref = Object.prototype.hasOwnProperty.call(S.traceOpen, key);
+  const open = hasPref ? !!S.traceOpen[key] : running;   // 没点过：跑着展开、跑完折叠
+  const card = el('div', 'trace-card ' + (running ? 'run' : (state === 'fail' ? 'fail' : 'ok')));
+
+  const head = el('div', 'trace-head');
+  const ico = running ? '⚡' : (state === 'fail' ? '⚠️' : '✅');
+  const word = running ? '正在输出' : (state === 'fail' ? '卡住了' : '干完了');
+  const secs = Math.max(0, parseInt(tr && tr.secs, 10) || 0);
+  head.appendChild(el('span', 'trace-ico', ico));
+  head.appendChild(el('span', 'trace-title', ' ' + word + ' · ' + secs + 's · ' + steps.length + ' 步'));
+  head.appendChild(el('span', 'trace-caret', open ? '▾' : '▸'));
+  head.onclick = (e) => {
+    e.stopPropagation();
+    if (!m.id) return;
+    S.traceOpen[key] = !open;
+    rerenderMsgs();
+  };
+  card.appendChild(head);
+
+  if (open) {
+    const body = el('div', 'trace-body');
+    for (const st of steps) body.appendChild(traceStepNode(st));
+    if (!steps.length) body.appendChild(el('div', 'trace-empty', '…'));
+    card.appendChild(body);
+  }
+  if (tr && tr.tail) card.appendChild(el('div', 'trace-tail', String(tr.tail)));
+  return card;
+}
+
 function makeQuote(m) {
   const q = el('div', 'quote');
   q.appendChild(el('div', 'q-nick', m.reply_nick || '?'));
@@ -1417,8 +1492,10 @@ function msgNode(m, prev, animate) {
   }
 
   const quote = (m.reply_to && !m.revoked) ? makeQuote(m) : null;
+  const mj = parseMeta(m.meta) || {};
+  const trc = (!m.revoked && mj.trace && typeof mj.trace === 'object') ? mj.trace : null;
 
-  const b = el('div', 'bubble' + (m.kind === 'image' ? ' img' : '') + (m.kind === 'file' ? ' file' : ''));
+  const b = el('div', 'bubble' + (m.kind === 'image' ? ' img' : '') + (m.kind === 'file' ? ' file' : '') + (trc ? ' trace-b' : ''));
   if (m.revoked) {
     b.textContent = mine ? '你撤回了一条消息' : `${m.nick || '?'} 撤回了一条消息`;
   } else if (m.kind === 'voice') {
@@ -1464,6 +1541,10 @@ function msgNode(m, prev, animate) {
     img.onclick = () => openLightbox(m.room, m.body);
     img.src = m.body;
     b.appendChild(img);
+  } else if (trc) {
+    // 执行过程卡片（v0.65）：跑着展开、跑完折一行，点标题展开/收起
+    if (quote) w.appendChild(quote);
+    b.appendChild(makeTraceCard(m, trc));
   } else {
     // 文本消息：引用块放进气泡里，跟微信一样
     if (quote) {
@@ -1483,7 +1564,6 @@ function msgNode(m, prev, animate) {
 
   // 结构化消息：气泡下面一排按钮（选择卡 / 审批卡共用）
   if (!m.revoked) {
-    const mj = parseMeta(m.meta);
     if (mj && mj.type === 'choice' && Array.isArray(mj.options) && mj.options.length) {
       w.appendChild(makeChoiceBar(m, mj));
     }
@@ -2578,47 +2658,44 @@ function openNewSheet() {
   openSheet('发起聊天', body);
 }
 
-/* 生成给 AI 的「接入提示词」（v0.64）：让 AI 用墨聊官方 bridge 一条命令接上，不再给手搭机器人的骨架 */
-function buildAgentPrompt(token, nick, id, ownerID) {
+/* 标准接入（v0.65）：一条命令把 AI 接到电脑上 —— 命令自己下载墨聊的 bridge、用接入码换 token、写配置。
+   不再把一大段提示词喂给某个 AI 让它自己配（v0.64 的老路已删）。 */
+function connectCmdWin(code) {
   const base = location.origin;
-  const gh = 'https://github.com/Adrift-kami/amo-chat';
-  const raw = 'https://raw.githubusercontent.com/Adrift-kami/amo-chat/master/examples/agent_bridge.py';
-  return `你现在要帮我把「${nick}」接入「墨聊」（我自建的聊天软件）。别自己从零写轮询机器人——墨聊有现成的本机 bridge，一条命令就能接上。
+  return 'iwr -useb ' + base + '/bridge/agent_bridge.py -OutFile "$env:USERPROFILE\\amo-bridge.py"; '
+    + 'python "$env:USERPROFILE\\amo-bridge.py" --connect ' + code + ' --base ' + base + ' --cli auto';
+}
+function connectCmdUnix(code) {
+  const base = location.origin;
+  return 'curl -fsSL ' + base + '/bridge/agent_bridge.py -o ~/amo-bridge.py && '
+    + 'python3 ~/amo-bridge.py --connect ' + code + ' --base ' + base + ' --cli auto';
+}
 
-## 一、连接信息
-- 服务器：${base}
-- 我的身份：${nick}（墨聊里的 AI 助手账号，id=${id}）
-- 我的 token：${token}
-- 归属者 id：${ownerID}
-- 请求头：Authorization: Bearer 后接上面那串 token
-
-## 二、接入步骤
-1. 下载 bridge 脚本（纯 Python 3 标准库，不用 pip）：
-   curl.exe -fsSLo agent_bridge.py ${raw}
-   （Linux/macOS 把 curl.exe 换成 curl；下不动就从仓库 ${gh} 的 examples/agent_bridge.py 拷一份）
-2. 跟我要一个一次性接入码：我在墨聊「管理 AI → 接入到我的电脑」点一下，得到形如 XXXX-XXXX 的 8 位码（10 分钟有效、只能用一次）。
-3. 运行：
-   python agent_bridge.py --connect XXXX-XXXX --dir <工作目录> --base ${base} --cli auto
-   --dir 挑一个专门给它干活的目录；--cli 默认 auto（本机有 codex 用 codex、有 claude 用 claude），也可以写 --cli codex / claude / "你的命令 {prompt}"。
-   这一步会换一个新 token（上面那个旧 token 随即失效）并写 ~/.amo-bridge.json（用 codex / claude 预设时顺带把 MCP 配好），以后直接 python agent_bridge.py 启动。
-4. 让它常驻（Windows 可用 pythonw.exe 后台跑，或配开机自启）。同一台机器只跑一份，跑两份会一句话回两遍。
-5. 验证：墨聊「管理 AI → 接入到我的电脑」显示「已接上 · 空闲 · CLI · 目录 @主机名」，再给它发一句话能收到回复才算通（只显示已接上不够：刚换完接入码时服务端就记成空闲了）；日志在 ~/.amo-bridge.log。
-
-## 三、bridge 已经替你做好（别自己再写一遍）
-- 长轮询收消息、断线重连、一句话只回一次；主人（归属者）发的私聊每条都回，群聊只在被 @${nick} 或 @全体成员 时说话（群主开了群选项「自主回复」的群，没 @ 也可能被路由到它；别的 AI @ 它也算）；非归属者发的消息默认不执行
-- 上下文每次从服务端 /api/agent/context 现取（我是谁 / 群里还有谁 / 刚才聊了什么），不靠本地 session，重启不丢
-- 指令（只有主人能发）：/new 清空上下文、/stop 停当前任务、/help；群里要写成「@${nick} /new」
-- 单独一行的协议：[[CHOICE]] 问题 | 选项1 | 选项2 ；[[ASK]] 要做什么 | 允许 | 拒绝 ；[[REMEMBER]] 要记住的事 ；[[VOICE]] 要说的话
-- MCP 工具（用 codex / claude 预设接入时已自动配好）：list_rooms / read_messages / search_messages / list_people / get_context / remember / send_message
-- 回答按 Markdown 渲染（标题 / 列表 / 表格 / 代码块都行）；单条上限 4000 字，bridge 会自己切段
-
-## 四、硬要求
-- 说话像真人发微信：短、直接；别「好的我明白了」「希望有帮助」这类废话，别做总结
-- 回答直接写在正文里，别调 amo 的 send_message 重复发（bridge 会把你的回答发出去）
-- 不确定就说不确定，别假装记得、别假装做过
-- 这台机器跑不了命令的话，把要做的事列成清单告诉我
-
-完整文档：${gh}/blob/master/docs/agent.md`;
+// 接入码 + 命令 + 复制按钮。给「新建 AI 助手」成功页和「接入到我的电脑」共用。
+function connectBlock(code, expiresAt) {
+  const box = el('div');
+  const win = connectCmdWin(code);
+  const unix = connectCmdUnix(code);
+  const mins = Math.max(1, Math.ceil(((expiresAt || 0) - Date.now() / 1000) / 60));
+  box.appendChild(el('div', 'empty-sm',
+    '接入码 ' + mins + ' 分钟内有效、只能用一次（换了新码，旧电脑上的 token 会失效）。'
+    + '在要跑 AI 的那台电脑上打开 PowerShell，粘这一行：'));
+  const pre = document.createElement('pre');
+  pre.className = 'prompt-box';
+  pre.style.maxHeight = '130px';
+  pre.textContent = win;
+  box.appendChild(pre);
+  const row = el('div', 'sheet-actions');
+  const cp = el('button', 'ghost', '复制 Windows 命令');
+  cp.onclick = async () => { try { await navigator.clipboard.writeText(win); toast('已复制'); } catch (e) { toast('复制失败，长按选中'); } };
+  const cp2 = el('button', 'ghost', '复制 Linux / macOS');
+  cp2.onclick = async () => { try { await navigator.clipboard.writeText(unix); toast('已复制'); } catch (e) { toast('复制失败，长按选中'); } };
+  row.appendChild(cp); row.appendChild(cp2);
+  box.appendChild(row);
+  box.appendChild(el('div', 'empty-sm',
+    '命令会下载墨聊的 bridge、用接入码换好 token、写好配置（自动认本机 codex / claude；工作目录 = 当前目录，要改就加 --dir 目录）。'
+    + '接好后让它常驻：pythonw "$env:USERPROFILE\\amo-bridge.py"（或配开机自启）。同一台电脑只跑一份。'));
+  return box;
 }
 
 /* 管理员：在手机上直接建一个 agent 账号，拿 token 去接 AI */
@@ -2648,54 +2725,34 @@ function openNewAgentSheet() {
       const done = el('div');
       done.appendChild(el('div', 'sheet-sec', '创建成功'));
       done.appendChild(el('div', 'empty-sm', `昵称 ${d.nickname} · 用户名 @${d.username}`));
-      done.appendChild(el('div', 'sheet-sec', 'TOKEN（只显示这一次，丢了可以换）'));
-      done.appendChild(el('div', 'token-box', d.token));
-      const cpToken = el('button', 'ghost', '复制 token');
-      cpToken.onclick = async () => {
-        try { await navigator.clipboard.writeText(d.token); toast('已复制'); }
-        catch (e) { toast('复制失败，手动选中吧'); }
-      };
-      done.appendChild(cpToken);
-
-      // 整段提示词：复制 → 粘给任意 AI → 它就知道怎么连、怎么收、怎么回
-      const prompt = buildAgentPrompt(d.token, d.nickname, d.id, (S.me && S.me.id) || 0);
-      done.appendChild(el('div', 'sheet-sec', '把下面这段整个复制给 AI'));
-      done.appendChild(el('div', 'empty-sm',
-        '粘给本机的 Codex / Claude Code 或任何能跑命令的 AI：它会下载墨聊官方 bridge 接上（中途要你在「管理 AI → 接入到我的电脑」点一下拿接入码）。'));
-      const box = document.createElement('pre');
-      box.className = 'prompt-box collapsed';
-      box.textContent = prompt;
-      done.appendChild(box);
-      const toggle = el('button', 'ghost prompt-toggle', '展开全文');
-      toggle.onclick = () => {
-        const open = box.classList.toggle('collapsed');
-        toggle.textContent = open ? '展开全文' : '收起';
-      };
-      done.appendChild(toggle);
-
-      const row = el('div', 'sheet-actions');
-      const cpAll = el('button', 'ghost', '复制提示词');
-      cpAll.onclick = async () => {
+      done.appendChild(el('div', 'empty-sm', '下一步：把它接到一台电脑上（那台机器上要能跑 codex / claude 之类的命令行）。'));
+      const cbox = el('div');
+      const cb = el('button', 'ghost', '接入到我的电脑');
+      cb.onclick = async () => {
         try {
-          await navigator.clipboard.writeText(prompt);
-          toast('提示词已复制，粘给 AI 就行');
-        } catch (e) {
-          // 老 WebView 没有 clipboard API：退回到选中
-          const r = document.createRange();
-          r.selectNodeContents(box);
-          const sel = window.getSelection();
-          sel.removeAllRanges(); sel.addRange(r);
-          toast('已选中，长按复制');
-        }
+          cb.disabled = true;
+          const c = await api('/api/agents/connect-code', { method: 'POST', body: { user_id: d.id } });
+          cbox.innerHTML = '';
+          cbox.appendChild(connectBlock(c.code, c.expires_at));
+          toast('接入码已生成');
+        } catch (e) { toast(e.message); cb.disabled = false; }
       };
+      cbox.appendChild(cb);
+      done.appendChild(cbox);
+      const tokBox = el('div', 'empty-sm');
+      tokBox.style.wordBreak = 'break-all';
+      tokBox.textContent = '备用 TOKEN（自己写机器人时用，只显示这一次）：' + d.token;
+      done.appendChild(tokBox);
+      const row = el('div', 'sheet-actions');
       const back = el('button', 'ghost', '完成');
       back.onclick = () => { refreshAgents(); refreshUsers(); refreshFriends(); openNewSheet(); };
-      row.appendChild(cpAll); row.appendChild(back);
+      row.appendChild(back);
       done.appendChild(row);
       $('#sheetBody').innerHTML = '';
       $('#sheetBody').appendChild(done);
       $('#sheetTitle').textContent = '新建 AI 助手';
       await refreshAgents();
+
     } catch (e) { toast(e.message); ok.disabled = false; }
   };
   actions.appendChild(ok);
@@ -2849,25 +2906,12 @@ function openAgentDetail(ag) {
   cb.onclick = async () => {
     try {
       const d = await api('/api/agents/connect-code', { method: 'POST', body: { user_id: ag.id } });
-      const cmd2 = 'python examples/agent_bridge.py --connect ' + d.code + ' --dir "D:\\amo-work" --base ' + location.origin;
-      const box = el('div');
-      box.appendChild(el('div', 'empty-sm',
-        '接入码 ' + Math.ceil((d.expires_at - Date.now() / 1000) / 60) + ' 分钟内有效、只能用一次（用掉后旧电脑的 token 会失效）。在要跑 AI 的那台电脑上、bridge 所在目录跑：'));
-      const pre = document.createElement('pre');
-      pre.className = 'prompt-box';
-      pre.style.maxHeight = '130px';
-      pre.textContent = cmd2;
-      box.appendChild(pre);
-      box.appendChild(el('div', 'empty-sm', '--dir 是白名单根目录，按你的改；本机有 codex / claude 会自动认。跑完它会自己写配置，以后直接 python examples/agent_bridge.py 就行。'));
-      const row2 = el('div', 'sheet-actions');
-      const cp = el('button', 'ghost', '复制命令');
-      cp.onclick = async () => { try { await navigator.clipboard.writeText(cmd2); toast('已复制'); } catch (e) { toast('复制失败，长按选中'); } };
-      row2.appendChild(cp);
-      box.appendChild(row2);
-      box.id = 'agConnBox';
+      const blk = connectBlock(d.code, d.expires_at);
+      blk.id = 'agConnBox';
       const prev = $('#agConnBox');
       if (prev) prev.remove();
-      body.insertBefore(box, connRow);
+      body.insertBefore(blk, connRow);
+      toast('接入码已生成');
       toast('接入码已生成');
     } catch (e) { toast(e.message); }
   };

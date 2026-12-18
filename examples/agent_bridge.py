@@ -472,6 +472,209 @@ PARSERS = {"codex": parse_codex, "claude": parse_claude, "auto": parse_auto,
            "raw": lambda raw: (raw.strip() or None, [])}
 
 
+# ---------------------------------------------------------------- 过程直播（v0.65）
+#
+# codex exec --json 是实时事件流；把「跑了什么命令 / 改了哪些文件 / 中间说了什么」
+# 备成一条叫「执行过程」的消息（POST /api/agent/trace），跑的时候每 1.5 秒 patch 一次，
+# 前端把它渲染成气泡里的终端回放。没跑任何命令（纯聊天）就不建这条消息。
+
+TRACE_INTERVAL = 1.5
+TRACE_BYTES = 11000        # 整份 trace JSON 的上限（服务端 meta 上限 16000）
+TRACE_MAX_STEPS = 60
+
+_PATCH_FILE_RE = re.compile(r"^\*\*\* (Add|Update|Delete) File: (.+)$")
+
+
+def _tclip(s, n):
+    s = s or ""
+    return s if len(s) <= n else s[:max(0, n - 1)] + "…"
+
+
+def _tfriendly(cmd):
+    """把 ""C:\\...\\pwsh.exe" -Command 'go test ./...'"" 剥成 "go test ./..."；剥不出来原样返回。"""
+    c = (cmd or "").strip()
+    m = re.search(r"-Command\s+'(.+)'$", c, re.S)
+    if not m:
+        m = re.search(r"(?:^|\s)(?:-lc|-c)\s+'(.+)'$", c, re.S)
+    if m and m.group(1).strip():
+        c = m.group(1)
+    return re.sub(r"\s+", " ", c).strip()
+
+
+def tparse_patch(cmd):
+    """codex 的 apply_patch 在 Windows 上是一条命令（含 *** Begin Patch）：抽出文件/增删行数/diff。"""
+    if "*** Begin Patch" not in (cmd or ""):
+        return None
+    files, diff, cur = [], [], None
+    for ln in (cmd or "").splitlines():
+        m = _PATCH_FILE_RE.match(ln.strip())
+        if m:
+            cur = {"p": m.group(2).strip(), "k": m.group(1), "a": 0, "d": 0}
+            files.append(cur)
+            continue
+        if cur is None:
+            continue
+        if ln.startswith("+") and not ln.startswith("+++"):
+            cur["a"] += 1
+            diff.append(ln)
+        elif ln.startswith("-") and not ln.startswith("---"):
+            cur["d"] += 1
+            diff.append(ln)
+        elif ln.startswith("@@"):
+            diff.append(ln)
+    return (files, "\n".join(diff[:14])) if files else None
+
+
+class Trace:
+    """一次干活的执行过程。feed() 边收事件边记，payload() 出给前端的 JSON。线程安全。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.steps = []
+        self.by_id = {}
+        self.answer = ""
+
+    def has_action(self):
+        with self.lock:
+            return any(s.get("k") in ("cmd", "file", "tool") for s in self.steps)
+
+    def feed(self, ev):
+        with self.lock:
+            self._feed(ev)
+
+    def _step(self, iid, new):
+        st = self.by_id.get(iid) if iid else None
+        if st is None:
+            st = new
+            self.steps.append(st)
+            if iid:
+                self.by_id[iid] = st
+            while len(self.steps) > 200:
+                old = self.steps.pop(0)
+                for k, v in list(self.by_id.items()):
+                    if v is old:
+                        del self.by_id[k]
+        return st
+
+    def _feed(self, ev):
+        t = ev.get("type")
+        if t not in ("item.started", "item.updated", "item.completed"):
+            return
+        it = ev.get("item")
+        if not isinstance(it, dict):
+            return
+        typ, iid = it.get("type"), it.get("id") or ""
+        if typ == "command_execution":
+            cmd = it.get("command") or ""
+            p = tparse_patch(cmd) if cmd else None
+            if p:
+                files, diff = p
+                st = self._step(iid, {"k": "file", "f": files, "diff": diff})
+                st["f"], st["diff"] = files, diff
+            else:
+                st = self._step(iid, {"k": "cmd", "c": "", "o": "", "r": None})
+                if cmd:
+                    st["c"] = _tclip(_tfriendly(cmd), 200)
+                if t == "item.completed":
+                    st["r"] = it.get("exit_code")
+            if it.get("aggregated_output"):
+                st["o"] = _tclip(it.get("aggregated_output"), 700)
+        elif typ == "file_change":
+            st = self._step(iid, {"k": "file", "f": [], "diff": ""})
+            ch = it.get("changes") or []
+            st["f"] = [{"p": (c or {}).get("path") or "", "k": (c or {}).get("kind") or "Update", "a": 0, "d": 0}
+                       for c in ch if isinstance(c, dict)]
+        elif typ == "mcp_tool_call":
+            st = self._step(iid, {"k": "tool", "n": "", "o": ""})
+            st["n"] = "%s/%s" % (it.get("server") or "", it.get("tool") or "")
+            if t == "item.completed":
+                res = it.get("result")
+                if res is not None and not isinstance(res, str):
+                    try:
+                        res = json.dumps(res, ensure_ascii=False)
+                    except Exception:
+                        res = str(res)
+                st["o"] = _tclip(str(res or it.get("error") or ""), 600)
+        elif typ == "agent_message" and t == "item.completed":
+            txt = (it.get("text") or "").strip()
+            if txt:
+                self.answer = txt
+                st = self._step(iid, {"k": "say", "t": _tclip(txt, 200)})
+                st["t"] = _tclip(txt, 200)
+
+    def payload(self, state, secs, tail=None):
+        with self.lock:
+            steps = [dict(s) for s in self.steps]
+            ans = (self.answer or "").strip()
+        if state != "run":
+            # 最后那条 agent_message = 回答本身（另发一条），不进过程卡；跑的时候照常显示
+            steps = [s for s in steps if not (s.get("k") == "say" and (s.get("t") or "") == _tclip(ans, 200))]
+        steps = steps[-TRACE_MAX_STEPS:]
+        out = {"state": state, "secs": int(secs), "steps": steps}
+        if tail:
+            out["tail"] = _tclip(tail, 300)
+        while len(steps) > 1 and len(json.dumps(out, ensure_ascii=False)) > TRACE_BYTES:
+            steps.pop(0)
+        return out
+
+
+class TraceReporter:
+    """干活期间把 Trace 刷到墨聊那条「执行过程」消息上（第一次有动作步时才建）。"""
+
+    def __init__(self, agent, room, reply_to, trace):
+        self.agent = agent
+        self.room = room
+        self.reply_to = reply_to
+        self.trace = trace
+        self.t0 = time.time()
+        self.msg_id = 0
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._sent = ""
+        self._last = 0.0
+        self._th = None
+
+    def start(self):
+        self._th = threading.Thread(target=self._loop, daemon=True, name="trace-" + self.agent.name)
+        self._th.start()
+
+    def _loop(self):
+        while not self._stop.wait(0.5):
+            try:
+                self.push()
+            except Exception as e:
+                self.agent.log("[%s]" % self.agent.name, "刷执行过程出错：%r" % e)
+
+    def push(self, state="run", tail=None, force=False):
+        with self._lock:
+            if not self.trace.has_action():
+                return
+            now = time.time()
+            if not force and now - self._last < TRACE_INTERVAL:
+                return
+            tr = self.trace.payload(state, now - self.t0, tail)
+            blob = json.dumps(tr, ensure_ascii=False, sort_keys=True)
+            if not force and blob == self._sent:
+                return
+            self._sent = blob
+            self._last = now
+            body = {"id": self.msg_id, "room": self.room, "reply_to": self.reply_to, "trace": tr}
+        r = amo(self.agent.base, self.agent.token, "/api/agent/trace", body, timeout=20)
+        if r.get("id"):
+            self.msg_id = int(r["id"])
+        elif r.get("error"):
+            self.agent.log("[%s]" % self.agent.name, "执行过程上报失败：%s" % r["error"])
+
+    def finish(self, state="ok", tail=None):
+        self._stop.set()
+        if self._th:
+            self._th.join(10)
+        try:
+            self.push(state=state, tail=tail, force=True)
+        except Exception as e:
+            self.agent.log("[%s]" % self.agent.name, "收尾执行过程出错：%r" % e)
+
+
 # ---------------------------------------------------------------- 一个 agent
 
 
@@ -523,6 +726,9 @@ class Agent:
         self.mut = threading.RLock()
         # 问句→卡：回答最后一行是个问句，就改发「可以 / 先不用」的卡（不写死答案）
         self.question_card = cfg.get("question_card", True) is not False
+        # 执行过程直播（v0.65）：把 CLI 跑的命令/改的文件刷成一条「执行过程」消息（默认开）
+        self.trace_on = cfg.get("trace", True) is not False
+        self._trace = None
         # 无 @ 路由：**群选项** rooms.auto_route 控制（默认关，群主在成员面板里开）。
         # 开着时：群里没人 @ 的消息，由「房间 id 最小的那个 agent」的 bridge 跑一次小模型打分
         # （pick 选哪个同事 + score 0~1，≥ route_min_score 才叫它）。不靠配置开关。
@@ -771,6 +977,8 @@ class Agent:
         env = dict(os.environ)
         if self.token:
             env["AMO_MCP_TOKEN"] = self.token     # codex 的 mcp_servers.amo.bearer_token_env_var 读它
+        env.setdefault("PYTHONUTF8", "1")          # v0.65：python 类工具固定吐 UTF-8（中文乱码修复）
+        env.setdefault("PYTHONIOENCODING", "utf-8")
         kw = dict(cwd=self.workdir or None, stdin=subprocess.DEVNULL,
                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
         if os.name != "nt":
@@ -820,21 +1028,26 @@ class Agent:
                       % self.name)
 
     def collect(self, proc, limit=8 * 1024 * 1024):
-        """边读边计数：子进程输出超过 8MB 就掐断。
+        """按行读（读完一行就能喂执行过程），输出超过 8MB 就掐断。
         communicate() 会把全部输出一次性读进内存，一个刷日志的命令就能把桥撑死。"""
         buf = []
         total = 0
         try:
-            while True:
-                chunk = proc.stdout.read(65536)
-                if not chunk:
-                    break
-                total += len(chunk)
+            for line in proc.stdout:
+                total += len(line)
                 if total > limit:
                     buf.append("\n…（输出超过 8MB，已截断）".encode("utf-8"))
                     kill_tree(proc)
                     break
-                buf.append(chunk)
+                buf.append(line)
+                tr = self._trace
+                if tr is not None:
+                    s = line.strip()
+                    if s.startswith(b"{"):
+                        try:
+                            tr.feed(json.loads(s.decode("utf-8", "replace")))
+                        except Exception:
+                            pass
         except Exception as e:
             buf.append(("\n…（读输出出错：%s）" % e).encode("utf-8"))
         return b"".join(buf)
@@ -877,6 +1090,13 @@ class Agent:
             return
         with self.proc_lock:
             self.proc = proc
+        # v0.65 执行过程直播：有动作步（命令/文件改动）才会真的建那条消息
+        trace = Trace() if self.trace_on else None
+        rep = None
+        if trace is not None:
+            self._trace = trace
+            rep = TraceReporter(self, room, m.get("id") or 0, trace)
+            rep.start()
         # 子进程起来了才开始「正在输入…」；proc 置空时线程自己退出
         stop_typing = threading.Event()
         threading.Thread(target=self.typing_loop, args=(room, stop_typing),
@@ -903,11 +1123,14 @@ class Agent:
         th.join(10)
         with self.proc_lock:
             self.proc = None
+        self._trace = None
         out = result.get("out") or b""
         cost = time.time() - t0
         raw = (out or b"").decode("utf-8", "replace")
 
         if timed_out:
+            if rep:
+                rep.finish("fail", "超时 %d 秒，已中断" % self.timeout)
             self.fail(room, m, "超时 %d 秒，已中断" % self.timeout, m.get("id") or 0)
             return
 
@@ -917,12 +1140,18 @@ class Agent:
             tail_lines = (answer or raw.strip()).splitlines()
             tail = tail_lines[-1] if tail_lines else ""
             reason = tidy_reason(errs[-1] if errs else tail) or "无输出"
+            if rep:
+                rep.finish("fail", "退出码 %s，%s" % (proc.returncode, reason))
             self.fail(room, m, "退出码 %s，%s" % (proc.returncode, reason), m.get("id") or 0)
             return
         if not answer:
             reason = tidy_reason(errs[-1] if errs else (raw.strip() or "无输出"))
+            if rep:
+                rep.finish("fail", "没拿到回答（%s）" % reason)
             self.fail(room, m, "没拿到回答（%s）" % reason, m.get("id") or 0)
             return
+        if rep:
+            rep.finish("ok")
 
         # 记忆本协议：[[REMEMBER]] 行存进笔记，从回答里抠掉（先于 ASK/CHOICE 处理，免得占正文）
         answer = self._take_remember(answer)
@@ -2112,8 +2341,10 @@ def do_connect(base, code, cli, workdir):
         print("接入码已兑换，但写配置失败：%s: %s\n请回墨聊重新点一次「接入到我的电脑」拿新码再跑。" % (type(e).__name__, e),
               file=sys.stderr)
         return 1
+    me = os.path.abspath(__file__)
     print("接好了：「%s」已绑定到这台电脑（CLI：%s，目录：%s）" % (cfg["name"], label, wd))
-    print("配置写在 %s（token 只存本机）；以后直接跑：python examples/agent_bridge.py" % BRIDGE_CONFIG)
+    print("配置写在 %s（token 只存本机）；以后直接跑：python \"%s\"" % (BRIDGE_CONFIG, me))
+    print("让它后台常驻（Windows）：pythonw \"%s\"（同一台电脑只跑一份）" % me)
     return 0
 
 
@@ -2169,8 +2400,8 @@ def main():
         else:
             cfg_path = "examples/bridge.example.json"
             if not os.path.exists(cfg_path):
-                print("还没有配置。先在墨聊里「管理 AI → 接入到我的电脑」拿一次性接入码，然后跑：\n"
-                      "  python examples/agent_bridge.py --connect XXXX-XXXX --base https://118.31.4.118", file=sys.stderr)
+                print("还没有配置。在墨聊里「管理 AI → 接入到我的电脑」点一下，把给的那一条命令粘到 PowerShell 里跑就行\n"
+                      "（等价于：python agent_bridge.py --connect XXXX-XXXX --base https://118.31.4.118）", file=sys.stderr)
                 return 1
     try:
         cfg = json.load(open(cfg_path, encoding="utf-8"))

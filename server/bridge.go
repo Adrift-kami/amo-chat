@@ -4,10 +4,24 @@ package main
 // → bridge 每 25 秒上报「在线/正在回答、用的哪个 CLI、工作目录」，管理 AI 面板里看得见。
 
 import (
+	_ "embed"
 	"net/http"
 	"strings"
 	"time"
 )
+
+// v0.65 标准接入：服务端自己托管 bridge 脚本（内容是 examples/agent_bridge.py 的副本，
+// 发版前必须一模一样 —— tests/bridge_sync_test.py 会比对 md5）。
+// 这样「接入到我的电脑」那条命令只需要 iwr 我这个地址，不用再去 GitHub raw 下。
+//
+//go:embed bridge/agent_bridge.py
+var bridgePySrc []byte
+
+func handleBridgePy(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/x-python; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(bridgePySrc)
+}
 
 // POST /api/agents/connect-code {user_id}（登录，owner）：生成一次性接入码（10 分钟，只存 sha256）
 func handleAgentConnectCode(w http.ResponseWriter, r *http.Request, u *User) {

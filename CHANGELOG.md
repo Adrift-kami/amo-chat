@@ -6,6 +6,47 @@
 
 ---
 
+## 0.65 - 2026-12-19
+
+### 执行过程直播 + 标准接入（一条命令，不再喂提示词）
+
+**为什么**：卡密要「在墨聊里跟 agent 对话，像在终端里一样能看到它跑了哪些命令、写了哪些代码」；
+另外「新建 AI 助手」原来要复制一整段提示词喂给某个 AI、让 AI 自己折腾接入，太绕 —— 改成和飞书端一样标准化。
+
+**1) 执行过程直播（bridge → 服务端 → 气泡卡片）**
+
+- 服务端 `server/trace.go`：`POST /api/agent/trace {id?, room, reply_to?, trace}`（agentAuth）
+  - `id` 缺省/0 → 在 `room` 建一条 `body="执行过程"`、`meta={"trace":{...}}`、`origin=agent` 的消息（照 `/api/agent/send`：isMember、广播 `msg`、不涨自己未读），返回 `{"ok", "id"}`
+  - 给了 `id` → 只允许改**自己发的且本来带 trace** 的消息（别人的 404、普通消息 400），写完广播 `patch`
+  - 限长：`trace` ≤ 12000 字节、整份 meta ≤ 16000 字节、必须是 JSON 对象
+  - `agentFeed` / `recentMessages` 两个查询都加了 `meta NOT LIKE '%"trace":%'` → 执行过程**不进** `/api/agent/context`（别的 AI 看不见）
+- `examples/agent_bridge.py`：
+  - `Trace`（事件 → 展示步骤：`cmd{c,o,r}` / `say{t}` / `file{f:[{p,k,a,d}],diff}` / `tool{n,o}`；apply_patch 在 Windows 上是 `*** Begin Patch` 命令 → 自己抠文件/增删行数/diff）+ `TraceReporter`（0.5s poll、1.5s 节流、**第一次有动作步才建消息**；网络调用不持锁；`finish(state, tail)` 收尾）
+  - `collect()` 从 `read(65536)` 改成**按行读**（读完一行就喂 Trace）；`spawn` 给子进程 `PYTHONUTF8=1/PYTHONIOENCODING=utf-8`（中文乱码）
+  - 失败分支（超时 / 非 0 退出 / 没回答）都 `finish("fail", 原因)`；`trace` 配置项默认开（`"trace": false` 可关）
+- 前端 `app.js` / `style.css`：`msgNode` 里 `meta.trace` → `.trace-card`（⚡ 正在输出 / ✅ 干完了 / ⚠️ 卡住了 + secs + 步数；步骤：✓/✗/⏳ `$ 命令`、输出 `<pre>`、✎ 文件 `+a −d` + diff、💬 中间发言、tail）
+  - **跑着默认展开、跑完折一行**；点标题展开/收起（`S.traceOpen` 按消息 id 记，patch 重画不丢）；`onPatch` 已有 → 实时刷新
+- `docs/agent.md`：「执行过程直播」新节 + API 表；`tests/trace_test.py` 26 项、`tests/trace_ui_test.py` 24 项（Playwright，含截图 `shots/trace_*.png`）、`tests/bridge_trace_e2e_test.py` 17 项（假 CLI 吐 JSONL）
+
+**2) 标准接入（v0.65）**
+
+- 删掉 `app.js` 的 `buildAgentPrompt()`（整段提示词）与成功页的提示词面板/复制按钮
+- 「新建 AI 助手」成功页 → 直接一个「接入到我的电脑」按钮（生成接入码 → 给命令）；
+  「管理 AI → 接入到我的电脑」同一个 `connectBlock()`：Windows 命令
+  `iwr -useb <base>/bridge/agent_bridge.py -OutFile "$env:USERPROFILE\amo-bridge.py"; python "$env:USERPROFILE\amo-bridge.py" --connect XXXX-XXXX --base <base> --cli auto`
+  + Linux/macOS 版（`curl -fsSL … -o ~/amo-bridge.py && python3 …`），各一个复制按钮
+- 服务端托管 bridge：`server/bridge/agent_bridge.py`（`examples/agent_bridge.py` 的副本，`//go:embed`）→ `GET /bridge/agent_bridge.py`（免登录，text/x-python）
+- `do_connect` 打印改成真实路径（`python "<脚本绝对路径>"` + `pythonw` 常驻提示）；没配置时的提示改指标准接入
+- 发版前比对副本：`tests/bridge_sync_test.py`（md5）
+
+**验证**（本地实例 `127.0.0.1:9556`，`-web server/web -register`）：
+
+- `tests/trace_test.py` 26/26（建/patch/WS 广播 msg+patch、reply_to、权限 401/404/400/403、大小形状、不进 context、托管 bridge 字节一致）
+- `tests/trace_ui_test.py` 24/24（run 展开、✓/⏳、输出、`+2 −1`、💬、折叠/展开点击、patch 实时变「干完了」、用户展开后 patch 不折叠、ok 默认折叠、fail 标题+tail、无 JS 报错）
+- `tests/bridge_trace_e2e_test.py` 17/17（假 CLI → TraceReporter → 落库 trace.state=ok、命令剥外壳、输出/r/files/diff、过程消息在回答之前）
+- `tests/smoke_test.py` 20/20（回归）；`go vet ./...`、`node --check app.js`、`py_compile` 均过
+- 版本号：`mcp.go serverInfo.version` → 0.65
+
 ## 0.64 - 2026-12-18
 
 ### 接入提示词改新版：教 AI 用官方 bridge，不再教它手搭机器人

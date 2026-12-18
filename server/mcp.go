@@ -113,7 +113,7 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeMCPResult(w, req.ID, map[string]any{
 			"protocolVersion": ver,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "amo-chat", "title": "墨聊", "version": "0.64"},
+			"serverInfo":      map[string]any{"name": "amo-chat", "title": "墨聊", "version": "0.65"},
 			"instructions":    instr,
 		})
 	case "ping":
