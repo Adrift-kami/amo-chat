@@ -1643,6 +1643,10 @@ class Agent:
                 p += "\n" + READ_OUTSIDE_WARN
             if m.get("is_voice"):
                 p += "\n（对方这条是语音发来的，上面是转写；想用声音回就按 [[VOICE]] 规则。）"
+            if any("mcp_servers.amo" in str(x) or str(x) == "--mcp-config" for x in (self.cmd or [])):
+                # 接了 MCP 的 CLI（--connect 配的，codex 是 -c mcp_servers.amo.*，claude 是 --mcp-config）
+                # 能自己调 send_message：实测 codex 会用它发一遍、bridge 又把正文发一遍 → 一句话回两遍。
+                p += "\n（回答直接写在正文里，bridge 会替你发；别调 amo 的 send_message，会发两遍。）"
             return p
 
         if m.get("room_kind") != "group":

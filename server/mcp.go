@@ -104,12 +104,17 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		instr := "墨聊是自建的私人聊天室。先 list_rooms 看你在哪些房间，再用 read_messages / search_messages 读，" +
+			"要说话就 send_message（用你 token 本人的身份）。只能看到自己所在的房间。"
+		if u.IsAgent() {
+			// 通过本机 bridge 接的 AI：回答正文由 bridge 发出去，自己再调 send_message 就会一句回两遍
+			instr += "如果你是通过本机 bridge 接的：回答直接写在正文里就行，bridge 会替你发出去，别再用 send_message 重复发。"
+		}
 		writeMCPResult(w, req.ID, map[string]any{
 			"protocolVersion": ver,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "amo-chat", "title": "墨聊", "version": "0.63"},
-			"instructions": "墨聊是自建的私人聊天室。先 list_rooms 看你在哪些房间，再用 read_messages / search_messages 读，" +
-				"要说话就 send_message（用你 token 本人的身份）。只能看到自己所在的房间。",
+			"serverInfo":      map[string]any{"name": "amo-chat", "title": "墨聊", "version": "0.64"},
+			"instructions":    instr,
 		})
 	case "ping":
 		writeMCPResult(w, req.ID, map[string]any{})

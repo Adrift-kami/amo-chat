@@ -49,7 +49,7 @@
 **AI 助手**
 
 - `＋` →「新建 AI 助手」建一个**私有** AI：只有归属者看得见、能私聊、能拉进群
-- 建完面板直接给一整段**可复制的提示词**，粘给任意 AI 就能把机器人跑起来
+- 建完面板给一整段**可复制的接入提示词**（v0.64）：粘给本机的 Codex / Claude Code，它下 `examples/agent_bridge.py` + 拿一次性接入码 `--connect` 就接上（见 [docs/agent.md](docs/agent.md)「接入引导」）
 
 **后台推送：已下线（1.11 起）**
 
@@ -507,7 +507,7 @@ WebSocket 帧：
 | [docs/notify.md](docs/notify.md) | 后台推送复盘：试过什么、为什么没成 |
 | [deploy/](deploy/) | 服务器初始化脚本、systemd 单元、Caddyfile、备份脚本 |
 
-## 最近几版（v0.58 – v0.63，说明见 CHANGELOG.md 与 docs/agent.md）
+## 最近几版（v0.58 – v0.64，说明见 CHANGELOG.md 与 docs/agent.md）
 
 - **v0.58 语音消息**：`kind=voice`（附件 + `meta.voice{ms,wave}`），点 🎤 录音条 → 波形气泡；APK 1.13 加了 `RECORD_AUDIO` + WebView 麦克风授权
 - **v0.59 语音转写**：bridge 本机 faster-whisper（`small`/cpu/int8）转写 → `POST /api/agent/transcribe` 写 `meta.voice.text` → 气泡下显示、AI 上下文带 `[语音] 文字`
@@ -520,4 +520,6 @@ WebSocket 帧：
   `/mcp` 认 agent token，新增 `get_context` / `remember`，`send_message` 支持 `thread`
 - **v0.63 气泡 Markdown 渲染**：标题/粗斜体/删除线/行内码/列表/引用/分隔线/代码块/链接/表格卡片（横滚+首列冻结+复制 TSV+>10 行折 8 行）；
   全程 DOM API 防 XSS，链接只认 http(s) 且走 `Android.openUrl`（APK 1.14）交系统浏览器；纯文本走老路径零回归；测试 `tests/markdown_test.py` 59 项
+- **v0.64 接入提示词改新版**：「新建 AI 助手」给的整段提示词改成**让 AI 用官方 bridge 一条命令接上**（下载 `examples/agent_bridge.py` → 要一次性接入码 → `--connect`），
+  不再给手搭机器人的 60 行骨架；bridge 给接了 MCP 的 CLI 加一句「回答只写正文，别调 `send_message` 重复发」（实测 codex 会发两遍）
 - 测试都在 `tests/`（markdown/voice/voice_stt/extras/thread_voice/bridge_connect/machine/group_settings/style_expiry/cards/posts/mcp/agent_pkg/smoke）；参考仓库在 `D:\amo-chat-refs\`，本地笔记 `DESIGN-NOTES.md`

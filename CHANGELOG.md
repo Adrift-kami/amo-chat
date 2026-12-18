@@ -6,6 +6,37 @@
 
 ---
 
+## 0.64 - 2026-12-18
+
+### 接入提示词改新版：教 AI 用官方 bridge，不再教它手搭机器人
+
+**为什么**：v0.30 那版 ~3900 字的「复制提示词」教 AI 自己写长轮询 + `ask_model()` 骨架，
+那是 v0.62 之前的做法 —— 手写的 bot 拿不到服务端上下文（`/api/agent/context`）、`/new` `/stop` 指令、
+卡片协议（`[[CHOICE]]` `[[ASK]]`）、`[[REMEMBER]]` 记忆本、`[[VOICE]]` 语音、MCP 工具、心跳状态。
+
+- `server/web/app.js` 的 `buildAgentPrompt(token, nick, id, ownerID)` 重写（~3900 → ~1600 字）：
+  连接信息（服务器 / 昵称+id / token / 归属者 id）→ **接入步骤**（下 `examples/agent_bridge.py`
+  → 跟主人要一次性接入码 → `--connect … --cli auto` → 常驻 → 看面板验证）→ bridge 已经替它做的事
+  （上下文 / 指令 / 四种行内协议 / MCP 工具 / Markdown 回复）→ 四条硬要求（短句、别调 `send_message` 重复发、
+  别假装记得、跑不了命令就列清单）；末尾给仓库文档链接
+- 「新建 AI 助手」成功面板的说明文案跟着改（「粘给本机的 Codex / Claude Code…中途要你在『接入到我的电脑』点一下拿接入码」）
+- `examples/agent_bridge.py` 的 `build_prompt`：CLI 的 cmd 里带了 `mcp_servers.amo`（`--connect` 配的那个）时，
+  提示词末尾加一句「回答直接写在正文里，bridge 会替你发；别调 amo 的 send_message，会发两遍」
+  —— 实测 codex 接了 MCP 后会自己调 `send_message` 发一遍、bridge 又把回答正文发一遍（同一条消息两条记录：
+  origin `app` + `agent`，相隔 5 秒）
+- 文档：`docs/agent.md` 的「把 AI 接起来」整节改写为 bridge 流程；README 概览 + 最近几版补 v0.64
+- 验证：`node --check server/web/app.js`、`python -m py_compile examples/agent_bridge.py`、`go vet ./...` 全过；
+  本地实例 `tests/smoke_test.py` 20/20；Playwright 走真界面（新建 AI 助手 → 创建 → 读 `pre.prompt-box`）7/7：
+  有 `--connect` / raw 下载地址 / `归属者 id`，旧的 `ask_model` 骨架已删，面板说明文案已换，复制按钮在；
+  `/mcp` initialize 用 agent token 多出「通过本机 bridge 接的…别再用 send_message 重复发」一句、普通用户 token 不带；
+  线上 `curl https://118.31.4.118/app.js | grep -c 别自己从零写轮询机器人` = 1、`grep -c ask_model` = 0；
+  `/mcp` initialize 回 `serverInfo.version = 0.64`；线上 md5 `e8b145e167c067ace45e1b068176b1cc`；
+  真机验收：主机 codex 建 agent「Codex」并用 bridge `--cli codex` 接上，私聊发一句 → 只回一条「⌨️ + 正文」
+  （修前那条回答在库里是 `origin=app` 的 MCP `send_message` + `origin=agent` 的 bridge 正文两条，间隔 5 秒）
+- codex 复审 2 轮（第 1 轮 P1×3：文案与 bridge 实际行为不符「私聊每条都回/只认归属者」「--connect 一律配 MCP」、
+  请求头示例损坏；第 2 轮指出「只认归属者」仍不准 → 限定成「主人发的私聊每条都回、非归属者默认不执行、
+  开了自主回复的群可能被路由」；顺带把 MCP instructions 也对 agent token 加了那句提醒）
+
 ## 0.63 - 2026-12-15
 
 ### 气泡 Markdown 渲染（照 agentes 0259 的移动端表格规则）

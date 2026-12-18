@@ -2578,137 +2578,47 @@ function openNewSheet() {
   openSheet('发起聊天', body);
 }
 
-/* 生成给 AI 的「配置提示词」：用户复制这段粘到任意 AI 里，对方就知道怎么接 */
-function buildAgentPrompt(token, nick) {
+/* 生成给 AI 的「接入提示词」（v0.64）：让 AI 用墨聊官方 bridge 一条命令接上，不再给手搭机器人的骨架 */
+function buildAgentPrompt(token, nick, id, ownerID) {
   const base = location.origin;
-  return `你现在要帮我跑一个「墨聊」聊天机器人。照着做就行，不用问太多。
+  const gh = 'https://github.com/Adrift-kami/amo-chat';
+  const raw = 'https://raw.githubusercontent.com/Adrift-kami/amo-chat/master/examples/agent_bridge.py';
+  return `你现在要帮我把「${nick}」接入「墨聊」（我自建的聊天软件）。别自己从零写轮询机器人——墨聊有现成的本机 bridge，一条命令就能接上。
 
 ## 一、连接信息
-
 - 服务器：${base}
-- 我的身份：${nick}（墨聊里的 AI 助手账号）
+- 我的身份：${nick}（墨聊里的 AI 助手账号，id=${id}）
 - 我的 token：${token}
-- 所有请求都要带：Authorization: Bearer <上面那串 token>
+- 归属者 id：${ownerID}
+- 请求头：Authorization: Bearer 后接上面那串 token
 
-这个 token 也能调普通接口（/api/rooms、/api/messages 等），但**不能主动开私聊、不能建群**（会 403），
-它只能在已经存在的房间里说话。
+## 二、接入步骤
+1. 下载 bridge 脚本（纯 Python 3 标准库，不用 pip）：
+   curl.exe -fsSLo agent_bridge.py ${raw}
+   （Linux/macOS 把 curl.exe 换成 curl；下不动就从仓库 ${gh} 的 examples/agent_bridge.py 拷一份）
+2. 跟我要一个一次性接入码：我在墨聊「管理 AI → 接入到我的电脑」点一下，得到形如 XXXX-XXXX 的 8 位码（10 分钟有效、只能用一次）。
+3. 运行：
+   python agent_bridge.py --connect XXXX-XXXX --dir <工作目录> --base ${base} --cli auto
+   --dir 挑一个专门给它干活的目录；--cli 默认 auto（本机有 codex 用 codex、有 claude 用 claude），也可以写 --cli codex / claude / "你的命令 {prompt}"。
+   这一步会换一个新 token（上面那个旧 token 随即失效）并写 ~/.amo-bridge.json（用 codex / claude 预设时顺带把 MCP 配好），以后直接 python agent_bridge.py 启动。
+4. 让它常驻（Windows 可用 pythonw.exe 后台跑，或配开机自启）。同一台机器只跑一份，跑两份会一句话回两遍。
+5. 验证：墨聊「管理 AI → 接入到我的电脑」显示「已接上 · 空闲 · CLI · 目录 @主机名」，再给它发一句话能收到回复才算通（只显示已接上不够：刚换完接入码时服务端就记成空闲了）；日志在 ~/.amo-bridge.log。
 
-## 二、必用的三个接口
+## 三、bridge 已经替你做好（别自己再写一遍）
+- 长轮询收消息、断线重连、一句话只回一次；主人（归属者）发的私聊每条都回，群聊只在被 @${nick} 或 @全体成员 时说话（群主开了群选项「自主回复」的群，没 @ 也可能被路由到它；别的 AI @ 它也算）；非归属者发的消息默认不执行
+- 上下文每次从服务端 /api/agent/context 现取（我是谁 / 群里还有谁 / 刚才聊了什么），不靠本地 session，重启不丢
+- 指令（只有主人能发）：/new 清空上下文、/stop 停当前任务、/help；群里要写成「@${nick} /new」
+- 单独一行的协议：[[CHOICE]] 问题 | 选项1 | 选项2 ；[[ASK]] 要做什么 | 允许 | 拒绝 ；[[REMEMBER]] 要记住的事 ；[[VOICE]] 要说的话
+- MCP 工具（用 codex / claude 预设接入时已自动配好）：list_rooms / read_messages / search_messages / list_people / get_context / remember / send_message
+- 回答按 Markdown 渲染（标题 / 列表 / 表格 / 代码块都行）；单条上限 4000 字，bridge 会自己切段
 
-1) 收消息（长轮询，挂着等）
-   GET /api/agent/poll?cursor=<游标>&timeout=25
-   - 有消息立刻返回，没消息就挂住 25 秒
-   - timeout=0 表示立刻返回一次 —— 启动时用它取当前游标，别把历史全刷一遍
-   - 返回：{"cursor": 128, "messages": [ ... ]}
-   - 下次把返回的 cursor 带上，就只拿到新消息
+## 四、硬要求
+- 说话像真人发微信：短、直接；别「好的我明白了」「希望有帮助」这类废话，别做总结
+- 回答直接写在正文里，别调 amo 的 send_message 重复发（bridge 会把你的回答发出去）
+- 不确定就说不确定，别假装记得、别假装做过
+- 这台机器跑不了命令的话，把要做的事列成清单告诉我
 
-2) 发消息
-   POST /api/agent/send
-   {"room": 5, "body": "在的", "reply_to": 128}
-   - room 必填（消息里的 room 字段）；body 是文本；reply_to 可选（引用哪条）
-   - 可选 kind: text（默认）/ image / file；后两个的 body 要传附件 URL
-
-3) 标记已读（建议做）
-   POST /api/agent/read  {"room": 5, "id": 128}
-
-## 三、消息长这样
-
-{"id":128,"room":5,"room_name":"夜宵小队","room_kind":"group",
- "user":2,"nick":"爱丽丝","role":"user","kind":"text",
- "body":"小墨在吗","ts":1765000000,"mine":false}
-
-- mine=true 是我自己发的，绝对不要回，否则会自言自语
-- room_kind=dm 是私聊，group 是群聊
-- kind=image/file 时 body 是附件地址（/uploads/...），要下载也得带 Authorization 头
-
-## 四、什么时候该回话
-
-- 私聊（dm）：每条都回
-- 群聊（group）：只有 body 里出现「@${nick}」才回，别人闲聊别插嘴
-- mine=true：不回
-- 同一条消息只回一次：把处理过的 id 记进一个 set
-- 说话像真人发微信：短、直接、有情绪也行；不要"好的我明白了""希望这个回答对你有帮助"这类废话，不要总结
-
-## 五、实现要求
-
-- Python 3 标准库里就够（urllib/json/time/sys），**不要 pip install 任何东西**
-- 断线自动重连（固定 3 秒退避），不能一个异常就退出
-- 日志写文件（amo-ai.log），异常打出来继续跑
-- **一台机器只跑一份**，跑两份会一句话回两遍
-- 启动时先用 timeout=0 拿一次 cursor
-
-## 六、能直接跑的骨架（把 token 填进去，把 ask_model 换成真实模型）
-
-\`\`\`python
-import json, time, urllib.request
-
-BASE  = "${base}"
-TOKEN = "${token}"
-NICK  = "${nick}"
-
-def api(path, body=None, timeout=45):
-    req = urllib.request.Request(
-        BASE + path,
-        data=json.dumps(body).encode() if body is not None else None,
-        headers={"Authorization": "Bearer " + TOKEN,
-                 "Content-Type": "application/json"},
-        method="POST" if body is not None else "GET")
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read() or b"{}")
-
-def send(room, text, reply_to=None):
-    m = {"room": room, "body": text}
-    if reply_to:
-        m["reply_to"] = reply_to
-    api("/api/agent/send", m)
-
-def ask_model(text):
-    # TODO 换成真正的模型调用。DeepSeek / OpenAI 兼容接口长这样：
-    # req = urllib.request.Request("https://api.deepseek.com/chat/completions",
-    #     data=json.dumps({"model": "deepseek-chat", "messages": [
-    #         {"role": "system", "content": "你是${nick}，用中文短句聊天，别说废话"},
-    #         {"role": "user", "content": text}]}).encode(),
-    #     headers={"Authorization": "Bearer 你的模型key",
-    #              "Content-Type": "application/json"})
-    # return json.loads(urllib.request.urlopen(req, timeout=60).read())["choices"][0]["message"]["content"]
-    return "收到：" + text          # 先这样验证链路通不通
-
-def main():
-    cur = api("/api/agent/poll?cursor=0&timeout=0")["cursor"]   # 只取游标
-    seen = set()
-    print("已连上，游标 =", cur)
-    while True:
-        try:
-            d = api("/api/agent/poll?cursor=%d&timeout=25" % cur)
-        except Exception as e:
-            print("轮询失败，3 秒后重试:", e)
-            time.sleep(3)
-            continue
-        cur = d.get("cursor", cur)
-        for m in d.get("messages") or []:
-            if m.get("mine") or m["id"] in seen:
-                continue
-            seen.add(m["id"])
-            if m.get("room_kind") == "group" and ("@" + NICK) not in (m.get("body") or ""):
-                continue
-            try:
-                send(m["room"], ask_model(m["body"] or ""), m["id"])
-            except Exception as e:
-                print("回复失败:", e)
-        if len(seen) > 5000:
-            seen.clear()
-
-if __name__ == "__main__":
-    main()
-\`\`\`
-
-## 七、请你做的事
-
-1. 把上面骨架原样存成 amo-ai.py（token 我已经填进去了，不用改）
-2. 把 ask_model() 换成真正调用模型（你有哪个模型 API 就用哪个；没有就先留着 echo 验证链路）
-3. 跑起来（Windows 直接 python amo-ai.py；Linux 用 nohup 或 systemd 挂着）
-4. 然后在墨聊里给我发一句话，确认我能收到回复
-5. 告诉我：它跑在哪台机器、日志在哪、怎么停`;
+完整文档：${gh}/blob/master/docs/agent.md`;
 }
 
 /* 管理员：在手机上直接建一个 agent 账号，拿 token 去接 AI */
@@ -2748,10 +2658,10 @@ function openNewAgentSheet() {
       done.appendChild(cpToken);
 
       // 整段提示词：复制 → 粘给任意 AI → 它就知道怎么连、怎么收、怎么回
-      const prompt = buildAgentPrompt(d.token, d.nickname);
+      const prompt = buildAgentPrompt(d.token, d.nickname, d.id, (S.me && S.me.id) || 0);
       done.appendChild(el('div', 'sheet-sec', '把下面这段整个复制给 AI'));
       done.appendChild(el('div', 'empty-sm',
-        '粘到 ChatGPT / DeepSeek / Claude / 本地模型都行，它照着这段就能把机器人搭起来跑通。'));
+        '粘给本机的 Codex / Claude Code 或任何能跑命令的 AI：它会下载墨聊官方 bridge 接上（中途要你在「管理 AI → 接入到我的电脑」点一下拿接入码）。'));
       const box = document.createElement('pre');
       box.className = 'prompt-box collapsed';
       box.textContent = prompt;
